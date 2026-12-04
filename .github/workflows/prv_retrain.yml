@@ -64,7 +64,29 @@ jobs:
           git add tools/prv_audit/RETRAIN_LOG.md vp_prv_model.json
           if [ "${{ steps.dec.outputs.rc }}" = "0" ]; then MSG="P/R retrained to the end of $END (prv_decide.py: every check held)"; else MSG="P/R retrain $END not taken (prv_decide.py: see RETRAIN_LOG.md)"; fi
           git commit -q -m "$MSG" || exit 0
-          for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && break; sleep 10; done
+          echo "--- unstaged after the commit:"; git status --porcelain
+          ok=0
+          for i in 1 2 3; do
+            if git -c rebase.autoStash=true pull -q --rebase origin main && git push -q origin HEAD:main; then ok=1; break; fi
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::push to main failed"; exit 1; }
+          git fetch -q origin main
+          [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "::error::the commit did not reach main"; exit 1; }
+      - name: Keep the trained model
+        if: always()
+        run: |
+          mkdir -p _keep
+          cp -f "$PRV_OUT/vp_prv_model.json" _keep/ 2>/dev/null || true
+          cp -f tools/prv_audit/RETRAIN_LOG.md _keep/ 2>/dev/null || true
+          ls -l _keep
+      - name: Upload the model
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prv-month
+          path: _keep
+          if-no-files-found: warn
       - name: Tell why it was not taken
         if: ${{ steps.dec.outputs.rc != '0' && (github.event_name == 'schedule' || github.event.inputs.apply == 'true') }}
         env:
