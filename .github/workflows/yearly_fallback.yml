@@ -661,7 +661,7 @@ jobs:
         with:
           name: dlm
           path: /home/user/yearly_out/
-  finish:
+    finish:
     needs: [gate, cfl, smc_htf, ema, dlm]
     if: ${{ always() && needs.gate.outputs.run == 'true' }}
     runs-on: ubuntu-latest
@@ -686,22 +686,21 @@ jobs:
           git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A vp_*_model.json tools/yearly/YEARLY_LOG.md
           git commit -q -m "Yearly retrain fallback ${{ needs.gate.outputs.year }}: $(head -1 /tmp/report.md)" || true
-          for i in 1 2 3; do git pull -q --rebase origin main && git push -q origin HEAD:main && break; sleep 10; done
+          echo "--- unstaged after the commit:"; git status --porcelain
+          ok=0
+          for i in 1 2 3; do
+            if git -c rebase.autoStash=true pull -q --rebase origin main && git push -q origin HEAD:main; then ok=1; break; fi
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::push to main failed"; exit 1; }
+          git fetch -q origin main
+          [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "::error::the commit did not reach main"; exit 1; }
           GIT_NAME="github-actions[bot]" GIT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" bash tools/yearly/yearly_mark.sh fallback "${{ needs.gate.outputs.year }}"
       - name: Tell the user
-        if: ${{ github.event_name == 'schedule' || github.event.inputs.apply == 'true' }}
+        if: ${{ always() && (github.event_name == 'schedule' || github.event.inputs.apply == 'true') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh issue create --title "Годовое переобучение (запасной вариант) ${{ needs.gate.outputs.year }}: $(head -1 /tmp/report.md)" --body "$(cat /tmp/report.md)
-
-          Запуск: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-
-      - name: Tell the user
-        if: ${{ github.event_name == 'schedule' || github.event.inputs.apply == 'true' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh issue create --title "Годовое переобучение (запасной вариант) ${{ needs.gate.outputs.year }}: $(head -1 /tmp/report.md)" --body "$(cat /tmp/report.md)
+          gh issue create --title "Годовое переобучение (запасной вариант) ${{ needs.gate.outputs.year }}: $(head -1 /tmp/report.md 2>/dev/null)" --body "$(cat /tmp/report.md 2>/dev/null)
 
           Запуск: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
