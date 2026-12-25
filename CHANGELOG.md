@@ -21477,3 +21477,14 @@ v0.99.776 — 🔄 Классика наоборот into the work: the drought 
   the last 12 months $152k -> $387k.
 - Tests: t_cfl_v4 (the drought rule, the threshold's coins, the own room, 2%, the switch), t_cfl_bot (the score reference = the
   deployed trees; the seed's threshold within 0.03 of the gap-filled research), t_tab_order, t_hdr_htf — OK.
+
+
+v0.99.799 - Binance migration candidate: new Strong Zones, Neuro, Cascade and
+ordinary range Breakout (1d/12h) orders use Binance only; no Gate fallback.
+Keep their 0.5% defaults and the existing strategy rules; distinguish free
+margin from wallet risk and preserve the exchange of legacy positions.
+Strong Zones use Binance limits and separate exchange-confirmed protection.
+The new local setting “Binance: новые модули” is OFF by default on upgrade;
+real entries require deliberate activation in addition to existing switches.
+4h Breakout stays virtual. Isolated tests and mocked exchange lifecycle only;
+no live exchange order was sent during development.
