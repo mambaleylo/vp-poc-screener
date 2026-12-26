@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.805"
+APP_VERSION = "0.99.806"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -30790,9 +30790,20 @@ def own_compare_loop_step():
 
 
 def own_stats():
+    # v0.99.806 — this is a read-only UI report. Never train the logistic
+    # model here (own_fit is pure Python, 200 passes over all samples).
+    # Only the existing scan/training paths can fill the model cache.
     with _zones_lock:
-        items = [it for p_ in ZONES["posts"] if p_.get("own") for it in p_["own"].get("zones", [])]
+        posts = list(ZONES["posts"])
+        items = [it for p_ in posts if p_.get("own") for it in p_["own"].get("zones", [])]
         own_z = [z for z in ZONES["zones"] if z.get("own") and z.get("status") != "deleted"]
+    key = tuple((p_["id"], len(p_["own"]["samples"])) for p_ in posts
+                if p_.get("own") and p_["own"].get("samples"))
+    cache_key = _OWN_MODEL_CACHE["key"]
+    model = _OWN_MODEL_CACHE["model"] if cache_key == key else None
+    cutoff = time.time() + 1
+    pos = sum(1 for p_ in posts if p_.get("own") and p_["own"].get("samples")
+              and p_["post_time"] < cutoff for _, y in p_["own"]["samples"] if y)
     n = len(items)
     hits = [it for it in items if it["hit"]]
     errs = sorted(it["err_pct"] for it in hits if it.get("err_pct") is not None)
@@ -30824,8 +30835,8 @@ def own_stats():
             "own_active": sum(1 for z in own_z if z.get("status") in ("watch", "in_trade")),
             "own_done": len(fin), "own_avg_r": round(sum(fin) / len(fin), 3) if fin else None,
             "own_wr": round(100 * sum(1 for r in fin if r > 0) / len(fin), 1) if fin else None,
-            "model": (lambda m: {"n": m["n"], "pos": m["pos"]} if m else None)(own_model_all()),
-            "pos": sum(1 for _, y in _own_samples_before(time.time() + 1) if y), "pos_need": 15,
+            "model": {"n": model["n"], "pos": model["pos"]} if model else None,
+            "model_pending": cache_key != key, "pos": pos, "pos_need": 15,
             "last_scan": ZONES.get("own_last_scan"), "scan_on": ZONES_OWN_SCAN}
 
 
@@ -45433,49 +45444,187 @@ def zones_post_summary(post, new):
     return "\n".join(lines)
 
 
-@app.route("/api/zones/status")
-def api_zones_status():
+# v0.99.806 — Serialize each UI section independently, using the same
+# Flask JSON provider and strict finite numbers. One bad optional statistic,
+# historical record or NaN must not take the whole tab down.
+_zones_ui_warned = {}
+
+
+class _ZonesStatusPayload:
+    def __init__(self):
+        self.parts = {}
+        self.errors = {}
+
+    def fail(self, key, exc, omitted=None):
+        info = {"error": type(exc).__name__}
+        if omitted is not None:
+            info["omitted"] = omitted
+        self.errors[key] = info
+        now = time.monotonic()
+        if now - _zones_ui_warned.get(key, -1e6) >= 60:
+            _zones_ui_warned[key] = now
+            # UI-only diagnostics in the local log; not a network/trading alert.
+            app.logger.warning("zones UI %s: %s%s", key, type(exc).__name__,
+                               " (omitted %d rows)" % omitted if omitted is not None else "")
+
+    @staticmethod
+    def dumps(value):
+        provider = getattr(app, "json", None)
+        if provider is not None:
+            return provider.dumps(value, allow_nan=False)
+        # Flask < 2.2 compatibility; no default=str for trade/zone values.
+        return json.dumps(value, cls=getattr(app, "json_encoder", json.JSONEncoder),
+                          sort_keys=True, allow_nan=False)
+
+    def add(self, key, getter, rows=False):
+        try:
+            value = getter()
+        except Exception as exc:
+            self.fail(key, exc)
+            self.parts[key] = "null"
+            return
+        try:
+            if rows and isinstance(value, list) and any(not isinstance(row, dict) for row in value):
+                raise ValueError('invalid zones row')
+            self.parts[key] = self.dumps(value)
+        except Exception as exc:
+            if rows and isinstance(value, list):
+                # Only on a failed full-list serialization. Retain all
+                # valid rows, say exactly how many were not representable.
+                valid = []
+                for row in value:
+                    try:
+                        if not isinstance(row, dict):
+                            raise ValueError('invalid zones row')
+                        valid.append(self.dumps(row))
+                    except Exception:
+                        continue
+                self.fail(key, exc, len(value) - len(valid))
+                self.parts[key] = "[" + ",".join(valid) + "]"
+            else:
+                self.fail(key, exc)
+                self.parts[key] = "null"
+
+    def reply(self):
+        self.parts["field_errors"] = self.dumps(self.errors)
+        return app.response_class("{" + ",".join(self.dumps(k) + ":" + v for k, v in self.parts.items()) + "}",
+                                  mimetype="application/json")
+
+
+def _zones_status_posts():
     with _zones_lock:
-        posts = [dict(p) for p in ZONES["posts"][:200]]
-    for p_ in posts:   # v0.99.485 — the page doesn't need the learning samples (hundreds of KB every 15 s)
-        if p_.get("own"):
+        posts = [dict(p) if isinstance(p, dict) else p for p in ZONES["posts"][:200]]
+    for p_ in posts:   # the page doesn't need learning samples
+        if isinstance(p_, dict) and isinstance(p_.get("own"), dict):
             p_["own"] = {k: v for k, v in p_["own"].items() if k != "samples"}
+    return posts
+
+
+def _zones_status_zones():
     with _zones_lock:
-        zones = [dict(z) for z in ZONES["zones"] if z.get("status") != "deleted"][:600]
-        learned, stats, tg_err = ZONES.get("learned"), ZONES.get("stats"), ZONES.get("tg_last_error")
+        return [dict(z) if isinstance(z, dict) else z for z in ZONES["zones"]
+                if not isinstance(z, dict) or z.get("status") != "deleted"][:600]
+
+
+def _zones_status_act(zones):
     with _zones_lock:
-        approach = ZONES.get("approach")
         act = json.loads(json.dumps(ZONES_ACT, default=str))
         mon_ok = ZONES.get("monitor_ok")
-    act["stuck"] = zones_monitor_stuck_txt()   # v0.99.601
-    # v0.99.493 — what the ladders are doing now, for the "Состояние" block
+    act["stuck"] = zones_monitor_stuck_txt()
     lad = [z["trade"] for z in zones if (z.get("trade") or {}).get("legs") and not z.get("own") and not z.get("oc")]
     live = [t for t in lad if t.get("status") in ("PENDING", "OPEN")]
-    # v0.99.517 — our own finders' ladders (observation, no orders) are counted apart
     finder = [z for z in zones if (z.get("own") or z.get("oc")) and (z.get("trade") or {}).get("status") in ("PENDING", "OPEN")]
     act["ladders"] = {"pending": sum(1 for t in live if t["status"] == "PENDING"),
                       "open": sum(1 for t in live if t["status"] == "OPEN"),
                       "on_exchange": sum(1 for t in live if (t.get("real") or {}).get("legs") and not t["real"].get("done")),
                       "limits": sum(1 for t in live for l in ((t.get("real") or {}).get("legs") or []) if not l.get("done")),
                       "waiting": sum(1 for t in live if t["status"] == "PENDING" and not t.get("real") and not t.get("no_auto")),
-                      # v0.99.516 — filled in the bot's record before any real order (e.g. before autotrade): followed to the end, no order
                       "virt_open": sum(1 for t in live if t["status"] == "OPEN" and not t.get("real")),
                       "no_auto": sum(1 for t in live if t.get("no_auto")),
                       "finder": len(finder)}
     act["monitor_age"] = round(time.time() - mon_ok) if mon_ok else None
     act["now"] = time.time()
-    return jsonify({"posts": posts, "zones": zones, "learned": learned, "stats": stats, "params": zones_params(),
-                    "stopx_live": zones_stopx_rule(), "stopx_txt": zones_stopx_txt(zones_stopx_rule()),   # v0.99.604
-                    "conc": zones_conc_target(), "margin_use": ZONES_MARGIN_USE,   # v0.99.606
-                    "tpv_live": zones_tpv_rule(),   # v0.99.609
-                    "act": act,
-                    "approach": approach, "autotrade_approach": AUTOTRADE_ENABLED_ZONES_APPROACH,
-                    "pb": zones_pb_stats(), "pb_variant": zones_pb_variant(), "pb_tg": zones_pb_tg(),   # v0.99.523
-                    "deps": zones_deps(), "tg": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), "tg_error": tg_err,
-                    "autotrade": AUTOTRADE_ENABLED_ZONES, "max_days": ZONES_MAX_DAYS, "tp_user": ZONES_TP_PCT,
-                    "learn_min": ZONES_LEARN_MIN, "train_mode": bool(ZONES.get("train_mode")),
-                    "own": own_stats(), "own_exams": own_exam_list(), "autotrade_own": AUTOTRADE_ENABLED_ZONES_OWN,
-                    "oc": oc_stats(), "zm": zm_stats_safe()})
+    return act
+
+
+def _zones_status_learned(summary=False):
+    with _zones_lock:
+        lr = ZONES.get("learned")
+    if not summary or lr is None:
+        return lr
+    result = {k: lr[k] for k in ("risk", "auto", "auto_risk", "res") if k in lr}
+    rt = lr.get("risk_tab")
+    if isinstance(rt, dict):
+        result["risk_tab"] = {"best": rt.get("best")}
+    return result
+
+
+def _zones_status_details(out, view):
+    if view in ("all", "rules"):
+        out.add("stopx_live", zones_stopx_rule)
+        out.add("stopx_txt", lambda: zones_stopx_txt(zones_stopx_rule()))
+        out.add("conc", zones_conc_target)
+    if view in ("all", "rules", "anal"):
+        out.add("learned", _zones_status_learned)
+    if view in ("all", "anal"):
+        out.add("stats", lambda: ZONES.get("stats"))
+        out.add("approach", lambda: ZONES.get("approach"))
+        out.add("pb", zones_pb_stats)
+        out.add("pb_variant", zones_pb_variant)
+        out.add("pb_tg", zones_pb_tg)
+    if view in ("all", "src"):
+        out.add("own", own_stats)
+        out.add("own_exams", own_exam_list)
+        out.add("oc", oc_stats)
+
+
+@app.route("/api/zones/status")
+def api_zones_status():
+    # Old API clients get the complete (now failure-isolated) response. The
+    # browser asks for the live subset: no own/OC/PB statistics or model fit.
+    core = request.args.get("view") == "core"
+    out = _ZonesStatusPayload()
+    # Use the same coherent raw zones list for the rows and ladder counters.
+    # Serialization remains outside the state lock.
+    zones = None
+    try:
+        zones = _zones_status_zones()
+    except Exception as exc:
+        out.fail("zones", exc)
+        out.parts["zones"] = "null"
+    if zones is not None:
+        out.add("zones", lambda: zones, rows=True)
+        out.add("act", lambda: _zones_status_act(zones))
+    else:
+        out.add("act", lambda: None)
+        out.errors["act"] = {"error": "ZonesUnavailable"}
+    out.add("posts", _zones_status_posts, rows=True)
+    if core:
+        out.add("learned", lambda: _zones_status_learned(summary=True))
+    out.add("params", zones_params)
+    out.add("tpv_live", zones_tpv_rule)
+    out.add("zm", zm_stats)
+    out.add("deps", zones_deps)
+    common = {"margin_use": ZONES_MARGIN_USE, "autotrade_approach": AUTOTRADE_ENABLED_ZONES_APPROACH,
+              "tg": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), "tg_error": ZONES.get("tg_last_error"),
+              "autotrade": AUTOTRADE_ENABLED_ZONES, "max_days": ZONES_MAX_DAYS, "tp_user": ZONES_TP_PCT,
+              "learn_min": ZONES_LEARN_MIN, "train_mode": bool(ZONES.get("train_mode")),
+              "autotrade_own": AUTOTRADE_ENABLED_ZONES_OWN}
+    for k, v in common.items():
+        out.add(k, lambda v=v: v)
+    if not core:
+        _zones_status_details(out, "all")
+    return out.reply()
+
+
+@app.route("/api/zones/details")
+def api_zones_details():
+    view = request.args.get("view")
+    if view not in ("rules", "anal", "src"):
+        return jsonify({"error": "invalid zones detail view"}), 400
+    out = _ZonesStatusPayload()
+    _zones_status_details(out, view)
+    return out.reply()
 
 
 @app.route("/api/zones/train_mode", methods=["POST"])
@@ -51149,7 +51298,7 @@ function zonesStopxCard(x, card, d) {
 // v0.99.805 — a failed optional Telegram GET cannot cancel the already-loaded
 // zones payload. The main panel keeps its last successful render on errors.
 function _zonesRefreshError(panel, ctx, message) {
-  if (!panel || !_uiRelevant(ctx)) return;  // don't write after navigation
+  if (!panel || !_uiRelevant(ctx) || _uiJobs.get('Zones')?.ctx !== ctx) return;  // don't write after navigation/subtab switch
   if (panel.querySelector('[data-zones-loading]')) panel.querySelector('[data-zones-loading]').remove();
   let box = panel.querySelector('[data-zones-error]');
   if (!box) {
@@ -51161,26 +51310,48 @@ function _zonesRefreshError(panel, ctx, message) {
   // its equality cache so an identical successful payload clears the warning.
   panel._vpHtml = undefined;
 }
-async function _zonesUtStatus(ctx) {
-  if (window._zutRemote) return window._zutRemote;
-  // A child controller has an independent deadline and is still cancelled
-  // when the user leaves Zones, the screen becomes hidden or a modal opens.
+async function _zonesAuxGet(ctx, url, timeoutMs) {
   const child = new AbortController(), parent = ctx.controller.signal;
   const cancelChild = () => child.abort();
   if (parent.aborted) cancelChild(); else parent.addEventListener('abort', cancelChild, {once:true});
   try {
-    const r = await _uiReadJson('/api/zones/ut/status', child, 3000);
-    if (!_uiCurrent(ctx)) return null;
+    const r = await _uiReadJson(url, child, timeoutMs);
+    if (!_uiCurrent(ctx)) throw new Error('stale Zones subtab');
+    return r;
+  } finally {
+    parent.removeEventListener('abort', cancelChild);
+    child.abort();
+  }
+}
+async function _zonesUtStatus(ctx) {
+  if (window._zutRemote) return window._zutRemote;
+  try {
+    const r = await _zonesAuxGet(ctx, '/api/zones/ut/status', 3000);
     if (r.status === 403) return window._zutRemote = {ok: false, error: 'подключение аккаунта Telegram — только на телефоне с ботом (адрес 127.0.0.1)'};
     if (r.status < 200 || r.status >= 300 || !r.data || typeof r.data !== 'object')
       throw new Error('Telegram status unavailable');
     return r.data;
   } catch (e) {
     return {ok:false, error:'статус Telegram временно недоступен; остальные данные зон загружены'};
-  } finally {
-    parent.removeEventListener('abort', cancelChild);
-    child.abort();
   }
+}
+async function _zonesDetails(ctx, sub) {
+  try {
+    const r = await _zonesAuxGet(ctx, '/api/zones/details?view=' + sub, 8000);
+    const required = {rules:['learned','stopx_live','stopx_txt','conc'], anal:['learned','stats','approach','pb','pb_variant','pb_tg'], src:['own','own_exams','oc']}[sub];
+    if (r.status < 200 || r.status >= 300 || !r.data || typeof r.data !== 'object' || !required.every(k => Object.prototype.hasOwnProperty.call(r.data,k)))
+      throw new Error('Zones details unavailable');
+    return r.data;
+  } catch (e) { return null; }
+}
+function _zonesSubKey() {
+  let sub = window._zSub;
+  if (!sub) { try { sub = localStorage.getItem('zSub'); } catch (e) {} }
+  if (!['now', 'rules', 'anal', 'src'].includes(sub)) sub = 'now';
+  return sub;
+}
+function _zonesUnavailable(title) {
+  return `<div class="zcard"><div class="zh">${title}</div><div class="dim">Данные временно недоступны; не нулевая статистика. Повторю при следующем обновлении.</div></div>`;
 }
 function _zonesOptionalCard(title, build) {
   try { return build(); }
@@ -51200,23 +51371,48 @@ function refreshZones(mode) {
 }
 async function _refreshZones(_ctx) {
   const panel = document.getElementById('zonesPanel');
-  if (!panel || Date.now() - (window._zUp || 0) < 120000) return;   // a file dialog is open: don't rebuild the panel under it
+  if (!panel || Date.now() - (window._zUp || 0) < 120000) return;
   if (!panel.innerHTML.trim()) setPanelHtml(panel, '<div data-zones-loading class="dim">Загружаю зоны…</div>');
   let d;
   try {
-    const r = await _uiGet(_ctx, '/api/zones/status', true);
-    if (r.status < 200 || r.status >= 300 || !r.data || !Array.isArray(r.data.zones) || !Array.isArray(r.data.posts))
+    const r = await _uiGet(_ctx, '/api/zones/status?view=core', true);
+    if (r.status < 200 || r.status >= 300 || !r.data || !Array.isArray(r.data.zones))
       throw new Error('Invalid zones status');
     d = r.data;
   } catch (e) {
     _zonesRefreshError(panel, _ctx, 'Не удалось загрузить зоны. Если уже были данные, они сохранены до следующего успешного обновления.');
     return;
   }
-  const ut = await _zonesUtStatus(_ctx);
   if (!_uiCurrent(_ctx) || Date.now() - (window._zUp || 0) < 120000) return;
+  const sub = _zonesSubKey();
+  window._zSub = sub;
+  if (sub === 'now') {
+    _renderZones(panel, d, null, sub, 'ready');
+  } else {
+    // Render the core at once on entering a subtab; on periodic refreshes
+    // keep the old details visible until the new request succeeds or fails.
+    if (panel._zonesRenderedSub !== sub) _renderZones(panel, d, null, sub, 'loading');
+    const [details, ut] = await Promise.all([_zonesDetails(_ctx, sub),
+      sub === 'src' ? _zonesUtStatus(_ctx) : Promise.resolve(null)]);
+    if (!_uiCurrent(_ctx) || _zonesSubKey() !== sub || Date.now() - (window._zUp || 0) < 120000) return;
+    const merged = details ? {...d, ...details, field_errors: {...(d.field_errors || {}), ...(details.field_errors || {})}} : d;
+    // A successful full learned payload supersedes the lightweight summary.
+    if (details && Object.prototype.hasOwnProperty.call(details,'learned') && !(details.field_errors || {}).learned) delete merged.field_errors.learned;
+    _renderZones(panel, merged, ut, sub, details ? 'ready' : 'error');
+  }
+  clearTimeout(window._zLearnT);
+  if (((d.act || {}).learn || {}).running || ((d.act || {}).recheck || {}).running || ((d.act || {}).oc || {}).running) window._zLearnT = setTimeout(() => refreshZones(_uiPoll), 3000);
+}
+function _renderZones(panel, d, ut, sub, detailState) {
+  const fe = d.field_errors || {};
+  const detailReady = detailState === 'ready';
+  const fullRules = sub === 'rules' && detailReady && !fe.learned && !fe.params && !fe.tpv_live && !fe.stopx_live && !fe.stopx_txt && !fe.conc;
+  const fullAnal = sub === 'anal' && detailReady;
+  const srcReady = sub === 'src' && detailReady;
+  const ruleKnown = !fe.params && !fe.tpv_live && !!d.params;
   const p = d.params || {}, st = d.stats || {}, lr = d.learned || {};
   const deps = d.deps || {};
-  const warn = deps.ok ? '' : `<div style="padding:8px;margin-bottom:8px;background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:var(--r-sm);">⚠️ Распознавание скринов не установлено${deps.tesseract ? '' : ' (нет tesseract)'}${deps.pillow ? '' : ' (нет Pillow)'}. В Termux: <b>pkg install tesseract python-pillow</b>, потом перезапустите бота. Пока зоны можно добавлять вручную. <button onclick="zonesReparse('')" style="background:var(--ctl);border:none;color:var(--tx);padding:3px 8px;border-radius:var(--r-xs);">↻ распознать все заново</button></div>`;
+  const warn = fe.deps ? _zonesUnavailable('Распознавание скринов') : deps.ok ? '' : `<div style="padding:8px;margin-bottom:8px;background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:var(--r-sm);">⚠️ Распознавание скринов не установлено${deps.tesseract ? '' : ' (нет tesseract)'}${deps.pillow ? '' : ' (нет Pillow)'}. В Termux: <b>pkg install tesseract python-pillow</b>, потом перезапустите бота. Пока зоны можно добавлять вручную. <button onclick="zonesReparse('')" style="background:var(--ctl);border:none;color:var(--tx);padding:3px 8px;border-radius:var(--r-xs);">↻ распознать все заново</button></div>`;
   const tg = d.tg ? `перешлите пост со скрином боту в Telegram — он распознает и пришлёт, что нашёл${d.tg_error ? ` <span class="loss">(ошибка Telegram: ${d.tg_error})</span>` : ''}` : '<span class="loss">Telegram не настроен</span>';
   // v0.99.489 — the tab rewritten: a short summary first, then cards with tables
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -51227,20 +51423,21 @@ async function _refreshZones(_ctx) {
   const riskSrc = autoOn ? (lr.auto_risk ? 'авто-риск' : 'авто: перевеса нет → % из настроек') : 'из настроек';
   // --- 1. summary
   let banner;
-  if (!rs.n) banner = `<div class="zbanner warn">Пока мало отработанных зон, чтобы делать выводы.</div>`;
+  if (fe.learned) banner = `<div class="zbanner warn">Статистика правил временно недоступна.</div>`;
+  else if (!rs.n) banner = `<div class="zbanner warn">Пока мало отработанных зон, чтобы делать выводы.</div>`;
   else if ((rs.avg_r || 0) <= 0) banner = `<div class="zbanner neg"><b>Правила в минусе по истории:</b> в среднем ${sgR(rs.avg_r)} на сделку (${rs.n} сделок).<br>
       При минусовом среднем <b>никакой процент риска не даёт рост</b> — риск меняет только скорость потерь.
       ${d.autotrade ? '<br>⚠️ Автоторговля зон сейчас <b>включена</b> — на деньги лучше не торговать, пока статистика не станет плюсовой.' : ''}</div>`;
-  else banner = `<div class="zbanner pos"><b>Правила в плюсе по истории:</b> ${sgR(rs.avg_r)} на сделку (${rs.n} сделок)${rt && rt.best ? `, лучший риск ~${rt.best}%` : ''}.</div>`;
+  else banner = `<div class="zbanner pos"><b>Правила в плюсе по истории:</b> ${sgR(rs.avg_r)} на сделку (${rs.n} сделок)${lr.risk_tab && lr.risk_tab.best ? `, лучший риск ~${lr.risk_tab.best}%` : ''}.</div>`;
   const summary = card('🎯 Зоны — итог', `<div class="ztiles">
       ${tile('Автоторговля', d.autotrade ? '<span class="win">вкл</span>' : '<span class="dim">выкл</span>', d.autotrade ? '' : 'Настройки → Автоторговля → Зоны')}
       ${tile('Риск на сделку', riskNow == null ? '—' : `<span data-count="${riskNow}" data-suf="%">${riskNow}%</span>`, riskSrc)}
-      ${tile('Правила', 'лимитки по методичке', `стоп ${p.buf}% за зоной · тейк ${d.tpv_live ? 'по дневному ходу монеты' : '+' + p.tp + '% от средней' + (d.tp_user ? ' (свой)' : '')} — вкладка «Правила»`)}
+      ${tile('Правила', ruleKnown ? 'лимитки по методичке' : 'недоступно', ruleKnown ? `стоп ${p.buf}% за зоной · тейк ${d.tpv_live ? 'по дневному ходу монеты' : '+' + p.tp + '% от средней' + (d.tp_user ? ' (свой)' : '')} — вкладка «Правила»` : '')}
       ${tile('Результат правил', rs.n ? `<span class="${rs.avg_r > 0 ? 'win' : (rs.avg_r < 0 ? 'loss' : '')}" data-count="${rs.avg_r}" data-suf="R" data-sign="1">${fxSgR(rs.avg_r)}</span><span class="zn"> / сделку</span>` : '—', rs.n ? `${rs.n} сделок · WR ${rs.wr}%${rs.per_week != null ? ` · ~${rs.per_week} в неделю` : ''}` : '')}
     </div>${banner}`);
   // --- 2. how the bot trades now (v0.99.614 — tiles first, the numbers under «подробнее»)
   let ruleCard = '';
-  if (rs.n || lr.tp_auto) {
+  if (fullRules && (rs.n || lr.tp_auto)) {
     const tv = lr.tpv || {}, tl = d.tpv_live, tgr = tv.groups;
     const tpOf = (k, a) => k === 'none' ? 90 : Math.min(90, Math.max(0.5, Math.round(k * a * 10) / 10));
     const gTp = gn => { const k = tl && tl.groups && gn in tl.groups ? tl.groups[gn] : (tl ? tl.k : null);
@@ -51279,7 +51476,7 @@ async function _refreshZones(_ctx) {
   // --- 2c. why the result is what it is (v0.99.496)
   let diagCard = '';
   const dg = lr.diag;
-  if (dg && dg.n) {
+  if (fullAnal && !fe.learned && dg && dg.n) {
     const pc = x => Math.round(100 * x / dg.n) + '%';
     const tfTxt = Object.entries(dg.tf || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
     const worst = (dg.worst || []).map(w => `<tr onclick="zoneChart('${w.id}')" style="cursor:pointer;"><td>${(w.symbol || '').replace('_USDT', '')} ${w.side === 'long' ? 'лонг' : 'шорт'}<div class="dim">${zdate(w.t)} · ${w.tf}</div></td><td>${sgR(w.r)}<div class="dim">${w.result === 'WIN' ? 'тейк' : w.result === 'LOSS' ? 'стоп' : w.result === 'BE' ? 'бу' : w.result === 'AUTHOR_EXIT' ? 'пост автора' : 'время'}</div></td><td>${w.filled}/${w.legs}</td><td>${w.d0 > 0 ? '+' : ''}${w.d0}%<div class="dim">ширина ${w.width}%</div></td></tr>`).join('');
@@ -51306,7 +51503,7 @@ async function _refreshZones(_ctx) {
   }
   // --- 3. risk (v0.99.614 — bars)
   let riskCard = '';
-  if (rt) {
+  if (fullRules && rt) {
     const nowPc = rt.now != null ? rt.now : riskNow;   // v0.99.530 — exact rows for the risk in use and the best one
     const cur = rt.rows.reduce((a, r) => Math.abs(r.risk - nowPc) < Math.abs(a.risk - nowPc) ? r : a, rt.rows[0]);
     const top = rt.best != null ? (rt.rows.find(r => Math.abs(r.risk - rt.best) < 1e-6) || rt.rows.reduce((a, x) => x.all > a.all ? x : a)) : rt.rows.reduce((a, x) => x.all > a.all ? x : a);
@@ -51322,7 +51519,7 @@ async function _refreshZones(_ctx) {
   // --- 4. move toward the zone
   let apCard = '';
   const ap = d.approach || {};
-  if (ap.posts || (ap.rows || []).length) {
+  if (fullAnal && !fe.approach && (ap.posts || (ap.rows || []).length)) {
     const rows = (ap.rows || []).map(r => `<tr class="${ap.best && ap.best.sl === r.sl && ap.good ? 'zbest' : ''}"><td>${r.sl}%</td><td>${r.wr}%</td><td>${sgR(r.avg_r)}</td><td>${r.n}</td></tr>`).join('');
     apCard = card(`➡️ Движение к зоне ${ap.good && ap.best ? '<span class="pill pos">в плюсе</span>' : '<span class="pill">справка</span>'}`, `<div class="zsub" style="margin-top:0;">Посты, где все зоны с одной стороны от цены: вход сразу, тейк у ближайшей линии.</div>
       <div class="zkv" style="margin:6px 0;"><div>цена дошла до линии</div><div><b>${ap.reach_pct == null ? '—' : ap.reach_pct + '%'}</b> из ${ap.posts} постов</div>
@@ -51335,7 +51532,7 @@ async function _refreshZones(_ctx) {
   // v0.99.522 — "before the zone" entry hypotheses: a separate table
   let hypCard = '';
   const hy = ap.hyp;
-  if (hy && (hy.rows || []).length) {
+  if (fullAnal && !fe.approach && !fe.pb && !fe.pb_variant && !fe.pb_tg && hy && (hy.rows || []).length) {
     const tpN = {line: 'до 1-й линии', half: 'полпути', '2r': '2R', '3r': '3R'};
     const slT = v => v > 0 ? v + '%' : (-v) + '× пути';   // v0.99.656: a stop sized on the way to the line
     const pullT = v => v > 0 ? 'откат ' + v + '%' : (v < 0 ? 'откат ' + (-v) + '× пути' : 'сразу');   // v0.99.657
@@ -51379,7 +51576,7 @@ async function _refreshZones(_ctx) {
   }
   // --- 5. how the price behaves at the zones (reference)
   let behCard = '';
-  if (st.finished) {
+  if (fullAnal && !fe.stats && st.finished) {
     const r = st.reach || {};
     behCard = `<details class="zcard"><summary class="zh" style="margin:0;">📊 Как цена ведёт себя у зон</summary><div class="zkv" style="margin-top:8px;">
       <div>отработанных зон</div><div><b>${st.finished}</b>, дошла до 1-й линии в ${st.touched}</div>
@@ -51403,50 +51600,59 @@ async function _refreshZones(_ctx) {
   window._zTrain = !!d.train_mode;
   // v0.99.478 — real failures and skipped posts (not a zones screenshot / coin not
   // on Gate / an index) in two collapsed lists
-  const isSkip = x => x.skipped || x.not_listed || (!x.pending && (x.notes || []).some(n => n.includes('цветные зоны не найдены')));
+  const isSkip = x => x.skipped || x.not_listed || (!x.pending && (Array.isArray(x.notes) ? x.notes : []).some(n => typeof n === 'string' && n.includes('цветные зоны не найдены')));
   const badPosts = (d.posts || []).filter(x => !x.ok && !isSkip(x));
   const skipPosts = (d.posts || []).filter(x => !x.ok && isSkip(x));
   const postRow = x => `<div style="font-size:var(--fs-sm);margin-bottom:4px;">${isSkip(x) ? '⏭' : '⚠️'} пост ${zdate(x.post_time)}${x.symbol ? ' · ' + x.symbol.replace('_USDT', '') : ''}: ${[...new Set(x.notes || [])].join('; ') || 'не распознан'} · <a href="#" onclick="zoneShot('${x.id}');return false;" style="color:var(--acc);">скрин</a> ${x.pending ? ` · <a href="#" onclick="zonesSetSym('${x.id}');return false;" style="color:var(--pos);font-weight:700;">указать монету (зон: ${x.pending.zones.length})</a>` : ''} · <a href="#" onclick="zonesReparse('${x.id}');return false;" style="color:var(--acc);">↻ распознать заново</a> · <a href="#" onclick="zonesDelPost('${x.id}');return false;" style="color:var(--neg);">удалить</a></div>`;
-  const bad = (badPosts.length ? `<details style="margin-bottom:6px;"><summary style="cursor:pointer;font-size:var(--fs-sm);">⚠️ распознано не полностью — ${badPosts.length} (нужна монета или проверка)</summary>${badPosts.slice(0, 40).map(postRow).join('')}</details>` : '')
-    + (skipPosts.length ? `<details style="margin-bottom:6px;"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">⏭ пропущено, не по шаблону — ${skipPosts.length}</summary>${skipPosts.slice(0, 40).map(postRow).join('')}</details>` : '');
-  clearTimeout(window._zLearnT);   // while the history is being recounted: refresh every 3 s
-  if (((d.act || {}).learn || {}).running || ((d.act || {}).recheck || {}).running || ((d.act || {}).oc || {}).running) window._zLearnT = setTimeout(() => refreshZones(_uiPoll), 3000);
-  // v0.99.614 — user: "переоформить, чтобы не набор текста и таблиц": four sub-tabs instead of one long page
-  let sub = window._zSub;
-  if (!sub) { try { sub = localStorage.getItem('zSub'); } catch (e) {} }
-  if (!['now', 'rules', 'anal', 'src'].includes(sub)) sub = 'now';
-  window._zSub = sub;
+  const bad = srcReady ? ((badPosts.length ? `<details style="margin-bottom:6px;"><summary style="cursor:pointer;font-size:var(--fs-sm);">⚠️ распознано не полностью — ${badPosts.length} (нужна монета или проверка)</summary>${badPosts.slice(0, 40).map(postRow).join('')}</details>` : '')
+    + (skipPosts.length ? `<details style="margin-bottom:6px;"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">⏭ пропущено, не по шаблону — ${skipPosts.length}</summary>${skipPosts.slice(0, 40).map(postRow).join('')}</details>` : '')) : '';
   const segs = [['now', 'Сейчас', act.length || ''], ['rules', 'Правила', ''], ['anal', 'Анализ', ''], ['src', 'Источники', badPosts.length ? '⚠️' + badPosts.length : '']];
   const pane = (k, html) => `<div class="zpane${k === sub ? ' on' : ''}" data-zp="${k}">${html}</div>`;
-  setPanelHtml(panel, `<div class="fx-zpanel ${fxNew('zones:panel')}">${warn}
-    <div class="zseg">${segs.map(([k, t, c]) => `<button class="${k === sub ? 'on' : ''}" data-zs="${k}" onclick="zonesSub('${k}')">${t}${c !== '' ? `<span class="zc">${c}</span>` : ''}</button>`).join('')}</div>
-    ${pane('now', `${zStatusHtml(d)}
-      ${summary}
-      ${zmHtml(d, zmZ)}
-      <div class="zsec">Активные зоны автора (${act.length})</div>
-      <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 8px;">${d.autotrade ? 'по этим постам бот ставит лимитки на бирже, когда цена подходит' : 'автоторговля выкл — только отслеживаю'}</div>
-      ${act.length ? zonePostBlocks(act) : '<div class="dim" style="margin-bottom:10px;">нет — новые посты из группы появятся здесь</div>'}
-      ${zoneTradesHtml(closedTr)}`)}
-    ${pane('rules', `<div class="dim" style="font-size:var(--fs-sm);margin:0 0 8px;">Что бот ставит на бирже и почему — всё подобрано на истории постов: выбор на старых, проверка на новых.</div>
-      ${ruleCard}${zonesTpvCard(lr.tpv, card, d)}${zonesStopxCard(lr.stopx, card, d)}${riskCard}`)}
-    ${pane('anal', `<div class="dim" style="font-size:var(--fs-sm);margin:0 0 8px;">Справка: откуда такие итоги и что ещё проверялось. На торговлю напрямую не влияет.</div>
-      ${(diagCard + apCard + hypCard + behCard) || '<div class="dim">пока пусто — появится после обучения на истории постов</div>'}`)}
-    ${pane('src', `${_zonesOptionalCard('📡 Telegram', () => zutHtml(ut))}
+  const detailFallback = detailState === 'loading' ? '<div class="dim">Загружаю подробности…</div>' : _zonesUnavailable('Подробности зон');
+  const partial = Object.keys(fe);
+  const labels = {zones:'зоны',posts:'посты',learned:'обучение',params:'параметры',tpv_live:'тейк',zm:'сильные зоны',act:'монитор',deps:'распознавание',stopx_live:'стоп',stopx_txt:'описание стопа',conc:'залог',stats:'статистика',approach:'движение к зоне',pb:'откаты',pb_variant:'вариант откатов',pb_tg:'Telegram откатов',own:'наш поиск',own_exams:'экзамены',oc:'поиск по результату'};
+  const partialText = partial.length ? `<div class="zbanner warn">Некоторые данные зон временно недоступны: ${partial.map(k => labels[k] || 'данные').join(', ')}. ${(fe.zones && fe.zones.omitted != null) || (fe.posts && fe.posts.omitted != null) ? 'Отображены доступные записи; число записей может быть неполным.' : ''}</div>` : '';
+  const strong = fe.zm ? _zonesUnavailable('🎯 Сильные зоны: статистика') + (zmZ.filter(z => ['watch','in_trade'].includes(z.status)).length ? zonePostBlocks(zmZ.filter(z => ['watch','in_trade'].includes(z.status))) : '') : zmHtml(d, zmZ);
+  const rulesHtml = sub !== 'rules' ? '<div class="dim">Подробности загружаются при выборе вкладки.</div>' : !detailReady ? detailFallback : !fullRules ? _zonesUnavailable('Правила и риск') : `<div class="dim" style="font-size:var(--fs-sm);margin:0 0 8px;">Что бот ставит на бирже и почему — всё подобрано на истории постов: выбор на старых, проверка на новых.</div>
+      ${ruleCard}${zonesTpvCard(lr.tpv, card, d)}${zonesStopxCard(lr.stopx, card, d)}${riskCard}`;
+  const analysisMissing = ['learned','approach','stats','pb','pb_variant','pb_tg'].some(k => fe[k]);
+  const analHtml = sub !== 'anal' ? '<div class="dim">Подробности загружаются при выборе вкладки.</div>' : !detailReady ? detailFallback : `<div class="dim" style="font-size:var(--fs-sm);margin:0 0 8px;">Справка: откуда такие итоги и что ещё проверялось. На торговлю напрямую не влияет.</div>
+      ${analysisMissing ? _zonesUnavailable('Часть анализа') : ''}${(diagCard + apCard + hypCard + behCard) || (analysisMissing ? '' : '<div class="dim">пока пусто — появится после обучения на истории постов</div>')}`;
+  const srcHtml = sub !== 'src' ? '<div class="dim">Подробности загружаются при выборе вкладки.</div>' : !srcReady ? detailFallback : `${_zonesOptionalCard('📡 Telegram', () => zutHtml(ut))}
       <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 10px;">или ${tg}. Зелёная зона — лонг, красная — шорт; линии внутри зоны — точки входа.</div>
       ${bad ? `<div style="margin-bottom:8px;">${bad}</div>` : ''}
       <div class="zsec">🔎 Наши зоны — ${d.autotrade_own ? 'наш поиск торгует, поиск по результату — наблюдение' : 'только наблюдение, на биржу не идут'}</div>
-      ${_zonesOptionalCard('🔎 Наши зоны', () => ownHtml(d, ownZ))}
-      ${_zonesOptionalCard('🔎 Поиск по результату', () => ocHtml(d, ocZ))}
+      ${fe.own || fe.own_exams ? _zonesUnavailable('🔎 Наши зоны') + zonePostBlocks(ownZ) : _zonesOptionalCard('🔎 Наши зоны', () => ownHtml(d, ownZ))}
+      ${fe.oc ? _zonesUnavailable('🔎 Поиск по результату') + zonePostBlocks(ocZ) : _zonesOptionalCard('🔎 Поиск по результату', () => ocHtml(d, ocZ))}
       ${trn.length ? `<details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">📚 обучение (${trn.length}, ждут итога: ${trn.filter(z => z.status === 'train').length})</summary>${zonePostBlocks(trn)}</details>` : ''}
-      <details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">архив (${arch.length})</summary>${zonePostBlocks(arch)}</details>`)}
+      <details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">архив (${arch.length})</summary>${zonePostBlocks(arch)}</details>`;
+  setPanelHtml(panel, `<div class="fx-zpanel ${fxNew('zones:panel')}">${warn}${partialText}
+    <div class="zseg">${segs.map(([k, t, c]) => `<button class="${k === sub ? 'on' : ''}" data-zs="${k}" onclick="zonesSub('${k}')">${t}${c !== '' ? `<span class="zc">${c}</span>` : ''}</button>`).join('')}</div>
+    ${pane('now', `${fe.act ? _zonesUnavailable('📟 Состояние') : zStatusHtml(d)}
+      ${summary}
+      ${strong}
+      <div class="zsec">Активные зоны автора (${act.length})</div>
+      <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 8px;">${d.autotrade ? 'по этим постам бот ставит лимитки на бирже, когда цена подходит' : 'автоторговля выкл — только отслеживаю'}</div>
+      ${act.length ? zonePostBlocks(act) : (fe.zones ? '<div class="dim">Часть записей недоступна</div>' : '<div class="dim" style="margin-bottom:10px;">нет — новые посты из группы появятся здесь</div>')}
+      ${zoneTradesHtml(closedTr)}`)}
+    ${pane('rules', rulesHtml)}
+    ${pane('anal', analHtml)}
+    ${pane('src', srcHtml)}
     </div>`);
+  panel._zonesRenderedSub = sub;
   fxCountUp(panel);
 }
-function zonesSub(k) {   // v0.99.614 — switch the sub-tab without a reload
+function zonesSub(k) {
+  if (!['now', 'rules', 'anal', 'src'].includes(k)) return;
+  if (_zonesSubKey() === k) return;
   window._zSub = k;
   try { localStorage.setItem('zSub', k); } catch (e) {}
   document.querySelectorAll('#zonesPanel .zseg button').forEach(b => b.classList.toggle('on', b.dataset.zs === k));
   document.querySelectorAll('#zonesPanel .zpane').forEach(x => x.classList.toggle('on', x.dataset.zp === k));
+  // A subtab change is a new read; an in-flight detail cannot redraw the new view.
+  const job = _uiJobs.get('Zones');
+  if (job) job.ctx.controller.abort();
+  refreshZones();
 }
 async function zonesPost(url, body) {
   try {
@@ -51524,7 +51730,7 @@ function ownHtml(d, ownZ) {   // v0.99.615 — tiles and bars on top, the text u
     <div class="zh">🔎 Наш поиск зон ${o.scan_on ? `<span class="pill${d.autotrade_own ? ' pos' : ''}">${d.autotrade_own ? 'торгует' : 'наблюдение'}</span>` : '<span class="pill neg">выключен в настройках</span>'}</div>
     <div class="dim hintx">Бот сам ищет зоны по свечам и учится находить такие же, как у автора: перед каждым постом проверяет, были ли зоны автора среди трёх его лучших.</div>
     <div class="ztiles z3" style="margin-top:8px;">
-      ${tile('обучение', o.model ? '<span class="win">готово</span>' : `${o.pos || 0}/${need}`, (o.model ? `на ${o.model.n} примерах` : 'совпавших зон') + bar(learnPct, 'var(--acc)'))}
+      ${tile('обучение', o.model ? '<span class="win">готово</span>' : o.model_pending ? 'ожидает расчёта' : `${o.pos || 0}/${need}`, (o.model ? `на ${o.model.n} примерах` : `${o.pos || 0} совпавших зон`) + bar(learnPct, 'var(--acc)'))}
       ${tile('нашёл сам', o.recall == null ? '—' : o.recall + '%', `${o.hits || 0} из ${o.exams || 0} зон автора` + (o.recall != null ? bar(o.recall, 'var(--pos)') : ''))}
       ${tile('наши зоны', o.own_active || 0, `активных · отработало ${o.own_done || 0}${o.own_avg_r != null ? `, ${sgR(o.own_avg_r)}` : ''}`)}
     </div>
