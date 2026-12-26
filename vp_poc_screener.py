@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.799"
+APP_VERSION = "0.99.800"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -682,23 +682,12 @@ TELEGRAM_ENABLED = os.environ.get("VP_TG_ENABLED", "1") == "1"  # separate from 
 # above — lets someone mute just one signal source without losing alerts
 # from the other.
 TELEGRAM_ALERTS_VP = os.environ.get("VP_TG_ALERTS_VP", "1") == "1"
-# v0.99.128 — network-instability alert, per direct user request
-# ("Давай слать в телеграм увед при такой ошибке, когда сеть плохая и
-# read time out") prompted by a real screenshot showing a sustained
-# multi-hour patch of "Read timed out"/ConnectionError entries across
-# many different functions (lsw_backtest, mirror_live, mirror_backtest,
-# magnified profile, msnr_backtest_loop) — a genuinely different
-# situation from one isolated blip (which every fetch function here
-# already retries through on its own without needing an alert at all).
-# This fires ONCE per sustained bad patch (NETWORK_ALERT_THRESHOLD
-# network-flavored log_error() calls within NETWORK_ALERT_WINDOW_SEC),
-# not per individual timeout — a single retried-through blip stays
-# silent, only a real sustained patch (the kind that outlasts every
-# function's own built-in retry budget) triggers this.
+# Network alerts are based on confirmed outages, not parallel log volume.
 TELEGRAM_ALERTS_NETWORK = os.environ.get("VP_TG_ALERTS_NETWORK", "1") == "1"
-NETWORK_ALERT_WINDOW_SEC = int(os.environ.get("VP_NETWORK_ALERT_WINDOW_SEC", 600))  # 10 min rolling window
-NETWORK_ALERT_THRESHOLD = int(os.environ.get("VP_NETWORK_ALERT_THRESHOLD", 5))  # this many network-flavored errors inside the window before alerting
-NETWORK_ALERT_COOLDOWN_SEC = int(os.environ.get("VP_NETWORK_ALERT_COOLDOWN_SEC", 1800))  # 30 min — don't re-alert more often than this even if the bad patch continues
+NETWORK_ALERT_WINDOW_SEC = max(60, int(os.environ.get("VP_NETWORK_ALERT_WINDOW_SEC", 600)))
+NETWORK_ALERT_THRESHOLD = max(1, int(os.environ.get("VP_NETWORK_ALERT_THRESHOLD", 5)))
+NETWORK_ALERT_CHECK_SEC = 60
+NETWORK_ALERT_CONFIRM_SEC = 120
 TELEGRAM_ALERTS_HOURLY = os.environ.get("VP_TG_ALERTS_HOURLY", "1") == "1"
 TELEGRAM_ALERTS_MSNR = os.environ.get("VP_TG_ALERTS_MSNR", "1") == "1"
 TELEGRAM_ALERTS_FT5 = os.environ.get("VP_TG_ALERTS_FT5", "1") == "1"
@@ -3467,12 +3456,146 @@ def data_quality_check(candles):
     return True, None
 
 
-_NETWORK_ERROR_MARKERS = ("Read timed out", "ConnectionError", "Connection broken",
+# Network incident detection. A burst of parallel requests is only a reason to
+# check the affected service, not evidence of an outage.
+_NETWORK_ERROR_MARKERS = ("Read timed out", "ReadTimeout", "ConnectTimeout", "ConnectionError", "Connection broken",
                            "Failed to establish a new connection", "Max retries exceeded",
-                           "Connection aborted", "Connection reset")
-_network_error_timestamps = []  # sliding window of recent network-flavored log_error() calls
+                           "Connection aborted", "Connection reset", "NameResolution", "RemoteDisconnected",
+                           "network error", "нет связи")
 _network_error_lock = threading.Lock()
-_network_alert_last_sent = 0.0
+_network_public = {}
+_network_private = {"first": None, "last": None, "count": 0, "alerted": False}
+_NETWORK_LABELS = {"binance": "Binance", "gate": "Gate (рыночные данные)"}
+
+
+def _network_service(text):
+    t = text.lower()
+    # Telegram/GitHub errors must never diagnose the exchange's network.
+    if re.search(r"telegram|api\.telegram\.org|github", t):
+        return None
+    if re.search(r"\bbinance\b|binance\.com", t):
+        return "binance"
+    if re.search(r"\bgate(?:io)?\b|gateio\.ws", t):
+        return "gate"
+    return None
+
+
+def _network_note(text, now=None):
+    if not TELEGRAM_ALERTS_NETWORK or not any(marker.lower() in text.lower() for marker in _NETWORK_ERROR_MARKERS):
+        return
+    service = _network_service(text)
+    if service is None:
+        return
+    now = time.monotonic() if now is None else now
+    with _network_error_lock:
+        state = _network_public.setdefault(service, {"events": deque(maxlen=NETWORK_ALERT_THRESHOLD),
+                                                     "active": False, "first": None, "failed": 0, "alerted": False})
+        events = state["events"]
+        events.append(now)
+        while events and events[0] < now - NETWORK_ALERT_WINDOW_SEC:
+            events.popleft()
+        if len(events) >= NETWORK_ALERT_THRESHOLD:
+            state["active"] = True
+
+
+def _network_probe(service):
+    """Only a small, read-only market-data request; never an order or a key."""
+    try:
+        if service == "binance":
+            r = requests.get(BNF_BASE + "/fapi/v1/ticker/price", params={"symbol": "BTCUSDT"}, timeout=8)
+            r.raise_for_status()
+            data = r.json()
+            return data.get("symbol") == "BTCUSDT" and float(data["price"]) > 0
+        if service == "gate":
+            r = requests.get(GATE_BASE + "/futures/usdt/tickers", params={"contract": "BTC_USDT"}, timeout=8)
+            r.raise_for_status()
+            data = r.json()
+            return any(row.get("contract") == "BTC_USDT" and float(row["last"]) > 0 for row in data)
+    except Exception:
+        # Probe errors do not feed back into log_error / the alert counter.
+        return False
+    return False
+
+
+def _network_check(now=None, probe=None):
+    """Called by one dedicated watchdog; never block trading/scan workers."""
+    if not TELEGRAM_ALERTS_NETWORK:
+        with _network_error_lock:
+            _network_public.clear()
+        return
+    with _network_error_lock:
+        services = [key for key, st in _network_public.items() if st["active"]]
+    for service in services:
+        healthy = (probe or _network_probe)(service)
+        ts = time.monotonic() if now is None else now
+        notice = None
+        with _network_error_lock:
+            st = _network_public.get(service)
+            if not st or not st["active"]:
+                continue
+            if healthy:
+                if st["alerted"]:
+                    notice = f"✅ {_NETWORK_LABELS[service]}: получение рыночных данных восстановлено."
+                _network_public.pop(service, None)
+            else:
+                if st["first"] is None:
+                    st["first"] = ts
+                st["failed"] += 1
+                if (not st["alerted"] and st["failed"] >= 3
+                        and ts - st["first"] >= NETWORK_ALERT_CONFIRM_SEC):
+                    # If the account API is already down, its alert is more actionable.
+                    if service == "binance" and _network_private["alerted"]:
+                        continue
+                    st["alerted"] = True
+                    mins = int((ts - st["first"]) / 60)
+                    notice = (f"⚠️ {_NETWORK_LABELS[service]}: контрольные запросы рыночных данных не проходят "
+                              f"уже {mins} мин. Данные могут отставать. Проверь интернет/VPN."
+                              + (" Если есть открытые позиции, проверь их на Binance." if service == "binance" else ""))
+        if notice:
+            send_telegram(notice, category="network")
+
+
+def _network_signed_result(ok, now=None):
+    """Observe actual Binance signed HTTP traffic, without doing extra account
+    requests. An HTTP reply proves transport only, not order success."""
+    now = time.monotonic() if now is None else now
+    notice = None
+    with _network_error_lock:
+        st = _network_private
+        if not TELEGRAM_ALERTS_NETWORK:
+            st.update(first=None, last=None, count=0, alerted=False)
+            return
+        if ok:
+            if st["alerted"]:
+                notice = "✅ Binance: связь с API счёта восстановлена (проверка ордеров выполняется отдельно)."
+            st.update(first=None, last=None, count=0, alerted=False)
+        else:
+            if st["first"] is None or (not st["alerted"] and now - st["last"] > NETWORK_ALERT_WINDOW_SEC):
+                st.update(first=now, count=0)
+            st["last"] = now
+            st["count"] += 1
+            if (not st["alerted"] and st["count"] >= 3
+                    and now - st["first"] >= NETWORK_ALERT_CONFIRM_SEC):
+                st["alerted"] = True
+                notice = ("⚠️ Binance: API счёта не отвечает на повторные запросы уже "
+                          f"{int((now - st['first']) / 60)} мин. Бот может не видеть позиции/ордера. "
+                          "Проверь связь и открытые позиции на бирже вручную.")
+    if notice:
+        try:
+            send_telegram(notice, category="network")
+        except Exception:
+            pass  # monitoring must not change the result of a signed request
+
+
+def network_health_watchdog():
+    while True:
+        time.sleep(NETWORK_ALERT_CHECK_SEC)
+        try:
+            _network_check()
+        except Exception as e:
+            # Isolate the watchdog from notification and trading workers.
+            print("[network watchdog]", type(e).__name__)
+
 
 # v0.99.129 — Russian prefix for the error log, per direct user request
 # ("код ошибки оставим... писать на русском, чтобы мне сразу понятно
@@ -3651,7 +3774,7 @@ def log_level(text):
     t = str(text)
     if any(rx.search(t) for rx in _LVL_INFO):
         return "info"
-    if any(mk in t for mk in _LVL_WARN) and not any(mk in t for mk in ("SL placement ALSO failed", "breakeven SL failed")):
+    if any(mk in t for mk in _LVL_WARN) and not any(mk in t for mk in ("SL placement ALSO failed", "breakeven SL failed", "missing SL, auto-heal retry failed", "UNPROTECTED", "genuinely unprotected")):
         return "warn"
     return "error"
 
@@ -3667,27 +3790,7 @@ def log_error(msg):
         STATE["errors"].append({"t": time.time(), "msg": text[:550], "ru": ru, "lvl": log_level(text)})
         if "binance" in text.lower():   # v0.99.726 — kept longer for the lab upload (the 30 above roll over in minutes)
             _BN_ERRORS.append({"t": int(time.time()), "msg": text[:400]})
-    if any(marker in text for marker in _NETWORK_ERROR_MARKERS):
-        now = time.time()
-        with _network_error_lock:
-            _network_error_timestamps.append(now)
-            cutoff = now - NETWORK_ALERT_WINDOW_SEC
-            while _network_error_timestamps and _network_error_timestamps[0] < cutoff:
-                _network_error_timestamps.pop(0)
-            count = len(_network_error_timestamps)
-            global _network_alert_last_sent
-            should_alert = (count >= NETWORK_ALERT_THRESHOLD
-                             and now - _network_alert_last_sent >= NETWORK_ALERT_COOLDOWN_SEC)
-            if should_alert:
-                _network_alert_last_sent = now
-        if should_alert:
-            window_min = NETWORK_ALERT_WINDOW_SEC // 60
-            send_telegram(
-                f"⚠️ Сеть нестабильна: {count} сетевых ошибок (Read timed out / ConnectionError) "
-                f"за последние {window_min} мин. Сбор данных и бэктесты могут отставать — "
-                f"открытые позиции и стопы это не затрагивает.",
-                category="network",
-            )
+    _network_note(text)
 
 
 # ----------------------------------------------------------------------------
@@ -36953,9 +37056,13 @@ def bnf_req(method, path, params=None, signed=True, base=BNF_BASE, timeout=15):
     try:
         r = requests.request(method, base + path + ("?" + qs if qs else ""), headers={"X-MBX-APIKEY": key} if key else {}, timeout=timeout)
     except Exception as e:
+        if signed and isinstance(e, RETRYABLE_NETWORK_EXCEPTIONS):
+            _network_signed_result(False)
         err = BinanceError(None, f"нет связи: {e}")
         err.net = True   # v0.99.792 — no answer at all: the request may or may not have reached Binance
         raise err
+    if signed:
+        _network_signed_result(True)
     try:
         j = r.json()
     except ValueError:
@@ -46459,7 +46566,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="label">Нестабильность сети</div>
-          <div class="sub">разово, когда за 10 минут накопилось 5+ сетевых ошибок (Read timed out / ConnectionError) — не про открытые позиции, только про сбор данных</div>
+          <div class="sub">только после подтверждённого сбоя: 3 проверки за ≥2 минуты, либо повторные сбои API счёта Binance; разово до восстановления. Аварийные сообщения об ордерах не отключает</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramNetwork"><span class="switchSlider"></span></label>
       </div>
@@ -53753,6 +53860,7 @@ if __name__ == "__main__":
     for _n in LOOP_MAX_GAP_SEC:  # v0.99.322 — seed so startup delays (up to 12 min) don't read as stalls
         heartbeat(_n)
     threading.Thread(target=system_health_watchdog, daemon=True).start()
+    threading.Thread(target=network_health_watchdog, daemon=True).start()
     threading.Thread(target=risk_autotune_loop, daemon=True).start()
     port = int(os.environ.get("VP_PORT", 8080))
     tg_status = "настроен" if (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID) else "не настроен"
