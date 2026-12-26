@@ -47,12 +47,13 @@ jobs:
       NEEDS_DATA: ${{ matrix.needs_data }}
       REQUESTED_MODULE: ${{ inputs.module || 'all' }}
       REQUESTED_CUT: ${{ inputs.cut_at }}
-      LABSTORE: ${{ runner.temp }}/secondary-lab
-      DATA_ROOT: ${{ runner.temp }}/secondary-data
-      OUT: ${{ runner.temp }}/secondary-results
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "4"
     steps:
+      # runner.temp exists only once the runner has started; job-level env cannot use it.
+      - name: Initialize temporary paths
+        run: |
+          printf 'LABSTORE=%s/secondary-lab\nDATA_ROOT=%s/secondary-data\nOUT=%s/secondary-results\n' "$RUNNER_TEMP" "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
         if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
         with:
