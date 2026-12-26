@@ -9,6 +9,7 @@ NAMES = {"cfl": ("🔄 Классика", "vp_cfl_model.json"), "dlm": ("⚡ Л�
          "dlm2h": ("⚡ Лимитки 2ч", "vp_dlm_model.json")}   # after "dlm": its file carries the 4h streams of that step when they were accepted
 DONE = ("cfl", "smc", "htf", "ema", "dlm", "dlm2h")   # the models whose recipe the fallback runs (the rest: not moved here yet — they stay)
 rows, acc = [], []
+report_selected = []  # informational only; actual existing copy decisions
 for k, (nm, fn) in NAMES.items():
     import glob
     rp = (glob.glob(os.path.join(ARTS, "*", f"{k}_report.json")) + [os.path.join(ARTS, k, f"{k}_report.json")])[0]
@@ -20,6 +21,7 @@ for k, (nm, fn) in NAMES.items():
     r = json.load(open(rp))
     if r.get("ok") and os.path.exists(os.path.join(adir, fn)):
         shutil.copy(os.path.join(adir, fn), os.path.join(ROOT, fn)); acc.append(nm)
+        report_selected.append(k)
         rows.append((nm, "✅", r.get("why", "")))
     else:
         rows.append((nm, "⏸", (r.get("why") or "не принято") + " — модель прежняя"))
@@ -30,4 +32,13 @@ out += ["", "Принятые модели бот возьмёт из main в т
 log = os.path.join(HERE, "YEARLY_LOG.md")
 with open(log, "a") as f:
     f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M', time.gmtime())} UTC — {head}\n" + "\n".join(f"- {a}: {b} {c}" for a, b, c in rows) + "\n")
+# Optional status sidecar for report-only publisher. No changes to decisions.
+if os.environ.get("YEARLY_SELECTED_REPORT"):
+    try:
+        dst = os.environ["YEARLY_SELECTED_REPORT"]
+        with open(dst + ".tmp", "w") as f:
+            json.dump({"selected": report_selected}, f)
+        os.replace(dst + ".tmp", dst)
+    except OSError:
+        print("::warning::could not write report-only selection sidecar", file=sys.stderr)
 print("\n".join(out))

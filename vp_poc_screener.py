@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.800"
+APP_VERSION = "0.99.801"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -26907,13 +26907,18 @@ _TRADE_MOD_NAMES = {"rbx": "📈 Пробой", "rbs": "🚀 Пробой 4ч", 
                     "zones_own": "Зоны · 🔎 наш поиск", "zones_appr": "Зоны · движение к зоне", "zones_pb": "Зоны · 🧪 откат"}
 
 
-def tg_outbox_push(text):
+def tg_outbox_push(text, reply_markup=None, plain=False):
     """any message through the disk queue (no network / restart = later, not lost)"""
     if not (TELEGRAM_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
     zones_outbox_load()
     with _zones_outbox_lock:
-        _zones_outbox.append({"t": time.time(), "text": text})
+        item = {"t": time.time(), "text": text}
+        if reply_markup is not None:
+            item["reply_markup"] = reply_markup
+        if plain:
+            item["plain"] = True
+        _zones_outbox.append(item)
         del _zones_outbox[:-300]
     _zones_outbox_save()
     _zones_outbox_event.set()
@@ -26991,6 +26996,8 @@ def zones_outbox_loop():
             body = {"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000]}
             if not item.get("plain"):
                 body["parse_mode"] = "HTML"
+            if item.get("reply_markup"):
+                body["reply_markup"] = item["reply_markup"]
             r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=body, timeout=15)
             if r.ok or r.status_code == 403:
                 with _zones_outbox_lock:
@@ -28578,7 +28585,7 @@ def zones_tg_loop():
             with _zones_lock:
                 off = ZONES.get("tg_offset") or 0
             r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
-                             params={"offset": off, "timeout": 50, "allowed_updates": json.dumps(["message"])},
+                             params={"offset": off, "timeout": 50, "allowed_updates": json.dumps(["message", "callback_query"])},
                              timeout=70)
             d = r.json()
             if not d.get("ok"):
@@ -28589,13 +28596,17 @@ def zones_tg_loop():
             for u in d.get("result", []):
                 with _zones_lock:
                     ZONES["tg_offset"] = u["update_id"] + 1
+                if u.get("callback_query"):
+                    zones_save()
+                    retrain_callback(u["callback_query"])
+                    continue
                 msg = u.get("message") or {}
                 if str((msg.get("chat") or {}).get("id")) != str(TELEGRAM_CHAT_ID):
                     continue
                 txt = (msg.get("text") or "").strip()
                 if txt.startswith("/") and not msg.get("photo"):
                     zones_save()   # the offset is past this command: a restart never repeats it
-                    if bot_command(txt, msg.get("date")):
+                    if retrain_models_command(msg, txt) or bot_command(txt, msg.get("date")):
                         continue
                 if False and txt.lower().lstrip("/") in ("обучение вкл", "обучение выкл", "обучение", "train"):   # v0.99.480 — removed
                     with _zones_lock:
@@ -29805,6 +29816,7 @@ BOT_COMMANDS_HELP = ("Команды бота:\n/ping — на связи ли �
                      "/restart — перезапустить\n/status — версия, время работы, зоны и сделки\n"
                      "/orders — сколько сейчас лимиток P/R, лимиток на бирже и активных сделок\n"
                      "/happ <ссылка подписки> — обновить подписку в Happ на телефоне бота (потом бот вернёт свою страницу)\n"
+                     "/models — последние отчёты переобучения и решения по моделям\n"
                      "/help — эта подсказка")
 _PAGE_SEEN = {"t": 0.0, "hid": 0.0}   # v0.99.789 — when the bot's page last said it is on screen / went off it (/api/boot?vis=…)
 HAPP_BACK_S = 25          # Happ's time to fetch the subscription before the bot's page comes back over it
@@ -34055,6 +34067,475 @@ def model_refresh_loop():
         except Exception as e:
             log_error(f"model_refresh_loop: {e}")
         time.sleep(24 * 3600)
+
+
+# v0.99.801 — candidate decisions belong to the owner in the trading bot's
+# private Telegram chat. Workflows only publish public research artifacts to
+# a separate branch. Nothing is deployed by polling or by receiving a report.
+_RETRAIN_REPORT_BRANCH = "retrain-reports"
+_RETRAIN_REPORT_FEEDS = ("extra-yearly", "pr-monthly", "yearly-fallback")
+_RETRAIN_FEED_MODULES = {"extra-yearly": {"zones", "neuro", "cascade", "rbx"}, "pr-monthly": {"prv"},
+                         "yearly-fallback": {"dlm", "smc", "htf", "cfl", "ema"}}
+_RETRAIN_REPORT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vp_retrain_review.json")
+_RETRAIN_REVIEW_LOCK = threading.RLock()
+_RETRAIN_DECISION_LOCK = threading.Lock()
+_RETRAIN_POLL_LOCK = threading.Lock()
+_RETRAIN_REVIEW = None
+_RETRAIN_CANDIDATES = {"zones": ("vp_zones_model.json", 4), "neuro": ("vp_neuro_model.json", 5),
+                       "cascade": ("vp_cas_model.json", 2)}
+_RETRAIN_NAMES = {"zones": "🎯 Сильные зоны", "neuro": "🧠 Neuro", "cascade": "🌊 Каскад",
+                  "rbx": "📈 Пробой", "prv": "P/R", "dlm": "⚡ Лимитки",
+                  "smc": "🧱 SMC", "htf": "📏 HTF", "cfl": "🔄 Классика", "ema": "📐 EMA"}
+_RETRAIN_STATUS = {"candidate": "кандидат прошёл отдельную проверку", "rejected": "отклонена",
+                   "audit": "аудит правил", "blocked": "проверка не завершена", "accepted": "принята автоматически"}
+
+
+def _rr_git_sha(raw):
+    return hashlib.sha1(("blob %d\0" % len(raw)).encode() + raw).hexdigest()
+
+
+def _rr_owner(message, actor):
+    chat = (message or {}).get("chat") or {}
+    actor = actor or {}
+    return (chat.get("type") == "private" and str(chat.get("id")) == str(TELEGRAM_CHAT_ID)
+            and str(actor.get("id")) == str(chat.get("id")) and not actor.get("is_bot")
+            and str(TELEGRAM_CHAT_ID).isdigit())
+
+
+def _rr_hex(s, n):
+    return isinstance(s, str) and re.fullmatch(r"[0-9a-f]{"+str(n)+r"}", s) is not None
+
+
+def _rr_validate_manifest(feed, data, now=None):
+    now = int(time.time()) if now is None else int(now)
+    if feed not in _RETRAIN_REPORT_FEEDS or not isinstance(data, dict):
+        raise ValueError("неверный отчёт")
+    run = data.get("run_id")
+    created = data.get("created_at")
+    if (data.get("schema") != 1 or data.get("kind") != feed or not isinstance(run, str)
+            or not re.fullmatch(r"[0-9]{1,24}(?:[-.][0-9]{1,10})?", run) or isinstance(created, bool)
+            or not isinstance(created, int) or not 1700000000 <= created <= now + 600):
+        raise ValueError("неверная версия отчёта или идентификатор запуска")
+    items = data.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= 12:
+        raise ValueError("неверный список модулей")
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("неверная строка")
+        key = item.get("module")
+        status = item.get("status")
+        if key not in _RETRAIN_FEED_MODULES[feed] or key in seen or status not in _RETRAIN_STATUS:
+            raise ValueError("неизвестный модуль или статус")
+        seen.add(key)
+        if status == "candidate":
+            if feed != "extra-yearly" or key not in _RETRAIN_CANDIDATES:
+                raise ValueError("кандидат не разрешён")
+            name, _ = _RETRAIN_CANDIDATES[key]
+            expected_path = f"{feed}/runs/{run}/{name}"
+            if (item.get("candidate_path") != expected_path or not _rr_hex(item.get("base_blob_sha"), 40)
+                    or not _rr_hex(item.get("candidate_sha256"), 64)
+                    or not isinstance(item.get("old_trained_to"), int)
+                    or not isinstance(item.get("new_trained_to"), int)
+                    or "." in run
+                    or not 0 < item["old_trained_to"] < item["new_trained_to"] <= now):
+                raise ValueError("неверное описание кандидата")
+    return data
+
+
+def _rr_raw(path, limit):
+    # All paths are constructed/allowlisted, not taken as arbitrary URLs.
+    url = f"https://raw.githubusercontent.com/{LAB_REPO}/{_RETRAIN_REPORT_BRANCH}/{path}"
+    r = requests.get(url, params={"nocache": int(time.time())}, timeout=35)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    if len(r.content) > limit:
+        raise ValueError("слишком большой отчёт")
+    return r.content
+
+
+def _rr_manifest(feed):
+    raw = _rr_raw(feed + "/latest.json", 300000)
+    if raw is None:
+        return None
+    return _rr_validate_manifest(feed, json.loads(raw))
+
+
+def _rr_token(feed, run, item):
+    return hashlib.sha256((feed + "/" + run + "/" + item["module"] + "/" +
+                           str(item.get("candidate_sha256") or "")).encode()).hexdigest()[:24]
+
+
+def _rr_load_locked():
+    global _RETRAIN_REVIEW
+    if _RETRAIN_REVIEW is None:
+        s = state_read(_RETRAIN_REPORT_FILE, "решения о моделях")
+        if not isinstance(s, dict):
+            s = {}
+        _RETRAIN_REVIEW = {"latest": s.get("latest") if isinstance(s.get("latest"), dict) else {},
+                           "decisions": s.get("decisions") if isinstance(s.get("decisions"), dict) else {}}
+    return _RETRAIN_REVIEW
+
+
+def _rr_save_locked():
+    state_write(_RETRAIN_REPORT_FILE, _rr_load_locked())
+
+
+def _rr_date(t):
+    if isinstance(t, int) and 0 < t < 4102444800:
+        return time.strftime("%d.%m.%Y", time.gmtime(t))
+    return "—"
+
+
+def _rr_numeric(obj, prefix="", depth=0):
+    out = {}
+    if not isinstance(obj, dict) or depth > 3:
+        return out
+    for k, v in sorted(obj.items()):
+        if not isinstance(k, str) or not re.fullmatch(r"[A-Za-z0-9_. -]{1,40}", k):
+            continue
+        p = (prefix + "." + k).strip(".")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[p] = v
+        elif isinstance(v, dict):
+            out.update(_rr_numeric(v, p, depth + 1))
+        if len(out) >= 32:
+            break
+    return out
+
+
+def _rr_metric_label(key):
+    names = {"n": "сделок", "trades": "сделок", "avg": "среднее R", "avg_r": "среднее R", "avg_R": "среднее R",
+             "sum": "итог R", "sum_r": "итог R", "sum_R": "итог R", "total": "итог R", "total_R": "итог R", "dd": "просадка R",
+             "dd_R": "просадка R", "drawdown_r": "просадка R", "wr": "WR", "streak": "серия",
+             "threshold": "порог", "thr": "порог", "corr": "корреляция", "signals": "сигналы", "thresholds": "пороги", "long": "лонг", "short": "шорт"}
+    a = key.split(".")
+    a[-1] = names.get(a[-1], a[-1])
+    return " / ".join(a)
+
+
+def _rr_pairs(obj, prefix="", depth=0):
+    """Support common old/new metrics and legacy nested comparisons."""
+    pairs = {}
+    if not isinstance(obj, dict) or depth > 4:
+        return pairs
+    a,b = obj.get("old"),obj.get("new")
+    if type(a) in (int,float) and type(b) in (int,float) and math.isfinite(a) and math.isfinite(b):
+        pairs[prefix or "value"]=(a,b)
+    elif isinstance(a,dict) and isinstance(b,dict):
+        aa,bb=_rr_numeric(a),_rr_numeric(b)
+        for k in aa.keys() & bb.keys():
+            pairs[(prefix+"."+k).strip(".")]=(aa[k],bb[k])
+    # P/R emits both thresholds and signal counts from its validation.
+    x,y=obj.get("thr_old"),obj.get("thr_new")
+    if type(x) in (int,float) and type(y) in (int,float) and math.isfinite(x) and math.isfinite(y):
+        pairs[(prefix+".thr").strip(".")]=(x,y)
+    for k,v in obj.items():
+        if k in ("old","new") or not isinstance(k,str) or not re.fullmatch(r"[A-Za-z0-9_. -]{1,40}",k):
+            continue
+        pairs.update(_rr_pairs(v,(prefix+"."+k).strip("."),depth+1))
+        if len(pairs)>=32:break
+    return pairs
+
+
+def _rr_item_text(item):
+    key = item["module"]
+    status = item["status"]
+    text = f"{_RETRAIN_NAMES[key]} — {_RETRAIN_STATUS[status]}"
+    if item.get("old_trained_to") or item.get("new_trained_to"):
+        text += "\nДанные: " + _rr_date(item.get("old_trained_to")) + " → " + _rr_date(item.get("new_trained_to"))
+    com = item.get("comparison") if isinstance(item.get("comparison"), dict) else {}
+    pairs = _rr_pairs(com)
+    shared = list(pairs)
+    shared.sort(key=lambda k: (0 if k.split(".")[-1] in ("n","avg","avg_r","avg_R","sum","sum_r","sum_R","total","total_R","dd","dd_R","drawdown_r","wr") else 1, k))
+    if shared:
+        text += "\nБыло → стало:\n" + "\n".join(f"• {_rr_metric_label(k)}: {pairs[k][0]:.5g} → {pairs[k][1]:.5g}" for k in shared[:10])
+    else:
+        # Some legacy workflows expose reproducibility/threshold checks only.
+        vals = _rr_numeric(com)
+        if vals:
+            text += "\nПроверки: " + "; ".join(f"{_rr_metric_label(k)} {v:.5g}" for k,v in list(vals.items())[:6])
+        text += "\nСопоставимых показателей старой/новой модели нет."
+    if com.get("pnl_available") is False:
+        text += "\nСравнение доходности не опубликовано; показаны проверки и/или пороги."
+    if com.get("holdout_start") and com.get("holdout_end"):
+        text += "\nПериод проверки: " + _rr_date(com["holdout_start"]) + " – " + _rr_date(com["holdout_end"])
+    reason = item.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        text += "\n" + reason.strip()[:250]
+    if status == "candidate":
+        text += "\nПроверка отдельного модуля на истории; будущая доходность и результат всей связки не доказаны."
+        if com.get("qualification") == "proxy_oos_not_final":
+            text += "\nСравнение на отдельном периоде относится к модели-прокси, а не к итоговому файлу после обучения на всей истории."
+    return text
+
+
+def _rr_markup(token):
+    return {"inline_keyboard": [[{"text": "✅ Принять модель", "callback_data": "rr:a:" + token},
+                                 {"text": "Оставить старую", "callback_data": "rr:r:" + token}]]}
+
+
+def retrain_reports_tick(force=False):
+    if not (TELEGRAM_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    if not _RETRAIN_POLL_LOCK.acquire(blocking=False):
+        return
+    try:
+        any_found = False
+        for feed in _RETRAIN_REPORT_FEEDS:
+            try:
+                manifest = _rr_manifest(feed)
+                if not manifest:
+                    continue
+                any_found = True
+                run = manifest["run_id"]
+                now = int(time.time())
+                with _RETRAIN_REVIEW_LOCK:
+                    state = _rr_load_locked()
+                    run_link = "\nhttps://github.com/" + LAB_REPO + "/actions/runs/" + re.split(r"[-.]", run)[0] if re.split(r"[-.]",run)[0].isdigit() else ""
+                    if not force and state["latest"].get(feed) == run:
+                        continue
+                    # Save candidate identities first; a restart can still
+                    # recover an actionable button already in the disk queue.
+                    for item in manifest["items"]:
+                        if item["status"] != "candidate":
+                            continue
+                        token = _rr_token(feed, run, item)
+                        if token not in state["decisions"]:
+                            state["decisions"][token] = {"feed": feed, "run": run, "item": item,
+                                                         "created": manifest["created_at"], "decision": "pending"}
+                    _rr_save_locked()
+                    reports = []
+                    for item in manifest["items"]:
+                        text = _rr_item_text(item)
+                        if item["status"] == "candidate":
+                            token = _rr_token(feed, run, item)
+                            rec = state["decisions"][token]
+                            if rec["decision"] != "pending":
+                                text += "\nРешение: " + ("принята" if rec["decision"] == "accepted" else "оставлена прежняя")
+                            elif now - manifest["created_at"] <= 30*86400 and str(TELEGRAM_CHAT_ID).isdigit():
+                                text += "\nНажатие «Принять» публикует эту модель в main; бот загрузит её при очередной сверке."
+                                tg_outbox_push("🧠 Переобучение\n" + text + run_link, reply_markup=_rr_markup(token), plain=True)
+                                continue
+                            else:
+                                text += "\nПодтверждение доступно только в личном чате бота в течение 30 дней."
+                        reports.append(text)
+                    if reports:
+                        txt = "🧠 Отчёт переобучения\n" + "\n\n".join(reports) + run_link
+                        # Telegram limit is 4096; split by complete module.
+                        if len(txt) <= 3600:
+                            tg_outbox_push(txt, plain=True)
+                        else:
+                            for report in reports:
+                                tg_outbox_push("🧠 Отчёт переобучения\n" + report + run_link, plain=True)
+                    state["latest"][feed] = run
+                    # Retain decisions for the last year; stale buttons fail closed.
+                    state["decisions"] = {k:v for k,v in state["decisions"].items()
+                                          if isinstance(v,dict) and isinstance(v.get("created"),int) and now-v["created"] < 366*86400}
+                    _rr_save_locked()
+            except Exception as e:
+                # No secrets or raw response text; a transient unavailable
+                # report must not be marked as received.
+                print("[retrain report]", feed, type(e).__name__)
+        if force and not any_found:
+            tg_outbox_push("🧠 Отчётов переобучения пока нет. Бот проверяет их автоматически.", plain=True)
+    finally:
+        _RETRAIN_POLL_LOCK.release()
+
+
+def retrain_reports_loop():
+    time.sleep(90)
+    while True:
+        try:
+            retrain_reports_tick()
+        except Exception as e:
+            print("[retrain report loop]", type(e).__name__)
+        time.sleep(15*60)
+
+
+def _rr_validate_trees(old, new, feature_count):
+    if isinstance(old, dict):
+        if not isinstance(new,dict) or set(old)!=set(new):
+            raise ValueError("структура ансамбля изменилась")
+        for k in old:
+            _rr_validate_trees(old[k],new[k],feature_count)
+        return
+    if not isinstance(old,list) or not isinstance(new,list) or len(old)!=len(new) or not new:
+        raise ValueError("структура ансамбля изменилась")
+    for a,b in zip(old,new):
+        if not isinstance(a,list) or not isinstance(b,list) or len(a)!=len(b) or not b:
+            raise ValueError("число деревьев не совпало")
+        for root in b:
+            stack=[(root,0)]
+            while stack:
+                node,depth=stack.pop()
+                if isinstance(node,list):
+                    if (depth>64 or len(node)!=5 or type(node[0]) is not int or not 0<=node[0]<feature_count
+                            or type(node[1]) not in (int,float) or not math.isfinite(node[1])
+                            or type(node[2]) is not int or node[2] not in (0,1)):
+                        raise ValueError("некорректное дерево модели")
+                    stack.extend(((node[3],depth+1),(node[4],depth+1)))
+                elif type(node) not in (int,float) or not math.isfinite(node):
+                    raise ValueError("некорректный лист дерева")
+
+
+def _rr_model_check(old_raw, candidate_raw, item):
+    key = item["module"]
+    filename, version = _RETRAIN_CANDIDATES[key]
+    if _rr_git_sha(old_raw) != item["base_blob_sha"]:
+        raise ValueError("рабочая модель изменилась, нужен новый расчёт")
+    if hashlib.sha256(candidate_raw).hexdigest() != item["candidate_sha256"]:
+        raise ValueError("контрольная сумма кандидата не совпала")
+    old = json.loads(old_raw)
+    new = json.loads(candidate_raw)
+    if (old.get("ver") != version or new.get("ver") != version
+            or old.get("trained_to") != item["old_trained_to"]
+            or new.get("trained_to") != item["new_trained_to"]
+            or not new.get("models") or not new.get("thr")):
+        raise ValueError("версия модели или дата обучения не совпала")
+    # Only training outputs and research metadata may change. All features,
+    # strategy/risk rules, filters and model format remain exactly as deployed.
+    mutable = {"models", "thr", "trained_to", "research", "retrained"}
+    if {k:v for k,v in old.items() if k not in mutable} != {k:v for k,v in new.items() if k not in mutable}:
+        raise ValueError("кандидат меняет правила или формат модели")
+    _rr_validate_trees(old["models"], new["models"], len(old["feats"]))
+    th = new["thr"]
+    old_th = old["thr"]
+    if isinstance(old_th, dict):
+        if not isinstance(th, dict) or set(th) != set(old_th):
+            raise ValueError("неверные пороги")
+        vals = list(th.values())
+    else:
+        vals = [th]
+    if not vals or any(not isinstance(v,(int,float)) or isinstance(v,bool) or not math.isfinite(v) or v<=0 for v in vals):
+        raise ValueError("неверные пороги")
+    return filename
+
+
+def _rr_repo_sha(filename, tok):
+    api = f"https://api.github.com/repos/{LAB_REPO}/contents/{filename}"
+    r = _gh("GET", api, tok, params={"ref":"main"})
+    if r.status_code != 200 or not _rr_hex(r.json().get("sha"),40):
+        raise RuntimeError("GitHub не подтвердил текущую модель; проверь токен и доступ Contents")
+    return r.json()["sha"]
+
+
+def _rr_promote(item):
+    import base64
+    key = item["module"]
+    filename = _RETRAIN_CANDIDATES[key][0]
+    tok = github_token()
+    if not tok:
+        raise RuntimeError("Добавь токен GitHub (Contents: Read and write) в локальных настройках бота, затем нажми кнопку снова.")
+    candidate = _rr_raw(item["candidate_path"], 12000000)
+    if candidate is None or hashlib.sha256(candidate).hexdigest() != item["candidate_sha256"]:
+        raise ValueError("файл кандидата отсутствует или контрольная сумма не совпала")
+    new_sha = _rr_git_sha(candidate)
+    current = _rr_repo_sha(filename, tok)
+    if current == new_sha:
+        return "уже опубликована"
+    if current != item["base_blob_sha"]:
+        raise ValueError("main изменился после расчёта; новый кандидат необходим")
+    api = f"https://api.github.com/repos/{LAB_REPO}"
+    response = _gh("GET", f"{api}/git/blobs/{current}", tok)
+    if response.status_code != 200:
+        raise RuntimeError("GitHub не вернул старый файл модели")
+    j = response.json()
+    if j.get("encoding") != "base64":
+        raise RuntimeError("неизвестный формат ответа GitHub")
+    old = base64.b64decode(j["content"])
+    _rr_model_check(old, candidate, item)
+    # The existing blob SHA is a compare-and-swap guard. Never force-push.
+    try:
+        r = _gh("PUT", f"{api}/contents/{filename}", tok,
+                json={"message": f"Owner approved annual {key} model via Telegram",
+                      "content": base64.b64encode(candidate).decode(), "sha":current, "branch":"main"})
+        code = r.status_code
+    except Exception:
+        code = 0
+    # A timeout can mean the commit succeeded. Confirm by bytes before
+    # reporting success; never repeat a write automatically.
+    try:
+        observed = _rr_repo_sha(filename,tok)
+    except Exception:
+        raise RuntimeError("Результат записи неизвестен. Нажми кнопку снова для проверки; повторная запись не делается вслепую.")
+    if observed == new_sha:
+        return "опубликована"
+    if observed != current:
+        raise RuntimeError("Рабочий файл изменился одновременно; нужна повторная проверка.")
+    raise RuntimeError(f"GitHub не подтвердил запись ({code or 'таймаут'}); старая модель сохранена.")
+
+
+def _rr_decide(token, action):
+    # Only called after a verified private Telegram callback.
+    with _RETRAIN_DECISION_LOCK:
+        with _RETRAIN_REVIEW_LOCK:
+            rec = _rr_load_locked()["decisions"].get(token)
+            if not rec:
+                tg_outbox_push("Это устаревшая кнопка. Используй /models.", plain=True); return
+            if rec["decision"] != "pending":
+                tg_outbox_push("По этой модели решение уже принято.", plain=True); return
+        try:
+            manifest = _rr_manifest(rec["feed"])
+            if not manifest or manifest["run_id"] != rec["run"] or time.time()-manifest["created_at"]>30*86400:
+                raise ValueError("этот кандидат устарел; используй /models")
+            item = next((x for x in manifest["items"] if x["status"]=="candidate" and
+                         _rr_token(rec["feed"],rec["run"],x)==token), None)
+            if item is None or item != rec["item"]:
+                raise ValueError("описание кандидата изменилось, требуется новое подтверждение")
+            if action == "r":
+                decision = "declined"
+                result = "оставлена прежняя модель"
+            elif action == "a":
+                result = _rr_promote(item)
+                decision = "accepted"
+            else:
+                return
+            with _RETRAIN_REVIEW_LOCK:
+                _rr_load_locked()["decisions"][token]["decision"] = decision
+                _rr_save_locked()
+            msg = f"✅ {_RETRAIN_NAMES[item['module']]}: {result}."
+            if decision == "accepted":
+                msg += " Бот загрузит модель при очередной проверке main."
+            tg_outbox_push(msg, plain=True)
+        except (ValueError, RuntimeError) as e:
+            tg_outbox_push("⚠️ Модель не подтверждена: "+str(e)[:250], plain=True)
+        except Exception:
+            # Do not propagate raw API exceptions, tokens or response bodies.
+            tg_outbox_push("⚠️ Не удалось проверить решение. Рабочая модель не подтверждена; попробуй /models.", plain=True)
+
+
+def _rr_answer(query, text):
+    if not isinstance(query.get("id"), str):
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/answerCallbackQuery",
+                      json={"callback_query_id":query["id"],"text":text[:180]},timeout=6)
+    except Exception:
+        pass
+
+
+def retrain_callback(query):
+    data = query.get("data")
+    if not isinstance(data,str) or not re.fullmatch(r"rr:[ar]:[0-9a-f]{24}",data):
+        return False
+    if not _rr_owner(query.get("message"),query.get("from")):
+        _rr_answer(query,"Подтверждение только в личном чате владельца.")
+        return True
+    _, action, token = data.split(":")
+    _rr_answer(query,"Проверяю решение…")
+    threading.Thread(target=_rr_decide,args=(token,action),daemon=True).start()
+    return True
+
+
+def retrain_models_command(msg, txt):
+    if not txt or txt.split()[0].lower().split("@")[0] != "/models":
+        return False
+    if not _rr_owner(msg,msg.get("from")):
+        return True
+    threading.Thread(target=retrain_reports_tick,args=(True,),daemon=True).start()
+    return True
 
 
 def prx_load():
@@ -53845,6 +54326,7 @@ if __name__ == "__main__":
     zones_outbox_load()   # v0.99.455 — unsent zone messages from before the restart
     restart_note_on_start()   # v0.99.458 — "back in work" after /update, /restart or the button
     threading.Thread(target=zones_tg_loop, daemon=True).start()
+    threading.Thread(target=retrain_reports_loop, daemon=True).start()
     threading.Thread(target=zones_outbox_loop, daemon=True).start()   # v0.99.455 — messages survive no-network / restarts
     threading.Thread(target=zut_start, daemon=True).start()            # v0.99.448 — group via the user's account
     threading.Thread(target=zut_keepalive_loop, daemon=True).start()

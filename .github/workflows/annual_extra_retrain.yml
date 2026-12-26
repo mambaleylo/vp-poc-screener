@@ -1,5 +1,6 @@
-# Annual retraining of the additional Binance modules. This workflow has no
-# write permission: artifacts are candidates, not deployed models.
+# Annual retraining of the additional Binance modules. All training jobs are
+# read-only. The separate publisher can write only sanitized reports/candidates
+# to the dedicated retrain-reports branch; never changes deployed models.
 name: Annual extra indicators retrain
 on:
   schedule:
@@ -15,6 +16,10 @@ on:
         type: choice
         options: [all, zones, neuro, cascade, rbx]
         default: all
+      publish:
+        description: "Publish full canonical January 1 run to retrain-reports (manual opt-in; no deployment)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -101,6 +106,9 @@ jobs:
               python3 tools/yearly/yearly_rbx.py --repo "$GITHUB_WORKSPACE" --labstore "$DATA_ROOT" --cut-at "$RBX_CUT" --out "$OUT"
               ;;
           esac
+          # Seal only AFTER a successful runner exit and independent gates.
+          cp "$DATA_ROOT/data-manifest.json" "$OUT/data-manifest.json"
+          python3 tools/yearly/publish_extra_retrain.py seal --artifact "$OUT" --module "$MODULE" --cut-at "$CUT_AT"
       - name: Preserve report and candidate
         if: ${{ always() && (github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module) }}
         run: |
@@ -119,7 +127,113 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && (github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module) }}
         with:
-          name: secondary-${{ matrix.module }}
+          name: secondary-${{ matrix.module }}-attempt-${{ github.run_attempt }}
           path: ${{ env.OUT }}/
           if-no-files-found: error
           retention-days: 30
+  publish:
+    needs: retrain
+    if: ${{ always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.module == 'all')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Authorize canonical annual publication
+        id: authorize
+        run: |
+          set -euo pipefail
+          if CUT=$(python3 tools/yearly/publish_extra_retrain.py authorize); then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Canonical UTC cutoff: $CUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Only a full canonical annual run can publish. Rehearsals retain artifacts only."
+          fi
+      - uses: actions/download-artifact@v4
+        if: ${{ steps.authorize.outputs.publish == 'true' }}
+        continue-on-error: true
+        with:
+          pattern: secondary-*-attempt-${{ github.run_attempt }}
+          merge-multiple: false
+          path: ${{ runner.temp }}/secondary-report-artifacts
+      - name: Validate and publish sanitized reports to retrain-reports
+        if: ${{ steps.authorize.outputs.publish == 'true' }}
+        env:
+          REPORT_PUBLISH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Recheck canonical authorization immediately before the only write.
+          python3 tools/yearly/publish_extra_retrain.py authorize > /dev/null
+          RUN_ID="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ART="$RUNNER_TEMP/secondary-report-artifacts"
+          mkdir -p "$ART"
+          # Ephemeral auth; no credentials stored in the tree or artifacts.
+          AUTH=$(printf 'x-access-token:%s' "$REPORT_PUBLISH_TOKEN" | base64 -w0)
+          echo "::add-mask::$AUTH"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          PUBLISHED=0
+          for TRY in 1 2 3; do
+            python3 tools/yearly/publish_extra_retrain.py authorize > /dev/null
+            # Every retry starts from the current remote branch, never from our rejected
+            # commit. Concurrent publisher feeds remain in the parent tree.
+            PUB=$(mktemp -d "$RUNNER_TEMP/extra-reports.XXXXXXXX")
+            git -C "$PUB" init --quiet --initial-branch=retrain-reports
+            git -C "$PUB" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+            set +e
+            git -C "$PUB" ls-remote --exit-code --heads origin refs/heads/retrain-reports >/dev/null
+            LS_RC=$?
+            set -e
+            case "$LS_RC" in
+              0)
+                if ! git -C "$PUB" fetch --quiet --no-tags --depth=1 origin refs/heads/retrain-reports; then
+                  echo "Cannot fetch current report branch (attempt $TRY/3)"
+                  sleep $((TRY*2)); continue
+                fi
+                git -C "$PUB" checkout --quiet --detach FETCH_HEAD
+                ;;
+              2) echo "Dedicated report branch not present; creating from an empty tree" ;;
+              *) echo "Cannot verify report branch (attempt $TRY/3)"; sleep $((TRY*2)); continue ;;
+            esac
+            set +e
+            python3 tools/yearly/publish_extra_retrain.py build --source "$GITHUB_WORKSPACE" --artifacts "$ART" --out "$PUB"
+            BUILD_RC=$?
+            set -e
+            if [ "$BUILD_RC" = 5 ]; then
+              echo "Newer/equal report already present; no push (also handles an ambiguous push response)"
+              PUBLISHED=1; break
+            fi
+            [ "$BUILD_RC" = 0 ] || { echo "Report integrity check failed; no push"; exit 1; }
+            git -C "$PUB" add -- "extra-yearly/latest.json" "extra-yearly/runs/$RUN_ID/"
+            # Refuse unexpected staged paths. No force, main, workflow or account files.
+            python3 - "$PUB" "$RUN_ID" <<'PY'
+          import subprocess,sys
+          pub,rid=sys.argv[1:]
+          root=f"extra-yearly/runs/{rid}"
+          files={"extra-yearly/latest.json",f"{root}/manifest.json"}
+          files|={f"{root}/{m}-report.json" for m in ("zones","neuro","cascade","rbx")}
+          optional={f"{root}/{n}" for n in ("vp_zones_model.json","vp_neuro_model.json","vp_cas_model.json")}
+          staged=set(subprocess.check_output(["git","-C",pub,"diff","--cached","--name-only","-z"]).decode().rstrip("\0").split("\0"))
+          if not files<=staged or staged-(files|optional):
+              raise SystemExit("unexpected/missing staged report path; no push")
+          PY
+            git -C "$PUB" -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit --quiet -m "Extra annual reports $RUN_ID"
+            # No writes to main; only a fast-forward. A race is retried from remote.
+            if git -C "$PUB" push origin HEAD:refs/heads/retrain-reports; then
+              PUBLISHED=1; break
+            fi
+            echo "Report branch advanced or push failed (attempt $TRY/3); rebuilding from remote"
+            sleep $((TRY*2))
+          done
+          unset REPORT_PUBLISH_TOKEN AUTH GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_0 GIT_CONFIG_COUNT
+          [ "$PUBLISHED" = 1 ] || { echo "Publication failed after three safe attempts; no force push"; exit 1; }
+          echo "Public report publication complete (or newer/equal report retained). Owner approval and portfolio gate remain required." >> "$GITHUB_STEP_SUMMARY"

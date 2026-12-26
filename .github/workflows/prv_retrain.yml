@@ -36,6 +36,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      - name: Snapshot deployed model for report
+        continue-on-error: true
+        run: python3 tools/retrain_reports/report.py snapshot --repo . --output /tmp/prv-old.json
       - name: Libraries
         run: pip install -q numpy lightgbm numba scikit-learn flask requests
       - name: The lab's paths
@@ -58,6 +61,7 @@ jobs:
           python3 prv_decide.py --apply 2>&1 | tee /tmp/decide.txt
           echo "rc=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
       - name: Into main
+        id: main_push
         if: ${{ github.event_name == 'schedule' || github.event.inputs.apply == 'true' }}
         run: |
           git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -73,6 +77,17 @@ jobs:
           [ "$ok" = "1" ] || { echo "::error::push to main failed"; exit 1; }
           git fetch -q origin main
           [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "::error::the commit did not reach main"; exit 1; }
+          echo "confirmed=true" >> "$GITHUB_OUTPUT"
+      - name: Publish public retraining report (reports branch only)
+        if: ${{ always() && !cancelled() }}
+        continue-on-error: true
+        env:
+          REQUESTED: ${{ github.event_name == 'schedule' || github.event.inputs.apply == 'true' }}
+          MAIN_CONFIRMED: ${{ steps.main_push.outputs.confirmed }}
+          DECISION_RC: ${{ steps.dec.outputs.rc }}
+        run: |
+          python3 tools/retrain_reports/report.py prv --out "$PRV_OUT" --snapshot /tmp/prv-old.json --decision-rc "$DECISION_RC" --requested "$REQUESTED" --main-confirmed "$MAIN_CONFIRMED" --output /tmp/pr-monthly-manifest.json
+          python3 tools/retrain_reports/publish.py --manifest /tmp/pr-monthly-manifest.json
       - name: Keep the trained model
         if: always()
         run: |
