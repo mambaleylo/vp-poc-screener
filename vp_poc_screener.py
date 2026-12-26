@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.810"
+APP_VERSION = "0.99.811"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -49291,7 +49291,10 @@ function vpThemeApply() {
   var t = 'auto';
   try { t = localStorage.getItem('vp_theme') || 'auto'; } catch (e) {}
   var light = t === 'light' || (t === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches);
-  document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+  var next = light ? 'light' : 'dark';
+  var previous = document.documentElement.getAttribute('data-theme');
+  document.documentElement.setAttribute('data-theme', next);
+  if (previous && previous !== next) window.dispatchEvent(new Event('vp-theme-change'));
   var m = document.getElementById('metaThemeColor');
   if (m) m.setAttribute('content', light ? '#efeae0' : '#101112');
   return t;
@@ -49310,7 +49313,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
      слепило" -> "3 вариант ночной, серый … и тёплую бумагу с переключением по теме, ну или жёстко в настройках"): night — a
      neutral graphite (no hue; the text is not pure white: ~13:1 on a card instead of 21:1), day — a warm paper. The theme is
      html[data-theme]: by the phone's theme, or fixed in Settings → Оформление (this device). [data-theme="dark"] on an
-     element inside gives it the night tokens again (the charts' canvases stay dark plates in both themes). */
+     element inside gives it the night tokens again. Charts follow the effective theme. */
   :root, [data-theme="dark"] {
     color-scheme: dark;
     --bg:#101112; --bg-2:#151617; --card:#1a1b1d; --inset:#131415; --ctl:#25272a; --ctl-2:#303336;
@@ -49325,6 +49328,9 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     --m-dlm:#e6c66c; --m-smc:#c2b5a3; --m-ema:#8ec6d6; --m-cfl:#e2b276; --m-htf:#b3d27e; --m-zones:#78d49c; --m-rbx:#e2b276;
     --m-cas:#7fcfd6; --m-rbs:#e69a80; --m-hdg:#b9a5e6; --m-warn:#e69a80;
     --ov:255,255,255; --hover:rgba(255,255,255,.06); --on-acc:#0c1413;
+    --chart-bg:#1a1b1d; --chart-plate:rgba(11,13,18,.85); --chart-plate-soft:rgba(11,13,18,.78);
+    --overlay-view:#151617; --toast-bg:#25272a; --sticky-cell:#151617; --sticky-best:#24372b;
+    --sticky-active:#303336; --soft-shadow:rgba(0,0,0,.28);
     --fs-xs:10.5px; --fs-sm:11.5px; --fs:12.5px; --fs-md:14px; --fs-lg:16px; --fs-xl:19px;
     --r-xs:6px; --r-sm:8px; --r:12px; --r-lg:16px;
     --font: Roboto, -apple-system, "Segoe UI", system-ui, sans-serif;
@@ -49343,6 +49349,9 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     --m-dlm:#84620a; --m-smc:#74644f; --m-ema:#256f8b; --m-cfl:#96571d; --m-htf:#4a7117; --m-zones:#1c7f52; --m-rbx:#96571d;
     --m-cas:#12788a; --m-rbs:#b4522f; --m-hdg:#6f55b8; --m-warn:#b4522f;
     --ov:70,56,36; --hover:rgba(70,56,36,.06); --on-acc:#ffffff;
+    --chart-bg:#fbf9f5; --chart-plate:rgba(251,249,245,.96); --chart-plate-soft:rgba(251,249,245,.93);
+    --overlay-view:#efeae0; --toast-bg:#fbf9f5; --sticky-cell:#f5f1e9; --sticky-best:#d9e9dc;
+    --sticky-active:#dcd5c7; --soft-shadow:rgba(90,70,40,.14);
   }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html { -webkit-text-size-adjust:100%; }
@@ -49425,7 +49434,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   /* v0.99.614 — the zones page: sections as sub-tabs, bars instead of number tables */
   .zseg { display:flex; gap:3px; padding:3px; margin:2px 0 10px; background:var(--inset); border:1px solid var(--line); border-radius:999px; }
   .zseg button { flex:1; min-width:0; height:32px; border:none; border-radius:999px; background:transparent; color:var(--tx-2); font-size:var(--fs-sm); font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:0 6px; }
-  .zseg button.on { background:var(--ctl); color:var(--tx); box-shadow:0 1px 4px rgba(0,0,0,.25); }
+  .zseg button.on { background:var(--ctl); color:var(--tx); box-shadow:0 1px 4px var(--soft-shadow); }
   .zseg button .zc { font-size:var(--fs-xs); color:var(--tx-3); font-weight:500; margin-left:3px; }
   .zpane { display:none; }
   .zpane.on { display:block; }
@@ -49458,6 +49467,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   #globalErrorsBox, #riskAutotuneBox { margin-top:0 !important; }
   #globalErrorsBox > summary, #riskAutotuneBox > summary { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:600; background:var(--ctl); border:1px solid var(--line-2); color:var(--tx-2); }
   #globalErrorsBox > summary.loss { background:var(--neg-bg); color:var(--neg); border-color:var(--neg-line); }
+  #globalErrorsBox > summary.warnTxt { background:var(--warn-bg); color:var(--warn); border-color:var(--warn-line); }
   #globalErrorsBox[open], #riskAutotuneBox[open] { flex-basis:100%; }
   .warnTxt { color:var(--m-warn); }   /* v0.99.782 — a warning, not an error */
   #globalErrorsList, #riskAutotuneLog { background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
@@ -49525,7 +49535,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   @keyframes fxFade { from { opacity:0; } to { opacity:1; } }
   @keyframes fxPulse { 0% { box-shadow:0 0 0 0 var(--pos-line); } 70% { box-shadow:0 0 0 10px transparent; } 100% { box-shadow:0 0 0 0 transparent; } }
   .fx-card { transition:transform .18s ease, box-shadow .18s ease, border-color .18s ease; }
-  .fx-card:hover, .zcard:hover { transform:translateY(-1px); box-shadow:0 6px 18px rgba(0,0,0,.28); }
+  .fx-card:hover, .zcard:hover { transform:translateY(-1px); box-shadow:0 6px 18px var(--soft-shadow); }
   .zcard { transition:transform .18s ease, box-shadow .18s ease; }
   .fx-card.fx-new { animation:fxRise .45s cubic-bezier(.2,.8,.2,1) both; }
   .fx-card.fx-new .fx-row { animation:fxRowIn .35s ease both; animation-delay:calc(var(--i, 0) * 28ms + .25s); }
@@ -49550,7 +49560,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   .fx-zpanel.fx-new > :nth-child(4) { animation-delay:.15s; } .fx-zpanel.fx-new > :nth-child(5) { animation-delay:.2s; }
   .fx-zpanel.fx-new > :nth-child(n+6) { animation-delay:.25s; }
   .fx-zpost { transition:transform .18s ease, box-shadow .18s ease; }
-  .fx-zpost:hover { transform:translateY(-1px); box-shadow:0 6px 18px rgba(0,0,0,.28); }
+  .fx-zpost:hover { transform:translateY(-1px); box-shadow:0 6px 18px var(--soft-shadow); }
   .fx-zpost.fx-new { animation:fxRise .5s cubic-bezier(.2,.8,.2,1) both; }
   .fx-zpost.fx-intrade { animation:fxPulse 2.4s ease-out infinite; border-color:var(--pos) !important; }
   .ztile { transition:transform .18s ease, background .18s ease; }
@@ -49587,8 +49597,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   #optimizeBtn { background:var(--pos-bg); color:var(--pos); border-color:var(--pos-line); }
   #chartWrap, #msnrChartWrap, #ft5ChartWrap, #vgiChartWrap { flex:1; overflow:hidden; padding:8px; touch-action:none; overscroll-behavior:contain; }
   #modal, #msnrModal, #ft5Modal, #vgiModal, #settingsModal { overscroll-behavior:contain; }
-  canvas { width:100%; height:100%; display:block; background:var(--inset); border-radius:var(--r); }
-  html[data-theme="light"] canvas { background:#1a1b1d; }   /* v0.99.793 — the charts stay dark plates in the day theme */
+  canvas { width:100%; height:100%; display:block; background:var(--chart-bg); border-radius:var(--r); }
+  #zoneChartCanvas { min-height:0; height:0; flex:1 1 0; }
+  #zoneChartBox, #zoneShotBox { background:var(--overlay-view); color:var(--tx); }
+  #zoneChartBox button, #zoneShotBox button { background:var(--ctl); color:var(--tx); border:1px solid var(--line-2); }
+  #vpReloadNote { background:var(--toast-bg); color:var(--tx); border:1px solid var(--line-2); box-shadow:0 2px 10px var(--soft-shadow); }
 
   /* ---------- settings ---------- */
   #settingsBody { padding:0 12px 24px; overflow-y:auto; }
@@ -49648,7 +49661,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     --gl-a:rgba(255,255,255,.10); --gl-b:rgba(255,255,255,.035); --gl-bar:rgba(18,19,20,.72);
     --gl-sel-a:rgba(255,255,255,.24); --gl-sel-b:rgba(255,255,255,.10); --gl-sel-line:rgba(255,255,255,.26);
     --gl-btn-a:rgba(255,255,255,.16); --gl-btn-b:rgba(255,255,255,.04); --gl-btn-hi:inset 0 1px 0 rgba(255,255,255,.24);
-    --gl-modal:rgba(14,15,16,.88); --gl-th:rgba(18,19,20,.88); --gl-th1:rgba(20,21,22,.94); --gl-canvas:rgba(0,0,0,.28);
+    --gl-modal:rgba(14,15,16,.88); --gl-th:rgba(18,19,20,.88); --gl-th1:rgba(20,21,22,.94); --gl-canvas:var(--chart-bg);
     --gl-sw:rgba(255,255,255,.16); --gl-field:#0e0f10;
     --gl-f1:rgba(132,140,148,.34); --gl-f2:rgba(60,150,140,.22); --gl-f3:rgba(150,140,124,.18); --gl-f4:rgba(112,120,128,.26);
     background:var(--gl-field);
@@ -49663,7 +49676,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     --gl-a:rgba(255,255,255,.82); --gl-b:rgba(255,255,255,.54); --gl-bar:rgba(244,240,232,.72);
     --gl-sel-a:#ffffff; --gl-sel-b:rgba(255,255,255,.86); --gl-sel-line:rgba(70,56,36,.16);
     --gl-btn-a:rgba(255,255,255,.90); --gl-btn-b:rgba(255,255,255,.55); --gl-btn-hi:inset 0 1px 0 #fff;
-    --gl-modal:rgba(239,234,224,.90); --gl-th:rgba(239,234,224,.92); --gl-th1:rgba(241,237,228,.96); --gl-canvas:#1a1b1d;
+    --gl-modal:#efeae0; --gl-th:#f5f1e9; --gl-th1:var(--sticky-cell); --gl-canvas:var(--chart-bg);
     --gl-sw:rgba(70,56,36,.20); --gl-field:#efeae0;
     --gl-f1:rgba(232,178,96,.42); --gl-f2:rgba(140,184,156,.30); --gl-f3:rgba(214,140,110,.24); --gl-f4:rgba(232,196,128,.30);
   }
@@ -49702,8 +49715,8 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     box-shadow:var(--glass-hi), var(--glass-sh2);
   }
   body.glass [style*="background:var(--inset)"] { box-shadow:inset 0 1px 0 rgba(255,255,255,.08); }
-  body.glass #hdrBtns button, body.glass .pill, body.glass #globalErrorsBox > summary, body.glass #riskAutotuneBox > summary,
-  body.glass #closeBtn, body.glass #msnrCloseBtn, body.glass #ft5CloseBtn, body.glass #vgiCloseBtn, body.glass #settingsCloseBtn, body.glass #optimizeBtn {
+  body.glass #hdrBtns button, body.glass .pill:not(.pos):not(.neg):not(.warn), body.glass #globalErrorsBox > summary:not(.loss):not(.warnTxt), body.glass #riskAutotuneBox > summary,
+  body.glass #closeBtn, body.glass #msnrCloseBtn, body.glass #ft5CloseBtn, body.glass #vgiCloseBtn, body.glass #settingsCloseBtn {
     background-image:linear-gradient(180deg, var(--gl-btn-a), var(--gl-btn-b));
     box-shadow:var(--gl-btn-hi);
   }
@@ -49722,23 +49735,26 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   body.glass th { background:var(--gl-th); }
   body.glass canvas { background:var(--gl-canvas); }
   @media (max-width: 640px) {
-    body.glass th:first-child, body.glass td:first-child { background:var(--gl-th1); }
+    body.glass th:first-child, body.glass td:first-child,
+    body.glass .msnr-bt-table th:nth-child(2), body.glass .msnr-bt-table td:nth-child(2) { background:var(--sticky-cell); }
+    body.glass .ztbl tr.zbest td:first-child { background:var(--sticky-best); }
+    body.glass tr:active td:first-child, body.glass .msnr-bt-table tr:active td:nth-child(2) { background:var(--sticky-active); }
   }
 
   /* ---------- phone ---------- */
   @media (max-width: 640px) {
     header { padding:8px 8px 6px; }
     th, td { padding:5px 5px; }
-    th:first-child, td:first-child { position:sticky; left:0; z-index:2; background:var(--bg); }
-    tr:active td:first-child { background:var(--ctl); }
+    th:first-child, td:first-child { position:sticky; left:0; z-index:2; background:var(--sticky-cell); }
+    .ztbl tr.zbest td:first-child { background:var(--sticky-best); }
+    tr:active td:first-child { background:var(--sticky-active); }
     .msnr-bt-table th:first-child, .msnr-bt-table td:first-child { width:96px; min-width:96px; max-width:96px; overflow:hidden; text-overflow:ellipsis; }
-    .msnr-bt-table th:nth-child(2), .msnr-bt-table td:nth-child(2) { position:sticky; left:96px; z-index:2; background:var(--bg); }
-    .msnr-bt-table tr:active td:nth-child(2) { background:var(--ctl); }
+    .msnr-bt-table th:nth-child(2), .msnr-bt-table td:nth-child(2) { position:sticky; left:96px; z-index:2; background:var(--sticky-cell); }
+    .msnr-bt-table tr:active td:nth-child(2) { background:var(--sticky-active); }
   }
 </style>
 </head>
 <body>
-<span id="chartTokens" data-theme="dark" style="display:none"></span>
 <header>
   <div id="headerTop">
     <h1>VP-POC<span class="ver" id="hdrVer"></span></h1>
@@ -51380,9 +51396,52 @@ async function openScalpDetail(symbol) {
   }
 }
 
+// v0.99.811 — opaque day canvas and legible chart palette; meanings never change.
+const _vpChartLightColors = Object.freeze({
+  '#ffffff':'#24211c','#fff':'#24211c','#3ddc97':'#1c7f52','#34d399':'#1c7f52',
+  '#ff6b6b':'#bf4136','#f87171':'#bf4136','#6b7688':'#5c5549','#8a93a3':'#5c5549',
+  '#6c7789':'#5c5549','#a6b0c0':'#5c5549','#c7d0e0':'#24211c','#e8ecf2':'#24211c',
+  '#e8ecf5':'#24211c','#5a6a8a':'#5c5549','#5aa8ff':'#2563a0','#5a9fff':'#2563a0',
+  '#e8b93d':'#8f620b','#e0a030':'#9a5b13','#f0a742':'#9a5b13','#f0a030':'#9a5b13',
+  '#ffd166':'#8f620b','#ffd54f':'#8f620b','#fff59d':'#8f620b','#ffcc80':'#a4521f',
+  '#ffab91':'#ab4b2d','#ce93d8':'#83449a','#90caf9':'#24668e','#7fd1ff':'#24668e',
+  '#ff8a65':'#ab4b2d','#ffb74d':'#a4521f','#a7f3d0':'#16704a','#6fdc9a':'#16704a',
+  '#8f7fe0':'#6f55b8','#c792ea':'#83449a','#a855f7':'#6f55b8',
+  '#000':'#fbf9f5','#05070c':'#fbf9f5','#0b0d12':'#fbf9f5',
+  'rgba(255,255,255,0.05)':'rgba(70,56,36,.14)',
+  'rgba(255,255,255,0.75)':'rgba(70,56,36,.75)',
+  'rgba(138,147,163,0.6)':'rgba(92,85,73,.70)',
+  'rgba(224,160,48,.55)':'rgba(154,91,19,.75)','rgba(224,160,48,.8)':'#9a5b13',
+  'rgba(143,127,224,.55)':'rgba(111,85,184,.75)','rgba(143,127,224,.85)':'#6f55b8',
+  'rgba(52,211,153,.6)':'rgba(28,127,82,.75)','rgba(248,113,113,.6)':'rgba(191,65,54,.75)',
+  'rgba(166,176,192,.6)':'rgba(92,85,73,.75)',
+  'rgba(90,230,160,0.9)':'#1c7f52','rgba(255,200,80,0.6)':'rgba(143,98,11,.75)'
+});
+function vpChartLight() { return document.documentElement.getAttribute('data-theme') === 'light'; }
+function vpChartColor(c) { return vpChartLight() ? (_vpChartLightColors[c] || c) : c; }
+function vpChartCss(n, fallback) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim() || fallback; }
+function vpChartTagInk(bg) {
+  // Tags have solid fills; pick light or dark text by relative luminance.
+  const h = /^#([0-9a-f]{6})$/i.exec(bg || '');
+  if (!h) return vpChartLight() ? '#ffffff' : '#0b0d12';
+  const rgb = h[1].match(/../g).map(x => parseInt(x, 16)/255).map(x => x <= .04045 ? x/12.92 : Math.pow((x+.055)/1.055,2.4));
+  const l = .2126*rgb[0]+.7152*rgb[1]+.0722*rgb[2];
+  return l > .179 ? '#000000' : '#ffffff';
+}
+const _vpChartRedraw = new WeakMap();
+function vpChartRemember(canvas, draw) { if (canvas) _vpChartRedraw.set(canvas, draw); }
+function vpChartForget(id) { const canvas = document.getElementById(id); if (canvas) _vpChartRedraw.delete(canvas); }
+window.addEventListener('vp-theme-change', () => requestAnimationFrame(() => {
+  for (const canvas of document.querySelectorAll('canvas')) {
+    const draw = _vpChartRedraw.get(canvas);
+    if (draw && canvas.getClientRects().length && canvas.clientWidth && canvas.clientHeight) draw();
+  }
+}));
+
 let currentMsnrData = null;
 
 async function openMsnrChart(symbol, sigTime) {
+  vpChartForget('msnrChartCanvas');
   document.getElementById('msnrModalTitle').textContent = symbol;
   document.getElementById('msnrModalParams').textContent = 'загрузка...';
   msnrModal.classList.add('open');
@@ -51408,6 +51467,7 @@ async function openMsnrChart(symbol, sigTime) {
 }
 
 function drawMsnrChart(data) {
+  vpChartRemember(document.getElementById('msnrChartCanvas'), () => drawMsnrChart(data));
   const canvas = document.getElementById('msnrChartCanvas');
   const wrap = document.getElementById('msnrChartWrap');
   const dpr = window.devicePixelRatio || 1;
@@ -51451,7 +51511,7 @@ function drawMsnrChart(data) {
   candles.forEach((c, i) => {
     const cx = xAt(i);
     const up = c.close >= c.open;
-    ctx.strokeStyle = ctx.fillStyle = up ? '#3ddc97' : '#ff6b6b';
+    ctx.strokeStyle = ctx.fillStyle = up ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b');
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(cx, yP(c.high));
@@ -51462,13 +51522,13 @@ function drawMsnrChart(data) {
     ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
   });
 
-  ctx.fillStyle = '#6b7688';
+  ctx.fillStyle = vpChartColor('#6b7688');
   ctx.font = '10px sans-serif';
   for (let i = 0; i <= 3; i++) {
     const p = hi - (range * i / 3);
     const yy = yP(p);
     ctx.fillText(fmtNum(p), chartW + 4, yy + 3);
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = vpChartColor('rgba(255,255,255,0.05)');
     ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(chartW, yy); ctx.stroke();
   }
 
@@ -51501,7 +51561,7 @@ function drawMsnrChart(data) {
     // tolerance for float rounding) since pivots don't carry an id.
     const isEntryLevel = sig && sig.level != null && Math.abs(p.price - sig.level) < p.price * 0.0001;
     const isOppositeLevel = sig && sig.opposite_level != null && Math.abs(p.price - sig.opposite_level) < p.price * 0.0001;
-    const color = p.type === 'A' ? '#e8b93d' : '#3ddc97';
+    const color = p.type === 'A' ? vpChartColor('#e8b93d') : vpChartColor('#3ddc97');
     const yy = yP(p.price);
     if (isEntryLevel || isOppositeLevel) {
       ctx.setLineDash([]);
@@ -51522,15 +51582,15 @@ function drawMsnrChart(data) {
   });
 
   if (sig) {
-    drawMsnrDashedLine(yP(sig.entry), '#5aa8ff');
-    drawMsnrDashedLine(yP(sig.sl), '#ff6b6b');
-    drawMsnrDashedLine(yP(sig.tp), '#3ddc97');
-    msnrLabels.push({ y: yP(sig.entry), text: 'ENTRY ' + fmtNum(sig.entry), color: '#5aa8ff' });
-    msnrLabels.push({ y: yP(sig.sl), text: 'SL ' + fmtNum(sig.sl), color: '#ff6b6b' });
-    msnrLabels.push({ y: yP(sig.tp), text: 'TP ' + fmtNum(sig.tp), color: '#3ddc97' });
+    drawMsnrDashedLine(yP(sig.entry), vpChartColor('#5aa8ff'));
+    drawMsnrDashedLine(yP(sig.sl), vpChartColor('#ff6b6b'));
+    drawMsnrDashedLine(yP(sig.tp), vpChartColor('#3ddc97'));
+    msnrLabels.push({ y: yP(sig.entry), text: 'ENTRY ' + fmtNum(sig.entry), color: vpChartColor('#5aa8ff') });
+    msnrLabels.push({ y: yP(sig.sl), text: 'SL ' + fmtNum(sig.sl), color: vpChartColor('#ff6b6b') });
+    msnrLabels.push({ y: yP(sig.tp), text: 'TP ' + fmtNum(sig.tp), color: vpChartColor('#3ddc97') });
     const entryIdx = findCandleIndex(candles, sig.time);
     if (entryIdx >= 0) {
-      drawEntryMarker(ctx, entryIdx * slot + slot / 2, yP(sig.entry), '#5aa8ff');
+      drawEntryMarker(ctx, entryIdx * slot + slot / 2, yP(sig.entry), vpChartColor('#5aa8ff'));
     }
     // Exit marker — a dot at the SL or TP price, on the candle where the
     // trade actually closed, colored by outcome (green WIN / red LOSS).
@@ -51540,7 +51600,7 @@ function drawMsnrChart(data) {
     if (data.exit_time && data.exit_price !== null && data.exit_price !== undefined) {
       const exitIdx = findCandleIndex(candles, data.exit_time);
       if (exitIdx >= 0) {
-        const exitColor = data.result === 'WIN' ? '#3ddc97' : (data.result === 'LOSS' ? '#ff6b6b' : '#e0a030');
+        const exitColor = data.result === 'WIN' ? vpChartColor('#3ddc97') : (data.result === 'LOSS' ? vpChartColor('#ff6b6b') : vpChartColor('#e0a030'));
         drawEntryMarker(ctx, exitIdx * slot + slot / 2, yP(data.exit_price), exitColor);
       }
     }
@@ -52105,7 +52165,7 @@ async function refreshNeuroOld() {   // v0.99.619 — the old per-coin Neuro, no
           </div>`
         : '';
       const liveBadge = liveSig
-        ? `<div class="fx-live" style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:10px;background:${liveSig.direction==='LONG'?'rgba(61,220,151,0.12)':'rgba(255,107,107,0.12)'};border-radius:var(--r-sm);border:1px solid ${liveSig.direction==='LONG'?'var(--pos)':'var(--neg)'};">
+        ? `<div class="fx-live" style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:10px;background:${liveSig.direction==='LONG'?'var(--pos-bg)':'var(--neg-bg)'};border-radius:var(--r-sm);border:1px solid ${liveSig.direction==='LONG'?'var(--pos)':'var(--neg)'};">
             <div style="font-size:var(--fs-lg);">${liveSig.direction==='LONG'?'🟢':'🔴'}</div>
             <div style="flex:1;">
               <div class="${liveSig.direction==='LONG'?'win':'loss'}" style="font-weight:700;font-size:var(--fs);">\u0416\u0418\u0412\u041e\u0419 \u0421\u0418\u0413\u041d\u0410\u041b: ${liveSig.direction}</div>
@@ -52238,7 +52298,7 @@ async function refreshNeuroOld() {   // v0.99.619 — the old per-coin Neuro, no
         ? '<span class="dim" style="font-size:var(--fs-xs);" title="включено «Neuro: только лучшая карточка» — галочки не действуют">· сейчас торгуется только ⭐</span>'
         : (c.trading ? '<span class="win" style="font-size:var(--fs-xs);">— торгуется</span>'
           : (_selOn && !isActive ? '<span class="dim" style="font-size:var(--fs-xs);">— не проходит проверку</span>' : ''));
-      const selBox = `<label style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;margin-bottom:6px;border-radius:var(--r-xs);cursor:pointer;background:${_selOn ? 'rgba(102,187,106,0.15)' : 'var(--card)'};border:1px solid ${_selOn ? 'var(--pos)' : 'var(--line-2)'};font-size:var(--fs-sm);" onclick="event.stopPropagation();">
+      const selBox = `<label style="display:inline-flex;align-items:center;gap:6px;padding:3px 8px;margin-bottom:6px;border-radius:var(--r-xs);cursor:pointer;background:${_selOn ? 'var(--pos-bg)' : 'var(--card)'};border:1px solid ${_selOn ? 'var(--pos)' : 'var(--line-2)'};font-size:var(--fs-sm);" onclick="event.stopPropagation();">
           <input type="checkbox" ${_selOn ? 'checked' : ''} onchange="neuroAutotradeSelect('${c.symbol}', this.checked)">
           <span>🤖 торговать</span>
           ${_selNote}
@@ -53443,7 +53503,7 @@ if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('/sw.
       if (!note) {
         note = document.createElement('div');
         note.id = 'vpReloadNote';
-        note.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:10001;background:#1f2633;color:var(--tx);padding:8px 14px;border-radius:18px;font-size:13px;box-shadow:0 2px 10px rgba(0,0,0,.5);';
+        note.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:10001;padding:8px 14px;border-radius:18px;font-size:13px;max-width:calc(100% - 24px);text-align:center;';
         document.body.appendChild(note);
       }
       note.textContent = `бот перезапущен (v${r.version}) — обновляю страницу…`;
@@ -53472,9 +53532,9 @@ function zoneShot(pid) {
   if (!box) {
     box = document.createElement('div');
     box.id = 'zoneShotBox';
-    box.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.92);display:flex;align-items:center;justify-content:center;overflow:auto;';
+    box.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;overflow:auto;';
     box.innerHTML = '<img id="zoneShotImg" style="max-width:100%;max-height:100%;object-fit:contain;touch-action:none;transform-origin:0 0;will-change:transform;">'
-      + '<button onclick="zoneShotClose()" style="position:fixed;top:12px;right:12px;background:rgba(255,255,255,.15);color:#fff;border:none;border-radius:20px;width:40px;height:40px;font-size:20px;">✕</button>';
+      + '<button onclick="zoneShotClose()" style="position:fixed;top:12px;right:12px;border-radius:20px;width:40px;height:40px;font-size:20px;">✕</button>';
     box.addEventListener('click', e => { if (e.target === box) zoneShotClose(); });
     document.body.appendChild(box);
     _zsZoomInit(document.getElementById('zoneShotImg'));
@@ -53486,7 +53546,7 @@ function zoneShot(pid) {
   if (!msg) {
     msg = document.createElement('div');
     msg.id = 'zoneShotMsg';
-    msg.style.cssText = 'position:fixed;top:50%;left:0;right:0;text-align:center;color:#fff;font-size:15px;pointer-events:none;';
+    msg.style.cssText = 'position:fixed;top:50%;left:0;right:0;text-align:center;color:var(--tx);font-size:15px;pointer-events:none;';
     box.appendChild(msg);
   }
   img.removeAttribute('src');
@@ -53570,20 +53630,22 @@ function zoneTradesHtml(list) {
 // v0.99.482 — a zone on its candles: the zone, its lines, entry ▲/▼, exit ●,
 // stop / take, the post's moment; opens over the page, Back / ✕ close it
 async function zoneChart(zid) {
+  vpChartForget('zoneChartCanvas');
   let box = document.getElementById('zoneChartBox');
   if (!box) {
     box = document.createElement('div');
     box.id = 'zoneChartBox';
-    box.style.cssText = 'position:fixed;inset:0;z-index:10000;background:#0b0d12;display:flex;flex-direction:column;padding:10px;box-sizing:border-box;';
+    box.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;flex-direction:column;padding:10px;box-sizing:border-box;';
     box.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;"><div id="zoneChartTitle" style="font-size:var(--fs-sm);color:var(--tx);"></div>'
-      + '<button onclick="zoneChartClose()" style="background:rgba(255,255,255,.15);color:#fff;border:none;border-radius:20px;width:40px;height:40px;font-size:20px;flex-shrink:0;">✕</button></div>'
-      + '<canvas id="zoneChartCanvas" style="flex:1;width:100%;margin-top:8px;"></canvas>';
+      + '<button onclick="zoneChartClose()" style="border-radius:20px;width:40px;height:40px;font-size:20px;flex-shrink:0;">✕</button></div>'
+      + '<canvas id="zoneChartCanvas" style="width:100%;margin-top:8px;"></canvas>';
     document.body.appendChild(box);
   }
   box.style.display = 'flex';
   window._zUp = Date.now();
   try { history.pushState({zoneChart: 1}, ''); } catch (e) {}
   document.getElementById('zoneChartTitle').textContent = 'загрузка…';
+  const pendingCanvas = document.getElementById('zoneChartCanvas'); pendingCanvas.width = pendingCanvas.width;
   let d;
   try { d = await (await fetch('/api/zones/chart/' + zid)).json(); } catch (e) { d = {ok: false, error: 'нет связи'}; }
   if (!d.ok) { document.getElementById('zoneChartTitle').textContent = d.error || 'не получилось'; return; }
@@ -53594,6 +53656,7 @@ async function zoneChart(zid) {
   drawZoneChart(d);
 }
 function drawZoneChart(d) {
+  vpChartRemember(document.getElementById('zoneChartCanvas'), () => drawZoneChart(d));
   const cv = document.getElementById('zoneChartCanvas');
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth, H = cv.clientHeight;
@@ -53602,7 +53665,7 @@ function drawZoneChart(d) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
   const cs = d.candles, t = d.trade;
-  if (!cs.length) { ctx.fillStyle = '#8a93a3'; ctx.fillText('нет свечей', 10, 20); return; }
+  if (!cs.length) { ctx.fillStyle = vpChartColor('#8a93a3'); ctx.fillText('нет свечей', 10, 20); return; }
   const axisW = 62, padT = 10, padB = 18, plotW = W - axisW, plotH = H - padT - padB;
   // v0.99.484 — the scale from the candles, the zone, entry / stop / exit; a take
   // far away (e.g. +20%) doesn't squeeze the candles — it gets a label at the edge
@@ -53620,16 +53683,16 @@ function drawZoneChart(d) {
   const long = d.side === 'long', zc = long ? '76,175,80' : '239,83,80';
   const zt = Math.max(...d.levels), zb = Math.min(...d.levels), xp = X(d.post_time);
   ctx.fillStyle = `rgba(${zc},0.18)`; ctx.fillRect(xp, Y(zt), plotW - xp, Math.max(2, Y(zb) - Y(zt)));
-  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 1;
+  ctx.strokeStyle = vpChartColor('rgba(255,255,255,0.75)'); ctx.lineWidth = 1;
   for (const v of d.levels) { ctx.beginPath(); ctx.moveTo(xp, Y(v)); ctx.lineTo(plotW, Y(v)); ctx.stroke(); }
   // the post's moment
-  ctx.strokeStyle = 'rgba(138,147,163,0.6)'; ctx.setLineDash([3, 3]);
+  ctx.strokeStyle = vpChartColor('rgba(138,147,163,0.6)'); ctx.setLineDash([3, 3]);
   ctx.beginPath(); ctx.moveTo(xp, padT); ctx.lineTo(xp, padT + plotH); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle = '#8a93a3'; ctx.font = '11px sans-serif'; ctx.fillText('пост', xp + 3, padT + 11);
+  ctx.fillStyle = vpChartColor('#8a93a3'); ctx.font = '11px sans-serif'; ctx.fillText('пост', xp + 3, padT + 11);
   // candles
   for (const c of cs) {
     const x = X(c[0]) + cw / 2, up = c[4] >= c[1];
-    ctx.strokeStyle = ctx.fillStyle = up ? '#3ddc97' : '#ff6b6b';
+    ctx.strokeStyle = ctx.fillStyle = up ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b');
     ctx.beginPath(); ctx.moveTo(x, Y(c[2])); ctx.lineTo(x, Y(c[3])); ctx.stroke();
     ctx.fillRect(x - cw / 2, Math.min(Y(c[1]), Y(c[4])), cw, Math.max(1, Math.abs(Y(c[1]) - Y(c[4]))));
   }
@@ -53638,21 +53701,24 @@ function drawZoneChart(d) {
     const xi = X(t.t_in) + cw / 2, xo = t.t_out ? X(t.t_out) + cw / 2 : plotW;
     const hl = (v, col, txt) => { if (!v) return; ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(xi, Y(v)); ctx.lineTo(xo, Y(v)); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle = col; ctx.fillText(txt, Math.min(xo, plotW - 40) + 3, Y(v) - 3); };
-    if (tpIn) hl(t.tp, '#3ddc97', 'TP');
-    else if (t.tp) { ctx.fillStyle = '#3ddc97'; const up = t.tp > hi; ctx.fillText(`TP ${zfmt(t.tp)} ${up ? '↑' : '↓'} (за краем)`, xi + 4, up ? padT + 12 : padT + plotH - 4); }
-    hl(t.sl, '#ff6b6b', 'SL');
+    if (tpIn) hl(t.tp, vpChartColor('#3ddc97'), 'TP');
+    else if (t.tp) { ctx.fillStyle = vpChartColor('#3ddc97'); const up = t.tp > hi; ctx.fillText(`TP ${zfmt(t.tp)} ${up ? '↑' : '↓'} (за краем)`, xi + 4, up ? padT + 12 : padT + plotH - 4); }
+    hl(t.sl, vpChartColor('#ff6b6b'), 'SL');
     const tri = (x, y, upw, col) => { ctx.fillStyle = col; ctx.beginPath(); const s = 7;
       if (upw) { ctx.moveTo(x, y - s); ctx.lineTo(x - s, y + s); ctx.lineTo(x + s, y + s); } else { ctx.moveTo(x, y + s); ctx.lineTo(x - s, y - s); ctx.lineTo(x + s, y - s); }
-      ctx.closePath(); ctx.fill(); ctx.strokeStyle = '#000'; ctx.stroke(); };
-    tri(xi, Y(t.fill) + (long ? 9 : -9), long, '#ffd166');
-    if (t.t_out && t.exit) { ctx.fillStyle = (t.r || 0) > 0 ? '#3ddc97' : '#ff6b6b'; ctx.beginPath(); ctx.arc(xo, Y(t.exit), 6, 0, 7); ctx.fill(); ctx.strokeStyle = '#000'; ctx.stroke(); }
+      ctx.closePath(); ctx.fill(); ctx.strokeStyle = vpChartColor('#000'); ctx.stroke(); };
+    tri(xi, Y(t.fill) + (long ? 9 : -9), long, vpChartColor('#ffd166'));
+    if (t.t_out && t.exit) { ctx.fillStyle = (t.r || 0) > 0 ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b'); ctx.beginPath(); ctx.arc(xo, Y(t.exit), 6, 0, 7); ctx.fill(); ctx.strokeStyle = vpChartColor('#000'); ctx.stroke(); }
   }
   // price axis
-  ctx.fillStyle = '#8a93a3'; ctx.font = '11px sans-serif';
+  ctx.fillStyle = vpChartColor('#8a93a3'); ctx.font = '11px sans-serif';
   for (let i = 0; i <= 5; i++) { const v = hi - (hi - lo) * i / 5; ctx.fillText(zfmt(v), plotW + 4, Y(v) + 4); }
   // dates at the bottom
   const fd = tm => { const x = new Date(tm * 1000); return `${String(x.getDate()).padStart(2, '0')}.${String(x.getMonth() + 1).padStart(2, '0')}`; };
-  for (let i = 0; i <= 3; i++) { const tm = t0 + (t1 - t0) * i / 3; ctx.fillText(fd(tm), Math.min(X(tm), plotW - 30), H - 4); }
+  for (let i = 0; i <= 3; i++) {
+    const tm = t0 + (t1 - t0) * i / 3, label = fd(tm);
+    ctx.fillText(label, Math.max(7, Math.min(X(tm), plotW - ctx.measureText(label).width - 4)), H - 6);
+  }
 }
 function zoneChartClose(fromBack) {
   const box = document.getElementById('zoneChartBox');
@@ -53780,7 +53846,12 @@ async function emwChart(o) {
   draw();
 }
 function emwPanel(ctx, box, cs, opt) {
-  const cssv = (n, f) => (getComputedStyle(document.getElementById('chartTokens') || document.body).getPropertyValue(n) || '').trim() || f;   // v0.99.793 — the night tokens
+  const cssv = vpChartCss;
+  if (vpChartLight()) {
+    const recolor = xs => (xs || []).map(x => ({...x, color:vpChartColor(x.color)}));
+    opt = {...opt, hlines:recolor(opt.hlines), vlines:recolor(opt.vlines), zones:recolor(opt.zones),
+      dots:recolor(opt.dots), series:recolor(opt.series), legend:recolor(opt.legend)};
+  }
   const grid = cssv('--line', '#26304a'), mut = cssv('--tx-3', '#6c7789'), ink = cssv('--tx', '#e8ecf2');
   const up = cssv('--pos', '#34d399'), dn = cssv('--neg', '#f87171');
   // v0.99.590 — user: "лейблы — непонятно, где тейк, стоп, а где EMA": each tag on the price scale
@@ -53843,7 +53914,9 @@ function emwPanel(ctx, box, cs, opt) {
   ctx.fillStyle = mut; ctx.textAlign = 'center';
   for (let i = 0; i < n; i += lab) {
     const dt = new Date(cs[i].time * 1000);
-    ctx.fillText(opt.dayFmt ? `${dt.getDate()}.${dt.getMonth() + 1} ${String(dt.getHours()).padStart(2, '0')}ч` : `${dt.getDate()}.${dt.getMonth() + 1}.${String(dt.getFullYear()).slice(2)}`, X(i), box.y + box.h + 12);
+    const dateLabel = opt.dayFmt ? `${dt.getDate()}.${dt.getMonth() + 1} ${String(dt.getHours()).padStart(2, '0')}ч` : `${dt.getDate()}.${dt.getMonth() + 1}.${String(dt.getFullYear()).slice(2)}`;
+    const halfLabel = ctx.measureText(dateLabel).width / 2 + 4;
+    ctx.fillText(dateLabel, Math.max(box.x + halfLabel, Math.min(X(i), box.x + pw - halfLabel)), box.y + box.h + 12);
   }
   if (opt.hi != null && opt.hi >= 0) {
     ctx.fillStyle = ink; ctx.globalAlpha = 0.07; ctx.fillRect(X(opt.hi) - step / 2, box.y, step, box.h); ctx.globalAlpha = 1;
@@ -53886,12 +53959,12 @@ function emwPanel(ctx, box, cs, opt) {
     const i = idxOf(dt.t); if (i < 0 || !okV(dt.p) || !inBox(Y(dt.p))) return;
     const r = dt.r || 4, x = X(i), y = Y(dt.p);
     ctx.fillStyle = dt.color; ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = '#0b0d12'; ctx.lineWidth = 1.5; ctx.stroke(); ctx.lineWidth = 1;
+    ctx.strokeStyle = vpChartCss('--chart-bg', '#1a1b1d'); ctx.lineWidth = 1.5; ctx.stroke(); ctx.lineWidth = 1;
     if (dt.label) {
       ctx.font = 'bold 11px sans-serif';
       const w = ctx.measureText(dt.label).width + 8, ly = y + (dt.below ? r + 14 : -r - 6);
       const lx = Math.min(box.x + pw - w, Math.max(box.x, x - w / 2));
-      ctx.fillStyle = 'rgba(11,13,18,.85)'; ctx.fillRect(lx, ly - 11, w, 15);
+      ctx.fillStyle = vpChartCss('--chart-plate', 'rgba(11,13,18,.85)'); ctx.fillRect(lx, ly - 11, w, 15);
       ctx.fillStyle = dt.color; ctx.textAlign = 'left'; ctx.fillText(dt.label, lx + 4, ly);
       ctx.font = '10px sans-serif';
     }
@@ -53909,26 +53982,27 @@ function emwPanel(ctx, box, cs, opt) {
     ctx.font = `bold ${fs}px sans-serif`;
     const fullW = () => ctx.measureText(t_.name ? t_.name + ' ' + num : num).width;
     while (fs > 7 && fullW() > w - 6) { fs -= 1; ctx.font = `bold ${fs}px sans-serif`; }
-    ctx.fillStyle = '#0b0d12'; ctx.textAlign = 'left';
+    ctx.fillStyle = vpChartTagInk(t_.color); ctx.textAlign = 'left';
     if (t_.name) {
-      ctx.globalAlpha = 0.75; ctx.fillText(t_.name, x + 3, t_.ty + 4); ctx.globalAlpha = 1;
+      ctx.fillText(t_.name, x + 3, t_.ty + 4);
       ctx.textAlign = 'right'; ctx.fillText(num, x + w - 3, t_.ty + 4);
     } else ctx.fillText(num, x + 3, t_.ty + 4);
   });
   const legend = (opt.legend || []).slice();
-  if (legend.length) {   // on a dark backing, so a line crossing it doesn't strike it through
+  if (legend.length) {   // on a theme-aware backing, so crossing lines don't strike through the text
     ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
     let x = box.x + 4, y = box.y + 12;
     legend.forEach(g => {
       const w = ctx.measureText(g.text).width;
       if (x + w > box.x + pw - 4 && x > box.x + 4) { x = box.x + 4; y += 15; }
-      ctx.fillStyle = 'rgba(11,13,18,.78)'; ctx.fillRect(x - 3, y - 11, w + 6, 15);
+      ctx.fillStyle = vpChartCss('--chart-plate-soft', 'rgba(11,13,18,.78)'); ctx.fillRect(x - 3, y - 11, w + 6, 15);
       ctx.fillStyle = g.color; ctx.fillText(g.text, x, y); x += w + 10;
     });
     ctx.font = '10px sans-serif';
   }
 }
 function emwDrawChart(d, o) {
+  vpChartRemember(document.getElementById('vgiChartCanvas'), () => emwDrawChart(d, o));
   const canvas = document.getElementById('vgiChartCanvas'), wrap = document.getElementById('vgiChartWrap');
   const dpr = window.devicePixelRatio || 1;
   const W = Math.max(200, wrap.clientWidth - 16), H = Math.max(260, wrap.clientHeight - 16);
@@ -54415,6 +54489,8 @@ function btGateFillNote(o, d) {   // v0.99.668 — the user's IO: a limit filled
   return `<br><span class="loss" style="font-size:var(--fs-xs);">⚠️ на Gate цена до входа не дошла (${o.d > 0 ? 'минимум' : 'максимум'} ${fmtNum(ext)}) — вживую лимитка не исполнилась бы, сделки бы не было; на Binance фитиль был ${o.d > 0 ? 'глубже' : 'выше'}</span>`;
 }
 function btDraw(bars, o) {
+  const themeBars = bars;
+  vpChartRemember(document.getElementById('vgiChartCanvas'), () => btDraw(themeBars, o));
   let casEma = null;
   if (o.mod === 'cas' && o.c === '1h' && bars.length) {   // v0.99.653 — the cascade EMAs, warmed up on the bars before, the entry kept near the left
     casEma = [5, 10, 14, 20, 28].map(n => { const k = 2 / (n + 1); let e = null; return bars.map(b => (e = e == null ? b.close : e + k * (b.close - e))); });
@@ -55222,7 +55298,7 @@ async function _refreshNq(_ctx) {
 
     const liveSig = data.live_signal;
     const liveBadge = liveSig
-      ? `<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:10px;background:${liveSig.direction==='LONG'?'rgba(61,220,151,0.12)':'rgba(255,107,107,0.12)'};border-radius:var(--r-sm);border:1px solid ${liveSig.direction==='LONG'?'var(--pos)':'var(--neg)'};">
+      ? `<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;margin-bottom:10px;background:${liveSig.direction==='LONG'?'var(--pos-bg)':'var(--neg-bg)'};border-radius:var(--r-sm);border:1px solid ${liveSig.direction==='LONG'?'var(--pos)':'var(--neg)'};">
           <div style="font-size:var(--fs-lg);">${liveSig.direction==='LONG'?'🟢':'🔴'}</div>
           <div style="flex:1;">
             <div class="${liveSig.direction==='LONG'?'win':'loss'}" style="font-weight:700;font-size:var(--fs);">\u0416\u0418\u0412\u041e\u0419 \u0421\u0418\u0413\u041d\u0410\u041b: ${liveSig.direction}</div>
@@ -55383,7 +55459,7 @@ function _neuroDrawNetwork(coins) {
         inNodes.forEach(inp => {
           const p = inp.pattern;
           const z = Math.abs(p.z);
-          const color = p.direction === 'LONG' ? '61,220,151' : '255,107,107';
+          const color = p.direction === 'LONG' ? (vpChartLight() ? '28,127,82' : '61,220,151') : (vpChartLight() ? '191,65,54' : '255,107,107');
           const alpha = Math.min(0.35 + z * 0.05, 0.9);
           ctx.strokeStyle = `rgba(${color},${alpha})`;
           ctx.lineWidth = Math.min(1 + z * 0.3, 3);
@@ -55404,7 +55480,7 @@ function _neuroDrawNetwork(coins) {
       } else if (!dimAll) {
         // Overview mode (nothing focused): faint hint of live-signal state only.
         const hasLive = !!coin.live;
-        const color = coin.live && coin.live.direction === 'LONG' ? '61,220,151' : coin.live && coin.live.direction === 'SHORT' ? '255,107,107' : '120,130,160';
+        const color = coin.live && coin.live.direction === 'LONG' ? (vpChartLight() ? '28,127,82' : '61,220,151') : coin.live && coin.live.direction === 'SHORT' ? (vpChartLight() ? '191,65,54' : '255,107,107') : (vpChartLight() ? '92,85,73' : '120,130,160');
         const alpha = hasLive ? 0.5 : 0.08;
         ctx.strokeStyle = `rgba(${color},${alpha})`;
         ctx.lineWidth = hasLive ? 1.5 : 0.4;
@@ -55416,7 +55492,7 @@ function _neuroDrawNetwork(coins) {
 
       // coin -> output
       const hasLive = !!coin.live;
-      const outColor = coin.live && coin.live.direction === 'LONG' ? '61,220,151' : coin.live && coin.live.direction === 'SHORT' ? '255,107,107' : '120,130,160';
+      const outColor = coin.live && coin.live.direction === 'LONG' ? (vpChartLight() ? '28,127,82' : '61,220,151') : coin.live && coin.live.direction === 'SHORT' ? (vpChartLight() ? '191,65,54' : '255,107,107') : (vpChartLight() ? '92,85,73' : '120,130,160');
       let outAlpha = hasLive ? 0.85 : 0.12;
       if (dimAll) outAlpha *= 0.15;
       if (isFocused) outAlpha = Math.max(outAlpha, 0.6);
@@ -55442,15 +55518,15 @@ function _neuroDrawNetwork(coins) {
     ctx.font = '10px monospace';
     inNodes.forEach(n => {
       const p = n.pattern;
-      const color = p.direction === 'LONG' ? '#3ddc97' : '#ff6b6b';
+      const color = p.direction === 'LONG' ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b');
       ctx.beginPath();
       ctx.arc(n.x, n.y, 4, 0, Math.PI*2);
       ctx.fillStyle = color;
       ctx.fill();
-      ctx.fillStyle = '#c7d0e0';
+      ctx.fillStyle = vpChartColor('#c7d0e0');
       ctx.textAlign = 'left';
       ctx.fillText(n.label, Math.max(4, n.x - 76), n.y - 6);
-      ctx.fillStyle = '#5a6a8a';
+      ctx.fillStyle = vpChartColor('#5a6a8a');
       ctx.font = '8px monospace';
       ctx.fillText(`z=${p.z}`, Math.max(4, n.x - 76), n.y + 8);
       ctx.font = '10px monospace';
@@ -55462,7 +55538,7 @@ function _neuroDrawNetwork(coins) {
       const isFocused = focused && c.symbol === focused.symbol;
       const dimAll = focused && !isFocused;
       const glow = c.live ? (Math.sin(dt * 3) * 0.4 + 0.6) : 0.35;
-      const color = c.live && c.live.direction === 'LONG' ? '#3ddc97' : c.live && c.live.direction === 'SHORT' ? '#ff6b6b' : '#a855f7';
+      const color = c.live && c.live.direction === 'LONG' ? vpChartColor('#3ddc97') : c.live && c.live.direction === 'SHORT' ? vpChartColor('#ff6b6b') : vpChartColor('#a855f7');
       ctx.beginPath();
       ctx.arc(c.x, c.y, isFocused ? 9 : (c.live ? 7 : 5), 0, Math.PI*2);
       ctx.fillStyle = color;
@@ -55470,12 +55546,12 @@ function _neuroDrawNetwork(coins) {
       ctx.fill();
       if (isFocused) {
         ctx.lineWidth = 2;
-        ctx.strokeStyle = '#e8ecf5';
+        ctx.strokeStyle = vpChartColor('#e8ecf5');
         ctx.globalAlpha = 0.8;
         ctx.stroke();
       }
       ctx.globalAlpha = dimAll ? 0.3 : 1;
-      ctx.fillStyle = '#e8ecf5';
+      ctx.fillStyle = vpChartColor('#e8ecf5');
       ctx.textAlign = 'left';
       ctx.fillText(c.symbol.replace('_USDT',''), c.x + 14, c.y + 4);
       ctx.globalAlpha = 1;
@@ -55485,7 +55561,7 @@ function _neuroDrawNetwork(coins) {
     const outGlow = Math.sin(dt * 2.5) * 0.3 + 0.7;
     ctx.beginPath();
     ctx.arc(outNode.x, outNode.y, 9, 0, Math.PI*2);
-    ctx.fillStyle = '#a855f7';
+    ctx.fillStyle = vpChartColor('#a855f7');
     ctx.globalAlpha = outGlow;
     ctx.fill();
     ctx.globalAlpha = 1;
@@ -55493,7 +55569,7 @@ function _neuroDrawNetwork(coins) {
     // Hint text when nothing focused
     if (!focused) {
       ctx.font = '10px monospace';
-      ctx.fillStyle = '#5a6a8a';
+      ctx.fillStyle = vpChartColor('#5a6a8a');
       ctx.textAlign = 'center';
       ctx.fillText('\u043d\u0430\u0436\u043c\u0438 \u043d\u0430 \u043c\u043e\u043d\u0435\u0442\u0443 \u2014 \u043f\u043e\u043a\u0430\u0436\u0435\u0442 \u0435\u0451 \u0437\u0430\u0432\u0438\u0441\u0438\u043c\u043e\u0441\u0442\u0438', W/2, H - 10);
       ctx.textAlign = 'left';
@@ -56877,6 +56953,7 @@ let currentRow = null;
 let currentData = null;
 
 async function openChart(row) {
+  vpChartForget('chartCanvas');
   currentRow = row;
   document.getElementById('modalTitle').textContent = row.symbol;
   document.getElementById('modalParams').textContent = 'загрузка...';
@@ -56942,6 +57019,7 @@ document.getElementById('optimizeBtn').onclick = async () => {
 };
 
 function drawChart(data, signalRow) {
+  vpChartRemember(document.getElementById('chartCanvas'), () => drawChart(data, signalRow));
   const canvas = document.getElementById('chartCanvas');
   const wrap = document.getElementById('chartWrap');
   const dpr = window.devicePixelRatio || 1;
@@ -57001,7 +57079,7 @@ function drawChart(data, signalRow) {
   candles.forEach((c, i) => {
     const cx = i * slot + slot / 2;
     const up = c.close >= c.open;
-    ctx.strokeStyle = ctx.fillStyle = up ? '#3ddc97' : '#ff6b6b';
+    ctx.strokeStyle = ctx.fillStyle = up ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b');
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(cx, y(c.high));
@@ -57013,13 +57091,13 @@ function drawChart(data, signalRow) {
   });
 
   // price axis labels
-  ctx.fillStyle = '#6b7688';
+  ctx.fillStyle = vpChartColor('#6b7688');
   ctx.font = '10px sans-serif';
   for (let i = 0; i <= 4; i++) {
     const p = hi - (range * i / 4);
     const yy = y(p);
     ctx.fillText(fmtNum(p), chartW + 4, yy + 3);
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = vpChartColor('rgba(255,255,255,0.05)');
     ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(chartW, yy); ctx.stroke();
   }
 
@@ -57047,11 +57125,11 @@ function drawChart(data, signalRow) {
     if (isPoc) {
       ctx.setLineDash([]);
       ctx.lineWidth = 2;
-      ctx.strokeStyle = 'rgba(90,230,160,0.9)';
+      ctx.strokeStyle = vpChartColor('rgba(90,230,160,0.9)');
     } else if (z.eligible) {
       ctx.setLineDash([4, 3]);
       ctx.lineWidth = 1;
-      ctx.strokeStyle = 'rgba(255,200,80,0.6)';
+      ctx.strokeStyle = vpChartColor('rgba(255,200,80,0.6)');
     } else {
       ctx.setLineDash([1, 4]);
       ctx.lineWidth = 1;
@@ -57059,7 +57137,7 @@ function drawChart(data, signalRow) {
     }
     ctx.beginPath(); ctx.moveTo(0, y(z.mid)); ctx.lineTo(px + profileW, y(z.mid)); ctx.stroke();
     if (isPoc) {
-      ctx.fillStyle = 'rgba(90,230,160,0.9)';
+      ctx.fillStyle = vpChartColor('rgba(90,230,160,0.9)');
       ctx.font = '10px sans-serif';
       ctx.fillText('POC', 4, y(z.mid) - 4);
     }
@@ -57068,12 +57146,12 @@ function drawChart(data, signalRow) {
 
   // entry / SL / TP lines for an actual signal
   if (hasTrade) {
-    drawLevelLine(ctx, y(signalRow.entry), chartW, '#5aa8ff', 'ENTRY ' + fmtNum(signalRow.entry));
-    drawLevelLine(ctx, y(signalRow.sl), chartW, '#ff6b6b', 'SL ' + fmtNum(signalRow.sl));
-    drawLevelLine(ctx, y(signalRow.tp), chartW, '#3ddc97', 'TP ' + fmtNum(signalRow.tp));
+    drawLevelLine(ctx, y(signalRow.entry), chartW, vpChartColor('#5aa8ff'), 'ENTRY ' + fmtNum(signalRow.entry));
+    drawLevelLine(ctx, y(signalRow.sl), chartW, vpChartColor('#ff6b6b'), 'SL ' + fmtNum(signalRow.sl));
+    drawLevelLine(ctx, y(signalRow.tp), chartW, vpChartColor('#3ddc97'), 'TP ' + fmtNum(signalRow.tp));
     const entryIdx = findCandleIndex(candles, signalRow.time);
     if (entryIdx >= 0) {
-      drawEntryMarker(ctx, entryIdx * slot + slot / 2, y(signalRow.entry), '#5aa8ff');
+      drawEntryMarker(ctx, entryIdx * slot + slot / 2, y(signalRow.entry), vpChartColor('#5aa8ff'));
     }
   }
 }
@@ -57102,7 +57180,7 @@ function findCandleIndex(candles, targetTime) {
 function drawEntryMarker(ctx, cx, cy, color) {
   ctx.save();
   ctx.fillStyle = color;
-  ctx.strokeStyle = '#05070c';
+  ctx.strokeStyle = vpChartColor('#05070c');
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.arc(cx, cy, 5, 0, Math.PI * 2);
@@ -57514,6 +57592,7 @@ const ft5Modal = document.getElementById('ft5Modal');
 document.getElementById('ft5CloseBtn').onclick = () => ft5Modal.classList.remove('open');
 
 async function openFt5Chart(symbol, entryTime) {
+  vpChartForget('ft5ChartCanvas');
   document.getElementById('ft5ModalTitle').textContent = symbol;
   document.getElementById('ft5ModalParams').textContent = 'загрузка...';
   ft5Modal.classList.add('open');
@@ -57530,6 +57609,7 @@ async function openFt5Chart(symbol, entryTime) {
 }
 
 function drawFt5Chart(data) {
+  vpChartRemember(document.getElementById('ft5ChartCanvas'), () => drawFt5Chart(data));
   const canvas = document.getElementById('ft5ChartCanvas');
   const wrap = document.getElementById('ft5ChartWrap');
   const dpr = window.devicePixelRatio || 1;
@@ -57561,7 +57641,7 @@ function drawFt5Chart(data) {
   candles.forEach((c, i) => {
     const cx = xAt(i);
     const up = c.close >= c.open;
-    ctx.strokeStyle = ctx.fillStyle = up ? '#3ddc97' : '#ff6b6b';
+    ctx.strokeStyle = ctx.fillStyle = up ? vpChartColor('#3ddc97') : vpChartColor('#ff6b6b');
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(cx, yP(c.high));
@@ -57572,13 +57652,13 @@ function drawFt5Chart(data) {
     ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
   });
 
-  ctx.fillStyle = '#6b7688';
+  ctx.fillStyle = vpChartColor('#6b7688');
   ctx.font = '10px sans-serif';
   for (let i = 0; i <= 3; i++) {
     const p = hi - (range * i / 3);
     const yy = yP(p);
     ctx.fillText(fmtNum(p), chartW + 4, yy + 3);
-    ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+    ctx.strokeStyle = vpChartColor('rgba(255,255,255,0.05)');
     ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(chartW, yy); ctx.stroke();
   }
 
@@ -57593,20 +57673,20 @@ function drawFt5Chart(data) {
     ctx.font = 'bold 10px sans-serif';
     ctx.fillText(label, 4, yy - 3);
   };
-  drawLevelLine(entry, '#5a9fff', 'ENTRY');
-  drawLevelLine(sl, '#ff6b6b', 'SL');
+  drawLevelLine(entry, vpChartColor('#5a9fff'), 'ENTRY');
+  drawLevelLine(sl, vpChartColor('#ff6b6b'), 'SL');
 
   const entryIdx = candles.findIndex(c => c.time === data.entry_time);
   if (entryIdx >= 0) {
     const ex = xAt(entryIdx);
-    ctx.fillStyle = '#5a9fff';
+    ctx.fillStyle = vpChartColor('#5a9fff');
     ctx.beginPath(); ctx.arc(ex, yP(entry), 4, 0, Math.PI * 2); ctx.fill();
   }
   if (data.exit_time && exitPrice !== null && exitPrice !== undefined) {
     const exitIdx = candles.findIndex(c => c.time === data.exit_time);
     if (exitIdx >= 0) {
       const exx = xAt(exitIdx);
-      ctx.fillStyle = data.result === 'WIN' ? '#3ddc97' : (data.result === 'LOSS' ? '#ff6b6b' : '#e0a030');
+      ctx.fillStyle = data.result === 'WIN' ? vpChartColor('#3ddc97') : (data.result === 'LOSS' ? vpChartColor('#ff6b6b') : vpChartColor('#e0a030'));
       ctx.beginPath(); ctx.arc(exx, yP(exitPrice), 4, 0, Math.PI * 2); ctx.fill();
     }
   }
@@ -57621,6 +57701,7 @@ function drawFt5Chart(data) {
 const vgiModal = document.getElementById('vgiModal');
 let _vgiRequest = null;
 function _vgiCancel() {
+  vpChartForget('vgiChartCanvas');
   if (_vgiRequest) _vgiRequest.abort();
   _vgiRequest = null;
   window._emwRedraw = null; window._vgiLast = null;
@@ -57726,6 +57807,7 @@ function openPrvChart(symbol, sigTime) {
 }
 
 function drawVgiChart(data) {
+  vpChartRemember(document.getElementById('vgiChartCanvas'), () => drawVgiChart(data));
   // v0.99.576 — user: "в EMA-индикаторе рисуются красивые графики, в других как-то простенько": the
   // shared chart of P/R, S/R, Neuro, Mirror, Sweep… now goes through the same renderer (emwPanel):
   // price grid and scale, dates, the position's profit / loss areas from the signal to the exit,
