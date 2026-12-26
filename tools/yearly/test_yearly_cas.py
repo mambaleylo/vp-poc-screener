@@ -7,6 +7,7 @@ import tempfile
 import subprocess
 import sys
 import unittest
+import threading
 import numpy as np
 
 P=Path(__file__).resolve().with_name("yearly_cas.py")
@@ -52,6 +53,22 @@ class TestCAS(unittest.TestCase):
             path=Path(td)/"x.py"
             path.write_text('raise Exception("must never execute top-level")\ndef foo(x):\n    return x + 2\n')
             self.assertEqual(c.only_functions(path,["foo"],{})["foo"](3),5)
+
+    def test_parity_fixture_walks_current_bot_without_exchange(self):
+        bot=P.parents[2]/"vp_poc_screener.py"
+        env=c.cascade_runtime(bot,(5,10,14,20,28))
+        t=c.HOUR
+        tr=dict(symbol="TEST",side=1,direction="LONG",entry=None,hour=t,
+                until=t+48*c.HOUR,hold=48,sl=95.,take_r=2.5,
+                part_r=.7,part_f=.33,real=False,status="OPEN")
+        bars=[dict(time=t+i*c.HOUR,open=100.,high=101.,low=99.,close=100.) for i in range(48)]
+        env.update(_CAS={"trades":[tr]},_cas_lock=threading.Lock(),PRX_FEE=.001,PRX_FUND=.0003,
+                   _cas_trade_candles=lambda *a:bars,trade_exchange=lambda *a:"binance",
+                   _cas_close_confirmed=lambda trade,why:not trade["real"],log_error=self.fail,
+                   cas_save=lambda:None,notify_trade_result=lambda *a,**kw:None)
+        env["cas_settle"](tr["until"])
+        self.assertEqual((tr["status"],tr["result"],tr["r"],tr["t_out"]),
+                         ("CLOSED","TIME_EXIT",-.032,tr["until"]))
 
     def test_missing_model_reports_and_no_artifact(self):
         with tempfile.TemporaryDirectory() as td:

@@ -18,6 +18,16 @@ f,r=z.split_masks(np.array([0,z.HOLD*3600,z.HOLD*3600+1]),z.HOLD*3600+1)
 assert f.tolist()==[True,False,False]
 assert z.decision({"n":30,"avg_r":.1,"sum_r":3,"drawdown_r":4},{"n":35,"avg_r":.2,"sum_r":7,"drawdown_r":3})
 assert not z.decision({"n":30,"avg_r":.1,"sum_r":3,"drawdown_r":4},{"n":35,"avg_r":.2,"sum_r":7,"drawdown_r":5})
+# Same symbol, side and snapshot: an ineligible winner prevents a lower-ranked
+# zone from substituting; opposite side, different coin, next scan remain independent.
+t=np.array([3600,3600,3600,3600,3*3600])
+sides=np.array([1,1,-1,1,1])
+syms=np.array(["A","A","A","B","A"])
+scores=np.array([.9,.8,.7,.6,.6])
+rs=np.array([-1.,4.,2.,3.,1.]); holds=np.ones(5)
+rows=(t,syms,sides,None,rs,holds,np.array([False,True,True,True,True]))
+m=z.metrics(rows,scores,.5,0,10*3600)
+assert m["n"]==3 and m["sum_r"]==6, m
 # Invalid/rejected job writes a report and never emits a model.
 with tempfile.TemporaryDirectory() as tmp:
     repo=Path(tmp)/"repo";repo.mkdir(); out=Path(tmp)/"results"

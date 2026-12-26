@@ -8,6 +8,13 @@ NAMES = {"cfl": ("🔄 Классика", "vp_cfl_model.json"), "dlm": ("⚡ Л�
          "htf": ("📏 HTF", "vp_htf_model.json"), "ema": ("📐 EMA", "vp_ema_model.json"),
          "dlm2h": ("⚡ Лимитки 2ч", "vp_dlm_model.json")}   # after "dlm": its file carries the 4h streams of that step when they were accepted
 DONE = ("cfl", "smc", "htf", "ema", "dlm", "dlm2h")   # the models whose recipe the fallback runs (the rest: not moved here yet — they stay)
+# A failed (or skipped) producer can still upload a partial model artifact.
+# Use the Actions dependency results, not presence of a folder, as job proof.
+JOBS = {"cfl":"cfl", "smc":"smc_htf", "htf":"smc_htf", "ema":"ema", "dlm":"dlm", "dlm2h":"dlm"}
+try:
+    outcomes = json.loads(os.environ.get("YEARLY_JOB_RESULTS", "{}"))
+except (TypeError, ValueError):
+    outcomes = {}
 rows, acc = [], []
 report_selected = []  # informational only; actual existing copy decisions
 for k, (nm, fn) in NAMES.items():
@@ -19,7 +26,16 @@ for k, (nm, fn) in NAMES.items():
     if not os.path.exists(rp):
         rows.append((nm, "❌", "нет отчёта (шаг не запускался или сломался) — модель прежняя")); continue
     r = json.load(open(rp))
-    if r.get("ok") and os.path.exists(os.path.join(adir, fn)):
+    # Fitters write ok=True before the shell runner tests the new model in
+    # the bot. Failed jobs still upload their partial artifacts (always()).
+    checks = r.get("checks")
+    final = checks.get("C") if isinstance(checks, dict) else None
+    if r.get("ok") is True and not (isinstance(final, dict) and final.get("failed") == []):
+        rows.append((nm, "❌", "итоговые тесты бота не подтверждены — модель прежняя")); continue
+    job = outcomes.get(JOBS[k], {}) if isinstance(outcomes, dict) else {}
+    if r.get("ok") is True and not (isinstance(job, dict) and job.get("result") == "success"):
+        rows.append((nm, "❌", "успешное завершение задания не подтверждено — модель прежняя")); continue
+    if r.get("ok") is True and os.path.exists(os.path.join(adir, fn)):
         shutil.copy(os.path.join(adir, fn), os.path.join(ROOT, fn)); acc.append(nm)
         report_selected.append(k)
         rows.append((nm, "✅", r.get("why", "")))

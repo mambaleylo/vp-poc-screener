@@ -131,14 +131,25 @@ def compact_predict(model, x):
 def metrics(rows, scores, threshold, start, end, cap=12):
     import numpy as np
     t,sym,side,_,r,h,ahead = rows
-    idx = np.flatnonzero((t>=start) & (t<end) & (scores>=threshold) & ahead)
+    idx = np.flatnonzero((t>=start) & (t<end) & (scores>=threshold))
     idx = idx[np.lexsort((-scores[idx], t[idx]))]
     busy = {}
     slots = []
     closed = []
+    snapshot, best_seen = None, set()
     for k in idx:
         now = int(t[k])
+        if now != snapshot:
+            snapshot = now
+            best_seen.clear()
         key = (sym[k], int(side[k]))
+        # Like zm_scan_once: select the highest score per coin/side first.
+        # A winner already behind price does not promote its runner-up.
+        if key in best_seen:
+            continue
+        best_seen.add(key)
+        if not ahead[k]:
+            continue
         slots = [(e,d) for e,d in slots if e>now]
         if busy.get(key,0)>now or sum(d==key[1] for _,d in slots)>=cap:
             continue
