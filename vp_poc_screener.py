@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.804"
+APP_VERSION = "0.99.805"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -49373,7 +49373,7 @@ function _uiInvalidate(tabOnly = false) {
   // The accordion reads are UI-only too (declared later, after the initial refresh).
   for (const pending of _btTradesInflight.values()) pending.controller.abort();
 }
-async function _uiReadJson(url, controller) {
+async function _uiReadJson(url, controller, timeoutMs = 20000) {
   // Aborting during body parsing also releases a stuck GET. A race gives a
   // definite deadline even if a browser/network implementation ignores abort.
   const signal = controller.signal;
@@ -49381,7 +49381,7 @@ async function _uiReadJson(url, controller) {
   const stopped = new Promise((_, reject) => {
     onAbort = () => reject(new Error('UI request cancelled'));
     if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, {once:true});
-    timer = setTimeout(() => { controller.abort(); }, 20000);
+    timer = setTimeout(() => { controller.abort(); }, timeoutMs);
   });
   try {
     return await Promise.race([stopped, (async () => {
@@ -51146,24 +51146,73 @@ function zonesStopxCard(x, card, d) {
     <div style="overflow-x:auto;margin-top:8px;"><table style="font-size:var(--fs-xs);white-space:nowrap;width:100%;"><thead><tr style="text-transform:none;"><th style="text-align:left;">закрывать, когда</th><th>тест R</th><th>+%</th><th>риск</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="dim" style="font-size:var(--fs-xs);margin-top:4px;">R — к убытку при стопе на бирже (на него и считается риск), «биржа» — стоп на бирже дальше обычного, «тест R» — на новых лесенках, «+%» — доля сделок в плюс на тесте, «риск ×» — во сколько раз этот убыток больше обычного стопа: настолько же меньше надо ставить % риска. Выбор — на старых ${x.cut} лесенках, проверка — на новых ${x.n - x.cut}. Пересчитывается при каждом обучении: перестанет выигрывать — бот сам вернётся к обычному стопу.</div></details>`);
 }
+// v0.99.805 — a failed optional Telegram GET cannot cancel the already-loaded
+// zones payload. The main panel keeps its last successful render on errors.
+function _zonesRefreshError(panel, ctx, message) {
+  if (!panel || !_uiRelevant(ctx)) return;  // don't write after navigation
+  if (panel.querySelector('[data-zones-loading]')) panel.querySelector('[data-zones-loading]').remove();
+  let box = panel.querySelector('[data-zones-error]');
+  if (!box) {
+    panel.insertAdjacentHTML('afterbegin', '<div data-zones-error class="zbanner warn"><span></span> <button class="zbtn" onclick="refreshZones()">↻ Повторить</button></div>');
+    box = panel.querySelector('[data-zones-error]');
+  }
+  box.querySelector('span').textContent = message;
+  // This warning is inserted outside stablePanels' HTML setter. Invalidate
+  // its equality cache so an identical successful payload clears the warning.
+  panel._vpHtml = undefined;
+}
+async function _zonesUtStatus(ctx) {
+  if (window._zutRemote) return window._zutRemote;
+  // A child controller has an independent deadline and is still cancelled
+  // when the user leaves Zones, the screen becomes hidden or a modal opens.
+  const child = new AbortController(), parent = ctx.controller.signal;
+  const cancelChild = () => child.abort();
+  if (parent.aborted) cancelChild(); else parent.addEventListener('abort', cancelChild, {once:true});
+  try {
+    const r = await _uiReadJson('/api/zones/ut/status', child, 3000);
+    if (!_uiCurrent(ctx)) return null;
+    if (r.status === 403) return window._zutRemote = {ok: false, error: 'подключение аккаунта Telegram — только на телефоне с ботом (адрес 127.0.0.1)'};
+    if (r.status < 200 || r.status >= 300 || !r.data || typeof r.data !== 'object')
+      throw new Error('Telegram status unavailable');
+    return r.data;
+  } catch (e) {
+    return {ok:false, error:'статус Telegram временно недоступен; остальные данные зон загружены'};
+  } finally {
+    parent.removeEventListener('abort', cancelChild);
+    child.abort();
+  }
+}
+function _zonesOptionalCard(title, build) {
+  try { return build(); }
+  catch (e) {
+    console.error(title, e);
+    return `<div class="zcard"><div class="zh">${title}</div><div class="dim">Карточка временно недоступна; остальные данные зон сохранены.</div></div>`;
+  }
+}
 function refreshZones(mode) {
-  return _uiRunRefresh('Zones', 'zones', _ctx => _refreshZones(_ctx), mode === _uiPoll);
+  return _uiRunRefresh('Zones', 'zones', async ctx => {
+    try { await _refreshZones(ctx); }
+    catch (e) {
+      console.error('Zones rendering failed', e);
+      _zonesRefreshError(document.getElementById('zonesPanel'), ctx, 'Не удалось отобразить данные зон. Повторю при следующем обновлении.');
+    }
+  }, mode === _uiPoll);
 }
 async function _refreshZones(_ctx) {
   const panel = document.getElementById('zonesPanel');
   if (!panel || Date.now() - (window._zUp || 0) < 120000) return;   // a file dialog is open: don't rebuild the panel under it
+  if (!panel.innerHTML.trim()) setPanelHtml(panel, '<div data-zones-loading class="dim">Загружаю зоны…</div>');
   let d;
-  try { d = await _uiGet(_ctx, '/api/zones/status'); } catch (e) { return; }
-  // v0.99.585 — the account endpoints answer only on the bot's own phone: after the first
-  // refusal another device stops asking (no red 403 lines in the Termux log every refresh)
-  let ut = window._zutRemote || null;
-  if (!ut) {
-    try {
-      const r = await _uiGet(_ctx, '/api/zones/ut/status', true);
-      ut = r.data;
-      if (r.status === 403) window._zutRemote = ut = {ok: false, error: 'подключение аккаунта Telegram — только на телефоне с ботом (адрес 127.0.0.1)'};
-    } catch (e) { if (!_uiCurrent(_ctx)) return; ut = null; }
+  try {
+    const r = await _uiGet(_ctx, '/api/zones/status', true);
+    if (r.status < 200 || r.status >= 300 || !r.data || !Array.isArray(r.data.zones) || !Array.isArray(r.data.posts))
+      throw new Error('Invalid zones status');
+    d = r.data;
+  } catch (e) {
+    _zonesRefreshError(panel, _ctx, 'Не удалось загрузить зоны. Если уже были данные, они сохранены до следующего успешного обновления.');
+    return;
   }
+  const ut = await _zonesUtStatus(_ctx);
   if (!_uiCurrent(_ctx) || Date.now() - (window._zUp || 0) < 120000) return;
   const p = d.params || {}, st = d.stats || {}, lr = d.learned || {};
   const deps = d.deps || {};
@@ -51174,7 +51223,7 @@ async function _refreshZones(_ctx) {
   const sgP = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${(+v).toFixed(2)}%</span>`;
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (label, value, note) => `<div class="ztile"><div class="zl">${label}</div><div class="zv">${value}</div>${note ? `<div class="zn">${note}</div>` : ''}</div>`;
-  const rt = lr.risk_tab, rs = lr.res || {}, autoOn = !!lr.auto, riskNow = lr.risk;
+  const rt = lr.risk_tab && Array.isArray(lr.risk_tab.rows) && lr.risk_tab.rows.length ? lr.risk_tab : null, rs = lr.res || {}, autoOn = !!lr.auto, riskNow = lr.risk;
   const riskSrc = autoOn ? (lr.auto_risk ? 'авто-риск' : 'авто: перевеса нет → % из настроек') : 'из настроек';
   // --- 1. summary
   let banner;
@@ -51382,12 +51431,12 @@ async function _refreshZones(_ctx) {
       ${ruleCard}${zonesTpvCard(lr.tpv, card, d)}${zonesStopxCard(lr.stopx, card, d)}${riskCard}`)}
     ${pane('anal', `<div class="dim" style="font-size:var(--fs-sm);margin:0 0 8px;">Справка: откуда такие итоги и что ещё проверялось. На торговлю напрямую не влияет.</div>
       ${(diagCard + apCard + hypCard + behCard) || '<div class="dim">пока пусто — появится после обучения на истории постов</div>'}`)}
-    ${pane('src', `${zutHtml(ut)}
+    ${pane('src', `${_zonesOptionalCard('📡 Telegram', () => zutHtml(ut))}
       <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 10px;">или ${tg}. Зелёная зона — лонг, красная — шорт; линии внутри зоны — точки входа.</div>
       ${bad ? `<div style="margin-bottom:8px;">${bad}</div>` : ''}
       <div class="zsec">🔎 Наши зоны — ${d.autotrade_own ? 'наш поиск торгует, поиск по результату — наблюдение' : 'только наблюдение, на биржу не идут'}</div>
-      ${ownHtml(d, ownZ)}
-      ${ocHtml(d, ocZ)}
+      ${_zonesOptionalCard('🔎 Наши зоны', () => ownHtml(d, ownZ))}
+      ${_zonesOptionalCard('🔎 Поиск по результату', () => ocHtml(d, ocZ))}
       ${trn.length ? `<details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">📚 обучение (${trn.length}, ждут итога: ${trn.filter(z => z.status === 'train').length})</summary>${zonePostBlocks(trn)}</details>` : ''}
       <details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">архив (${arch.length})</summary>${zonePostBlocks(arch)}</details>`)}
     </div>`);
