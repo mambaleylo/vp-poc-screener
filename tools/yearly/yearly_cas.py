@@ -166,16 +166,21 @@ def holdout_gate(old, new, q):
     return reasons
 
 
+def cascade_runtime(bot, emas):
+    """Pure parity fixture: virtual trades have no live entry/order intent."""
+    return only_functions(bot,["_oc_agg","emw_bars","emw_period_start","cas_event","rbx_ema",
+                               "_nx_wilder","_nx_tr","cas_settle","_strategy_entry_ready","zm_tree_pred"],
+                          {"time":time,"datetime":dt.datetime,"timezone":dt.timezone,
+                           "CAS_EMAS":tuple(emas)})
+
+
 def collect(repo, data, cutoff, old_cut, out, model, rep):
     from numba import njit
     nx = load_module(repo/"tools/neuro_model/nx_feat.py","cas_nx_features")
     if CAS_FEATS+nx.NAMES != model["feats"]:
         raise RuntimeError("deployed 97-feature order does not match recipe")
     bot = repo/"vp_poc_screener.py"
-    helpers=only_functions(bot,["_oc_agg","emw_bars","emw_period_start",
-                              "cas_event","rbx_ema","_nx_wilder","_nx_tr","cas_settle","zm_tree_pred"],
-                          {"time":time,"datetime":dt.datetime,"timezone":dt.timezone})
-    helpers.update({"CAS_EMAS":tuple(model["emas"])})
+    helpers=cascade_runtime(bot,model["emas"])
     syms=universe(repo)
     paths={s:(data/"1h"/(s+".csv"),data/"funding"/(s+".csv")) for s in syms}
     missing=[str(p) for pair in paths.values() for p in pair if not p.is_file()]

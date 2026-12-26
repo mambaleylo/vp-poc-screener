@@ -222,6 +222,7 @@ jobs:
         id: rep
         env:
           YEARLY_SELECTED_REPORT: /tmp/yearly-selected.json
+          YEARLY_JOB_RESULTS: ${{ toJSON(needs) }}
         run: |
           python3 tools/yearly/yearly_finish.py /tmp/arts "${{ needs.gate.outputs.why }}" > /tmp/report.md
           cat /tmp/report.md
