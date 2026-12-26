@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.801"
+APP_VERSION = "0.99.802"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3668,6 +3668,7 @@ _ERR_CAUSES = (   # (markers, explanation, advice) — first match wins
     (("as_completed timed out", "overall ceiling exceeded"), "цикл ждал зависшую монету — готовые результаты сохранены, она пропущена", ""),
     (("timed out after", "exceeded", "a fetch exceeded"), "монета обрабатывалась слишком долго — пропущена в этом цикле", ""),
     (("dropped from",), "монета выпала из списка активных во время скана — сигнал записан, сделка не открыта", ""),
+    (("confirmed missing full stop",), "две проверки Binance не подтвердили защитный стоп-маркет на весь объём", "проверьте позицию на бирже вручную"),
     (("missing SL",), "у открытой позиции нет стоп-лосса, автоматически поставить не удалось", "ПРОВЕРЬ ПОЗИЦИЮ НА БИРЖЕ ВРУЧНУЮ"),
     (("auto-healed",), "у позиции не было стоп-лосса — поставлен автоматически", ""),
     (("orphaned",), "найдены стоп/тейк-ордера без позиции — отменены", ""),
@@ -29814,7 +29815,7 @@ def bot_zones_text(coin):
 
 BOT_COMMANDS_HELP = ("Команды бота:\n/ping — на связи ли бот (нет ответа — нет связи)\n/zones BTC — все зоны монеты и что с ними\n/update — скачать новую версию с GitHub и перезапустить\n"
                      "/restart — перезапустить\n/status — версия, время работы, зоны и сделки\n"
-                     "/orders — сколько сейчас лимиток P/R, лимиток на бирже и активных сделок\n"
+                     "/orders (/count) — позиции и лимитки Binance, виртуальные сделки, ожидания\n"
                      "/happ <ссылка подписки> — обновить подписку в Happ на телефоне бота (потом бот вернёт свою страницу)\n"
                      "/models — последние отчёты переобучения и решения по моделям\n"
                      "/help — эта подсказка")
@@ -29894,33 +29895,261 @@ def happ_open(arg, run=None, spawn=None, sleep=None, push=None):
 
 
 def bot_orders_text(now=None):
-    """v0.99.792 — the user: "команду показывающую количество лимиток в p/r, лимиток, выставленных на бирже и количество сделок
-    активных": from the bot's own records (no request to the exchange — answers at once, also with Binance out of reach)"""
-    now = now or time.time()
-    with _prx_lock:
-        pr = [t for t in _PRX["trades"] if t["status"] == "PENDING" and not t.get("rt") and t.get("lv") and now < t["hour"] + int(t.get("wait") or 3) * 3600]
-    with _dlm_lock:
-        live = [o for o in _DLM["orders"] if o["status"] == "OPEN" and (o.get("real") or {}).get("id")]
-        wait = [o for o in _DLM["orders"] if o["status"] == "OPEN" and o.get("real") is None and now < o["until"] and int(o.get("bs") or 900) != 900]
-        dlm_real = [t for t in _DLM["trades"] if t["status"] == "OPEN" and t.get("real")]
-        dlm_virt = [t for t in _DLM["trades"] if t["status"] == "OPEN" and not t.get("real")]
-    with _bno_lock:
-        oth = [r.get("mode") for r in _BNO["pos"].values()]
-    virt = len(dlm_virt)
-    for st_, lk in ((_PRX, _prx_lock), (_EMX, _emx_lock), (_SMC, _smc_lock), (_HTF, _htf_lock), (_CFL, _cfl_lock)):
+    """Read-only snapshot. Separate account objects from bot signals/records."""
+    from collections import Counter
+    from copy import deepcopy
+    now = time.time() if now is None else now
+    names = {"prv": "P/R", "dlm": "⚡", "smc": "SMC", "emw": "EMA", "htf": "HTF",
+             "cfl": "Классика", "zm": "🎯 Сильные зоны", "neuro": "Neuro",
+             "cas": "Каскад", "rbx": "📈 Пробой", "zones": "Зоны"}
+    def snap(st, lk, key="trades"):
         with lk:
-            virt += sum(1 for t in st_["trades"] if t["status"] == "OPEN" and not t.get("real"))
-    names = [("prv", "P/R"), ("smc", "🧱 SMC"), ("emw", "📐 EMA"), ("htf", "📏 HTF"), ("cfl", "🔄 Классика")]
-    parts = ([f"⚡ {len(dlm_real)}"] if dlm_real else []) + [f"{nm} {oth.count(k)}" for k, nm in names if oth.count(k)]
-    n_real = len(dlm_real) + len(oth)
-    side = lambda xs: f"лонг {sum(1 for x in xs if x['side'] > 0)}, шорт {sum(1 for x in xs if x['side'] < 0)}"
-    loaded = all(x.get("loaded") for x in (_DLM, _PRX, _BNO))
-    return ("📋 Сейчас" + ("" if loaded else " (бот только что запущен — записи ещё читаются, цифры неполные)") + ":\n"
-            f"• Лимитки P/R (ждут цену): {len(pr)}" + (f" — {side(pr)}" if pr else "") + "\n"
-            f"• Лимитки ⚡ на бирже: {len(live)}" + (f" — {side(live)}" if live else "") + f"; ещё ждут подхода цены: {len(wait)}\n"
-            f"• Активные сделки на бирже: {n_real}" + (f" — {', '.join(parts)}" if parts else "") + "\n"
-            f"• Виртуальные сделки (без денег): {virt}\n"
-            "По записям бота; биржа не опрашивалась.")
+            return deepcopy(st[key]), bool(st.get("loaded"))
+    def side(t):
+        return 1 if str(t.get("direction") or t.get("side")).upper() in ("LONG","1","1.0") else -1
+    def number(x):
+        try:
+            return float(x or 0)
+        except (TypeError, ValueError):
+            return 0.
+    def show(c):
+        return ", ".join(f"{nm} {c[k]}" for k, nm in names.items() if c[k]) + (
+            (", " if any(c[k] for k in names) else "") + f"прочие {sum(v for k,v in c.items() if k not in names)}"
+            if any(k not in names and v for k,v in c.items()) else "")
+    def line(title, c):
+        return f"• {title}: {sum(c.values())}" + (f" ({show(c)})" if c else "")
+    owners, loaded = snap(_BNO, _bno_lock, "pos")
+    orders, ready = snap(_DLM, _dlm_lock, "orders")
+    loaded &= ready
+    stores = (("dlm", _DLM, _dlm_lock), ("prv", _PRX, _prx_lock),
+              ("emw", _EMX, _emx_lock), ("smc", _SMC, _smc_lock),
+              ("htf", _HTF, _htf_lock), ("cfl", _CFL, _cfl_lock),
+              ("neuro", _NX, _nx_lock), ("cas", _CAS, _cas_lock), ("rbx", _RBX, _rbx_lock))
+    virtual, waiting, gate_real, gate_limit, failed = (Counter() for _ in range(5))
+    claims, intents = [], []
+    # Each BNO record is a distinct position claim; a module trade is its mirror.
+    bkeys = set()
+    for sym, r in owners.items():
+        m, s = r.get("mode"), side(r)
+        bkeys.add((m, sym, s))
+        claims.append((m, r.get("bsym"), s, number(r.get("qty")), bool(r.get("pending")), (m, sym, s)))
+    def add_limit(m, r, symbol, s, key):
+        intents.append((m, symbol, s, str(r.get("id") or ""), str(r.get("cid") or ""), key))
+    for o in orders:
+        if o.get("status") != "OPEN":
+            continue
+        r = o.get("real")
+        if isinstance(r, dict) and (r.get("id") or r.get("cid")):
+            if r.get("ex") == "binance":
+                key = ("dlm", o.get("id"), side(o))
+                add_limit("dlm", r, r.get("bsym"), side(o), key)
+                # A partly filled order can already own an exchange position
+                # before tick has constructed the mirrored trade record.
+                claims.append(("dlm", r.get("bsym"), side(o), 0., True, key))
+            else:
+                gate_limit["dlm"] += 1
+        elif o.get("cid"):
+            # A lost submit acknowledgement is not a merely waiting signal.
+            key=("dlm",o.get("id"),side(o))
+            add_limit("dlm",{"cid":o["cid"]},None,side(o),key)
+        elif isinstance(r,dict) and r.get("status") in ("SKIPPED","ERROR","DRY_RUN"):
+            continue
+        elif now < number(o.get("until")) and int(o.get("bs") or 900) != 900:
+            waiting["dlm"] += 1
+    # A BNO pending claim may still have only a virtual mirror. Suppress only
+    # the most recent matching row, not every independent same-symbol signal.
+    pending_mirror = {}
+    for m, st, lk in stores:
+        ts, ready = snap(st, lk)
+        loaded &= ready
+        mirrored = {(m, t.get("symbol"), side(t)) for t in ts
+                    if t.get("status") in ("OPEN", "PENDING") and t.get("real") and t.get("ex") != "gate"}
+        for t in reversed(ts):
+            if t.get("status") not in ("OPEN", "PENDING"):
+                continue
+            key = (m, t.get("symbol"), side(t))
+            r = t.get("real")
+            if m != "dlm" and key in bkeys and t.get("ex") != "gate" and (r or (key not in mirrored and key not in pending_mirror)):
+                if not r:
+                    pending_mirror[key] = True
+                continue
+            if r:
+                ex = r.get("ex") if isinstance(r, dict) else t.get("ex")
+                if ex == "binance":
+                    # A missing BNO record is not proof of an exchange position.
+                    if m == "dlm" and isinstance(r, dict):
+                        claims.append((m, r.get("bsym"), side(t), number(r.get("filled")), False, key))
+                    else:
+                        failed[m] += 1
+                else:
+                    gate_real[m] += 1
+            elif t.get("status") == "PENDING":
+                if not t.get("rt"):
+                    if m in ("prv", "neuro") and t.get("hour") and now >= number(t["hour"]) + int(t.get("wait") or 3)*3600:
+                        continue
+                    if m == "rbx" and t.get("day") and now >= number(t["day"]) + int(t.get("wait") or 1)*int(t.get("hrs") or 1)*3600:
+                        continue
+                    waiting[m] += 1
+            else:
+                virtual[m] += 1
+    with _zones_lock:
+        zs = deepcopy(ZONES["zones"])
+    seen_z = set()
+    for z in zs:
+        t = z.get("trade")
+        if not t:
+            continue
+        m = "zm" if t.get("zm") or z.get("zm") else "zones"
+        key = (m, tuple(t.get("zones") or [z.get("id")]), side(t))
+        if key in seen_z:
+            continue
+        seen_z.add(key)
+        r = t.get("real")
+        active = t.get("status") in ("PENDING", "OPEN")
+        if isinstance(r, dict) and not r.get("done"):
+            if r.get("ex") == "binance":
+                legs = r.get("legs") or []
+                q = sum(number(l.get("filled")) for l in legs)
+                # One position claim per ladder; outstanding entry limits separate.
+                if q or not any(not l.get("done") for l in legs):
+                    claims.append((m, r.get("bsym"), side(t), q, not bool(q), key))
+                for leg in legs:
+                    if not leg.get("done"):
+                        add_limit(m, leg, r.get("bsym"), side(t), key)
+            else:
+                gate_limit[m] += sum(1 for l in r.get("legs") or [] if l.get("id") and not l.get("done"))
+                if t.get("status") == "OPEN" or r.get("seen"):
+                    gate_real[m] += 1
+        elif active:
+            if t.get("status") == "OPEN":
+                virtual[m] += 1
+            elif now < number(z.get("post_time") or t.get("time") or now) + ZONES_MAX_DAYS*86400:
+                waiting[m] += 1
+    # Network outside locks. A daemon bounds Telegram latency even if signed
+    # request time sync/retry exceeds its short timeout. No trade calls here.
+    response = {}
+    def fetch_positions():
+        try:
+            try:
+                p = bnf_req("GET", "/fapi/v3/positionRisk", timeout=2)
+            except Exception as e:
+                if getattr(e, "status", None) not in (404,410) and getattr(e, "code", None) not in (-404,-5000,-1000):
+                    raise
+                p = bnf_req("GET", "/fapi/v2/positionRisk", timeout=2)
+            if not isinstance(p, list) or any(not isinstance(x, dict) or not x.get("symbol") or "positionAmt" not in x for x in p):
+                raise ValueError("malformed positionRisk")
+            if any(not __import__("math").isfinite(float(x["positionAmt"])) or (float(x["positionAmt"]) and x.get("positionSide") not in ("BOTH","LONG" if float(x["positionAmt"])>0 else "SHORT")) for x in p):
+                raise ValueError("malformed position amount")
+            response["positions"] = p
+        except Exception:
+            pass
+    def fetch_orders():
+        try:
+            o = bnf_req("GET", "/fapi/v1/openOrders", timeout=2)
+            if not isinstance(o, list) or any(not isinstance(x, dict) or not x.get("symbol") or not x.get("orderId") for x in o):
+                raise ValueError("malformed openOrders")
+            response["orders"] = o
+        except Exception:
+            pass
+    def fetch_algos():
+        try:
+            a = bnf_req("GET", "/fapi/v1/openAlgoOrders", timeout=2)
+            if isinstance(a, dict):
+                a = a.get("orders") if "orders" in a else a.get("rows")
+            if not isinstance(a, list) or any(not isinstance(x, dict) or not x.get("symbol") or not x.get("algoId") for x in a):
+                raise ValueError("malformed openAlgoOrders")
+            response["algos"] = a
+        except Exception:
+            pass
+    if BINANCE_API_KEY and BINANCE_API_SECRET:
+        deadline = time.monotonic() + 5
+        workers = [threading.Thread(target=fn, daemon=True) for fn in (fetch_positions, fetch_orders, fetch_algos)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(max(0, deadline - time.monotonic()))
+    response = dict(response)
+    matched, limits = Counter(), Counter()
+    known_pos, known_lim = set(), set()
+    pos_by_symbol = {}
+    unknown_pos = unknown_lim = ambiguous_lim = 0
+    for p in response.get("positions", []):
+        amt = number(p["positionAmt"])
+        if not amt:
+            continue
+        symbol, s = p["symbol"], 1 if amt > 0 else -1
+        pos_by_symbol.setdefault(symbol, set()).add(s)
+        # Strict venue-side-size check; ownership ambiguous if several claims.
+        candidates = [(m,k) for m,b,cs,q,pending,k in claims
+                      if (b,cs)==(symbol,s) and not pending and q > 0 and abs(amt) <= q+1e-9]
+        unique = set(candidates)
+        if len(unique) == 1:
+            m,k = unique.pop()
+            if k not in known_pos:
+                matched[m] += 1
+                known_pos.add(k)
+            else:
+                unknown_pos += 1
+        else:
+            unknown_pos += 1
+    def flag(x):
+        return x is True or str(x).lower() == "true"
+    for o in response.get("orders", []):
+        if o.get("side") not in ("BUY", "SELL") or o.get("type") != "LIMIT" or flag(o.get("reduceOnly")) or flag(o.get("closePosition")):
+            continue
+        symbol, s = o["symbol"], 1 if o.get("side") == "BUY" else -1
+        ps = o.get("positionSide") or "BOTH"
+        if (ps == "LONG" and s < 0) or (ps == "SHORT" and s > 0):
+            continue
+        found = {(m,key) for m,b,cs,oid,cid,key in intents if cs==s and (b==symbol or (b is None and cid and cid==str(o.get("clientOrderId") or ""))) and
+                 ((oid and oid == str(o["orderId"])) or (cid and cid == str(o.get("clientOrderId") or "")))}
+        if len(found) == 1:
+            m,k = found.pop()
+            limits[m] += 1
+            known_lim.add(k)
+        elif len(found)>1 or ps == "BOTH" and ("positions" not in response or -s in pos_by_symbol.get(symbol, set())):
+            ambiguous_lim += 1
+        else:
+            unknown_lim += 1
+    not_confirmed = Counter(failed)
+    for m, b, s, q, pending, k in claims:
+        if k not in known_pos and k not in known_lim:
+            not_confirmed[m] += 1
+    counted = {(m,k) for m,b,s,q,pending,k in claims if k not in known_pos and k not in known_lim}
+    for m,b,s,oid,cid,k in intents:
+        if k not in known_lim and k not in known_pos and (m,k) not in counted:
+            not_confirmed[m] += 1
+            counted.add((m,k))
+    out = ["📋 Сделки и лимитки" + ("" if loaded else " (состояние бота ещё загружается)")]
+    if "positions" in response:
+        nlong = sum(number(x["positionAmt"])>0 for x in response["positions"]); nshort = sum(number(x["positionAmt"])<0 for x in response["positions"])
+        out += [f"• Binance: открытых позиций {sum(matched.values()) + unknown_pos} (лонг {nlong}, шорт {nshort})",
+                line("Сопоставлены с записями бота", matched), f"• Не сопоставлены с ботом: {unknown_pos}"]
+    else:
+        out += ["• Binance: позиции не проверены (нет ответа/доступа)"]
+    if "orders" in response:
+        out += [line("Лимитки входа Binance, записи бота", limits),
+                f"• Другие лимитки входа: {unknown_lim}; назначение неоднозначно: {ambiguous_lim}"]
+    else:
+        out += ["• Binance: лимитки не проверены (нет ответа/доступа)"]
+    if "orders" in response and "algos" in response:
+        stop_ids = set()
+        for kind, xs in (("order", response["orders"]), ("algo", response["algos"])):
+            for x in xs:
+                typ = x.get("orderType") or x.get("type")
+                closing = (flag(x.get("reduceOnly")) or flag(x.get("closePosition")) or
+                           (x.get("positionSide"), x.get("side")) in (("LONG","SELL"),("SHORT","BUY")))
+                if typ in ("STOP", "STOP_MARKET", "TRAILING_STOP_MARKET") and closing:
+                    stop_ids.add((kind, x.get("symbol"), str(x.get("algoId") if kind == "algo" else x.get("orderId"))))
+        out += [f"• Стоп-ордера на закрытие Binance: {len(stop_ids)} (не проверка покрытия позиций)"]
+    else:
+        out += ["• Стоп-ордера Binance: не проверены полностью"]
+    out += [line("Записи Binance без подтверждения", not_confirmed), line("Виртуальные открытые (бот)", virtual),
+            line("Ждут входа (бот, без биржевого ордера)", waiting),
+            line("Gate/старые записи позиций (не проверены)", gate_real),
+            line("Gate/старые записи лимиток (не проверены)", gate_limit),
+            "Защитные SL/TP не считаются входами. Снимки биржи и бота могут немного расходиться по времени."]
+    return "\n".join(out)
 
 
 def bot_command(txt, msg_t=None):
@@ -33243,6 +33472,7 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
     lim = float(rule.get("entry_lim_atr") or 0)
     if lim:   # v0.99.663 — the entry by a limit lim ATR better than the hour's open, waiting entry_wait hours
         tr.update({"status": "PENDING", "lim_atr": lim, "wait": int(rule.get("entry_wait") or 3), "lv": px - s * lim * c["atr"]})
+    tr["rv"] = NX_MODEL_VER  # diagnostic cohort stamp
     tr["scan_ex"] = "binance" if bn_routed("neuro") else "gate"
     if lim and tr["scan_ex"] == "binance" and not live_px:
         tr.update({"rt": True, "autotrade": {"status": "SKIPPED", "detail": "Binance: no live price at signal"}})
@@ -41386,6 +41616,301 @@ _WATCH = {"st": None, "err": None, "bt": {}}
 _watch_lock = threading.Lock()
 
 
+# The performance watchdog is not an exchange health check. This separate
+# read-only guard verifies actual Binance stop coverage twice before warning.
+# It never places, changes or cancels orders, and never calls bnf_dual().
+TRADE_GUARD_SEC = 120
+TRADE_GUARD_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vp_trade_guard.json")
+_TRADE_GUARD_LOCK = threading.Lock()
+_TRADE_GUARD = {"state": None, "status": {"status": "unknown", "checked": 0, "missing": 0, "pending": 0, "unknown": 0, "t": 0}}
+
+
+def _tg_order_list(raw, wrapper=False):
+    if wrapper and isinstance(raw, dict):
+        for key in ("orders", "rows"):
+            if key in raw and isinstance(raw[key], list):
+                raw = raw[key]
+                break
+    if not isinstance(raw, list) or any(not isinstance(x, dict) for x in raw):
+        raise ValueError("неполный ответ Binance")
+    return raw
+
+
+def _tg_pos_list(raw):
+    out = {}
+    for row in _tg_order_list(raw):
+        if "positionAmt" not in row or not isinstance(row.get("symbol"), str):
+            raise ValueError("неполные позиции Binance")
+        amt = float(row["positionAmt"])
+        if not math.isfinite(amt):
+            raise ValueError("неверный объём")
+        if not amt:
+            continue
+        symbol = row["symbol"]
+        if not re.fullmatch(r"[A-Z0-9_]{1,35}", symbol):
+            raise ValueError("неверная монета")
+        side = "LONG" if amt > 0 else "SHORT"
+        ps = row.get("positionSide")
+        if ps not in ("BOTH", side):
+            raise ValueError("неверная сторона позиции")
+        entry = float(row.get("entryPrice") or 0)
+        if not math.isfinite(entry):
+            raise ValueError("неверная цена")
+        k = symbol + "|" + side + "|" + ps
+        if k in out:
+            raise ValueError("повтор позиции")
+        out[k] = {"symbol": symbol, "side": side, "ps": ps, "qty": abs(amt), "entry": entry}
+    return out
+
+
+def _tg_order_rows(raw, algo=False):
+    rows=_tg_order_list(raw,wrapper=algo)
+    for row in rows:
+        fields=(row.get("symbol"),row.get("side"),row.get("positionSide"),
+                row.get("algoId") if algo else row.get("orderId"),
+                row.get("orderType") or row.get("type") or row.get("origType"),
+                row.get("algoStatus") if algo else row.get("status"))
+        if any(v is None or v=="" for v in fields):
+            raise ValueError("неполная запись ордера Binance")
+    return rows
+
+
+def _tg_positions_raw():
+    try:
+        return _tg_pos_list(bnf_req("GET", "/fapi/v3/positionRisk", timeout=8))
+    except BinanceError as e:
+        if e.status not in (404,410) and e.code not in (-5000,-1000):
+            raise
+        return _tg_pos_list(bnf_req("GET", "/fapi/v2/positionRisk", timeout=8))
+
+
+def _tg_known_positions():
+    """Only bot records with a concrete Binance symbol and side; no inferred
+    ownership from coin names, no balances or private keys in output."""
+    pairs = set()
+    def add(symbol, side):
+        if not isinstance(symbol,str) or not symbol:
+            return
+        if side in (1,"LONG","long"):
+            pairs.add((symbol,"LONG"))
+        elif side in (-1,"SHORT","short"):
+            pairs.add((symbol,"SHORT"))
+    with _bno_lock:
+        for rec in (_BNO.get("pos") or {}).values():
+            add(rec.get("bsym"),rec.get("side"))
+    with _dlm_lock:
+        for tr in _DLM.get("trades") or []:
+            r=tr.get("real")
+            if tr.get("status")=="OPEN" and isinstance(r,dict) and r.get("ex")=="binance":
+                add(r.get("bsym"),tr.get("side") or tr.get("direction"))
+        for o in _DLM.get("orders") or []:
+            r=o.get("real")
+            if o.get("status")=="OPEN" and isinstance(r,dict) and r.get("ex")=="binance":
+                add(r.get("bsym"),o.get("side"))
+    with _zones_lock:
+        for z in ZONES.get("zones") or []:
+            tr=z.get("trade") or {}
+            r=tr.get("real")
+            if isinstance(r,dict) and r.get("ex")=="binance" and not r.get("done"):
+                add(r.get("bsym"),tr.get("direction") or z.get("side"))
+    return pairs
+
+
+def _tg_bool(v):
+    return v is True or (isinstance(v,str) and v.lower()=="true")
+
+
+def _tg_stop_coverage(p, orders, algos):
+    """Returns full / missing / unknown. Only a closing active STOP_MARKET
+    covering the entire position is evidence of protection; TP and opening
+    orders are never stops. Missing fields in a potentially protective order
+    are inconclusive, not proof that protection is absent."""
+    qty = 0.0
+    ambiguous = False
+    closing = "SELL" if p["side"]=="LONG" else "BUY"
+    seen=set()
+    for source,rows in (("order",orders),("algo",algos)):
+        for o in rows:
+            if o.get("symbol") != p["symbol"]:
+                continue
+            typ = o.get("orderType") or o.get("type") or o.get("origType")
+            if typ not in ("STOP_MARKET", "TRAILING_STOP_MARKET"):
+                # A missing type on a relevant row could hide a stop.
+                if not typ: ambiguous=True
+                continue
+            ps = o.get("positionSide")
+            side = o.get("side")
+            if ps is None or side is None:
+                ambiguous=True;continue
+            if ps != p["ps"] or side != closing:
+                continue
+            if typ=="TRAILING_STOP_MARKET":
+                # Not a confirmed fixed stop; its activation may still be ahead.
+                ambiguous=True
+                continue
+            status = o.get("algoStatus") if source=="algo" else o.get("status")
+            if status not in ("NEW","PARTIALLY_FILLED"):
+                if status not in ("CANCELED","CANCELLED","EXPIRED","FINISHED","REJECTED","FILLED"):
+                    ambiguous=True
+                continue
+            oid=o.get("algoId") if source=="algo" else o.get("orderId")
+            if oid is None:
+                ambiguous=True;continue
+            identity=(source,str(oid))
+            if identity in seen:continue
+            seen.add(identity)
+            # A conditional stop with a valid price; do not count a malformed
+            # object returned by a proxy as protection.
+            raw_trigger = o.get("triggerPrice") if source=="algo" else o.get("stopPrice")
+            try:
+                trigger=float(raw_trigger)
+                if not math.isfinite(trigger) or trigger<=0:raise ValueError()
+            except (TypeError,ValueError):
+                ambiguous=True;continue
+            if _tg_bool(o.get("closePosition")):
+                return "full"
+            if not (_tg_bool(o.get("reduceOnly")) or p["ps"] in ("LONG","SHORT")):
+                continue
+            try:
+                orig=float(o.get("quantity") if source=="algo" else o.get("origQty"))
+                filled=float(o.get("executedQty") or 0)
+                if any(not math.isfinite(v) or v<0 for v in (orig,filled)):raise ValueError()
+            except (TypeError,ValueError):
+                ambiguous=True;continue
+            # Multiple independent stops may trigger at different levels;
+            # don't add them to claim a single full-position protective stop.
+            qty=max(qty,max(0.,orig-filled))
+    if qty>=p["qty"]-max(1e-12,p["qty"]*1e-9):
+        return "full"
+    return "unknown" if ambiguous else "missing"
+
+
+def _tg_snapshot():
+    """Two position reads around regular/algo orders. Only unchanged positions
+    can be judged; incomplete network responses never create an absence alert."""
+    known=_tg_known_positions()
+    first=_tg_positions_raw()
+    if first:
+        orders=_tg_order_rows(bnf_req("GET","/fapi/v1/openOrders",timeout=8))
+        algos=_tg_order_rows(bnf_req("GET","/fapi/v1/openAlgoOrders",timeout=8),algo=True)
+    else:
+        orders,algos=[],[]
+    second=_tg_positions_raw()
+    all_keys=set(first)|set(second)
+    stable={k:p for k,p in second.items() if first.get(k)==p}
+    checked={}
+    uncertain=set()
+    untracked=0
+    for k,p in stable.items():
+        if (p["symbol"],p["side"]) in known:
+            checked[k]=_tg_stop_coverage(p,orders,algos)
+        else:
+            untracked+=1
+    for k in all_keys-set(stable):
+        p=second.get(k) or first[k]
+        if (p["symbol"],p["side"]) in known:
+            uncertain.add(k)
+    return {"positions":all_keys,"checked":checked,"uncertain":uncertain,"untracked":untracked}
+
+
+def _tg_evaluate(state, snapshot, now):
+    """Pure incident transition: two complete observations ≥60s apart,
+    no confident diagnosis or recovery after an incomplete read."""
+    pending=state.setdefault("pending",{})
+    alerted=state.setdefault("alerted",{})
+    notices=[]
+    if snapshot is None:
+        pending.clear()
+        return {"status":"unknown","checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0,"t":now},notices
+    checked=snapshot["checked"]
+    missing={k for k,v in checked.items() if v=="missing"}
+    unknown={k for k,v in checked.items() if v=="unknown"}|set(snapshot["uncertain"])
+    unknown.update(k for k in alerted if k in snapshot["positions"] and k not in checked)
+    full={k for k,v in checked.items() if v=="full"}
+    confirmed=set()
+    for k in list(pending):
+        if k not in missing:pending.pop(k,None)
+    for k in sorted(missing):
+        rec=pending.get(k)
+        if rec is None or now-float(rec["last"])>TRADE_GUARD_SEC*3:
+            pending[k]={"first":now,"last":now}
+        else:
+            rec["last"]=now
+            if now-rec["first"]>=60:
+                confirmed.add(k)
+        if k in confirmed and (k not in alerted or now-float(alerted[k])>=6*3600):
+            alerted[k]=now
+            notices.append(("missing",k))
+    for k in list(alerted):
+        if k in full or k not in snapshot["positions"]:
+            alerted.pop(k,None)
+            notices.append(("protected" if k in full else "closed",k))
+    info={"status":"warning" if confirmed else ("checking" if missing else ("unknown" if unknown else "ok")),
+          "checked":len(checked)-len({k for k,v in checked.items() if v=="unknown"}),
+          "missing":len(confirmed),"pending":len(missing-confirmed),"unknown":len(unknown),
+          "untracked":snapshot["untracked"],"t":now}
+    return info,notices
+
+
+def trade_guard_status():
+    with _TRADE_GUARD_LOCK:
+        status=dict(_TRADE_GUARD["status"])
+    if not WATCH_ENABLED:
+        status.update(status="disabled")
+    elif time.time()-float(status.get("t") or 0)>TRADE_GUARD_SEC*3:
+        status.update(status="unknown")
+    return status
+
+
+def trade_guard_once():
+    now=int(time.time())
+    if not WATCH_ENABLED or not (BINANCE_API_KEY and BINANCE_API_SECRET):
+        with _TRADE_GUARD_LOCK:
+            _TRADE_GUARD["status"]={"status":"disabled" if not WATCH_ENABLED else "unknown","t":now,
+                                     "checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0}
+        return
+    try:
+        snapshot=_tg_snapshot()
+    except Exception:
+        snapshot=None  # network / invalid response: not a missing stop
+    with _TRADE_GUARD_LOCK:
+        if _TRADE_GUARD["state"] is None:
+            st=state_read(TRADE_GUARD_STATE_FILE,"проверка защитных стопов") or {}
+            # No old pending reading counts after restart.
+            st["pending"]={}
+            if not isinstance(st.get("alerted"),dict):st["alerted"]={}
+            st["alerted"]={k:t for k,t in st["alerted"].items() if isinstance(k,str) and k.count("|")==2 and isinstance(t,(int,float)) and math.isfinite(t)}
+            _TRADE_GUARD["state"]=st
+        st=_TRADE_GUARD["state"]
+        info,notices=_tg_evaluate(st,snapshot,now)
+        _TRADE_GUARD["status"]=info
+        try:
+            state_write(TRADE_GUARD_STATE_FILE,st)
+        except Exception as e:
+            log_error("trade guard state: "+type(e).__name__)
+    for kind,key in notices:
+        symbol,side,ps=key.split("|")
+        label=f"{symbol} ({'лонг' if side=='LONG' else 'шорт'})"
+        if kind=="missing":
+            msg=f"⚠️ Сторож Binance · {label}: две проверки подтвердили открытую позицию Binance, связанную с записями бота, без активного STOP_MARKET на весь объём. Проверь защиту на бирже. Сторож сам ничего не выставляет и не закрывает."
+            log_error(f"confirmed missing full stop Binance {symbol} {side}")
+        elif kind=="protected":
+            msg=f"✅ Сторож Binance · {label}: активный защитный стоп-маркет на весь объём снова подтверждён."
+        else:
+            msg=f"✅ Сторож Binance · {label}: позиция больше не открыта на бирже."
+        tg_outbox_push(msg,plain=True)
+
+
+def trade_guard_loop():
+    time.sleep(90)
+    while True:
+        try:
+            trade_guard_once()
+        except Exception as e:
+            print("[trade guard]",type(e).__name__)
+        time.sleep(TRADE_GUARD_SEC)
+
+
 def watch_state():
     with _watch_lock:
         if _WATCH["st"] is None:
@@ -41410,118 +41935,260 @@ def watch_save(st):
 
 
 def _watch_fp(m):
-    """the model's / rule's fingerprint: its scalars and small lists (not the trees) — a retrain or a new rule changes it"""
-    def red(x, depth=0):
-        if isinstance(x, dict):
-            return {k: red(v, depth + 1) for k, v in sorted(x.items()) if depth < 4}
-        if isinstance(x, (list, tuple)):
-            return [red(v, depth + 1) for v in x] if len(x) <= 64 else len(x)
-        return x if isinstance(x, (int, float, str, bool)) or x is None else str(x)
-    keep = {k: m.get(k) for k in ("ver", "trained_to", "rule", "q", "thr", "streams", "side_cap", "flt", "research_thr")}
-    return hashlib.sha1(json.dumps(red(keep), sort_keys=True, default=str).encode()).hexdigest()[:12]
+    """Hash all decision fields including trees; exclude descriptive research metadata."""
+    keep = {k: v for k, v in m.items() if k not in ("research", "retrained", "expect", "description", "money", "cards", "bt", "notes")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def _watch_number(v):
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def watch_bt_stats(bt):
-    """a module's backtest list -> its mean / spread of R, win rate, the worst losing streak and drawdown in R (by the exit
-    time), the longest pause between entries (from 2023, the research years)"""
-    L = [t for t in bt if t.get("r") is not None]
+    """Chronological history, clustered by exit day, not iid coin trades."""
+    L = []
+    for t in bt:
+        if not isinstance(t, dict):
+            continue
+        r, en, ex = (_watch_number(t.get(k)) for k in ("r", "t", "x"))
+        if r is not None and en is not None and ex is not None and 0 < en <= ex:
+            L.append((int(en), int(ex), r))
     if len(L) < 30:
         return None
-    r = [float(t["r"]) for t in L]; n = len(r); mu = sum(r) / n; sd = (sum((x - mu) ** 2 for x in r) / n) ** 0.5
+    L.sort(key=lambda t: t[1])
+    rs = [r for _, _, r in L]; n = len(rs); mu = sum(rs) / n
     cum = peak = dd = 0.0; st = mx = 0
-    for t in sorted(L, key=lambda t: t.get("x") or t["t"]):
-        cum += float(t["r"]); peak = max(peak, cum); dd = max(dd, peak - cum)
-        st = st + 1 if float(t["r"]) < 0 else 0; mx = max(mx, st)
-    ts = sorted(int(t["t"]) for t in L if int(t["t"]) >= 1672531200)
-    gap = max((b - a for a, b in zip(ts, ts[1:])), default=0)
-    return {"n": n, "mu": mu, "sd": sd, "wr": 100.0 * sum(1 for x in r if x > 0) / n, "dd": dd, "streak": mx, "gap": gap}
+    # Simultaneous fills have no reliable within-timestamp ordering: group for DD.
+    days = {}
+    for _, ex, r in L:
+        d = days.setdefault(ex // 86400, [0, 0.0])
+        d[0] += 1; d[1] += r
+    for d in sorted(days):
+        cum += days[d][1]; peak = max(peak, cum); dd = max(dd, peak - cum)
+    for r in rs:
+        st = st + 1 if r < 0 else 0; mx = max(mx, st)
+    ts = sorted(en for en, _, _ in L if en >= 1672531200)
+    gap = max((b-a for a,b in zip(ts,ts[1:])), default=0)
+    return {"n": n, "mu": mu, "wr": 100 * sum(r > 0 for r in rs) / n,
+            "dd": dd, "streak": mx, "gap": gap, "days": days,
+            "digest": hashlib.sha256(json.dumps(L, separators=(",", ":")).encode()).hexdigest()}
 
 
 def watch_eval(bs, closed, entries, since, now, slip=None):
-    """pure: bs — the backtest's stats; closed — the live closed trades [(exit time, R)] since `since`; entries — their entry
-    times (open ones too); slip — ⚡'s real fills minus the plan, R -> (the live figures, {key: the warning's text})"""
+    """Historical empirical reference; no independence/probability claim."""
     closed = sorted(closed); rs = [r for _, r in closed]; n = len(rs)
+    days = {}
+    for ex, r in closed:
+        d = days.setdefault(int(ex)//86400,[0,0.0]); d[0] += 1; d[1] += r
     cum = peak = dd = 0.0; st = 0
+    for d in sorted(days):
+        cum += days[d][1]; peak = max(peak,cum); dd = max(dd,peak-cum)
     for r in rs:
-        cum += r; peak = max(peak, cum); dd = peak - cum
         st = st + 1 if r < 0 else 0
-    last = max([since] + list(entries)); pause = max(0.0, now - max(last, _PROC_START))
-    met = {"n": n, "avg": round(sum(rs) / n, 3) if n else None, "wr": round(100.0 * sum(1 for r in rs if r > 0) / n) if n else None,
-           "dd": round(dd, 2), "streak": st, "pause_d": round(pause / 86400, 1), "since": int(since),
-           "bt": {"mu": round(bs["mu"], 3), "wr": round(bs["wr"]), "dd": round(bs["dd"], 1), "streak": bs["streak"], "gap_d": round(bs["gap"] / 86400, 1)}}
+    pause = max(0, now - max([since] + list(entries)))
+    avg = sum(rs)/n if n else None
+    met = {"n": n, "avg": round(avg,3) if n else None,
+           "wr": round(100*sum(r>0 for r in rs)/n) if n else None,
+           "dd": round(dd,2), "streak": st, "pause_d": round(pause/86400,1), "since": int(since),
+           "bt": {"mu": round(bs["mu"],3),"wr": round(bs["wr"]),"dd": round(bs["dd"],1),
+                  "streak":bs["streak"],"gap_d":round(bs["gap"]/86400,1)},
+           "availability": "collecting", "basis": "strategy_virtual"}
     W = {}
-    if n >= WATCH_MIN_N:
-        lo = bs["mu"] - 1.64 * bs["sd"] / n ** 0.5; met["lo"] = round(lo, 3)
-        if met["avg"] < lo:
-            W["avg"] = (f"средний результат {met['avg']:+.2f}R за {n} сделок, в бэктесте {bs['mu']:+.2f}R — ниже {lo:+.2f}R, "
-                        f"то есть хуже, чем бывает от простого невезения (случайно так бывает ~1 раз из 20)")
-    if st > bs["streak"]:
-        W["streak"] = f"{st} убытков подряд — в бэктесте за всю историю не больше {bs['streak']}"
-    if dd > bs["dd"] and dd > 0:
-        W["dd"] = f"просадка {dd:.1f}R от лучшей точки — в бэктесте не глубже {bs['dd']:.1f}R"
-    if bs["gap"] > 0 and pause > bs["gap"]:
-        W["pause"] = f"{pause / 86400:.0f} дн. без новых сделок — в бэктесте самая длинная пауза {bs['gap'] / 86400:.0f} дн."
-    if slip and len(slip) >= WATCH_MIN_N:
-        a = sum(slip) / len(slip); met["slip"] = {"n": len(slip), "avg": round(a, 3)}
+    # Preserve market clusters: compare contiguous historical periods of the same
+    # number of completed calendar days as the live sample, with similar counts.
+    # Require meaningful time coverage, exclude the incomplete current UTC day.
+    end = int(now)//86400
+    start = max(int(since)//86400+1, end-90)
+    span = end-start
+    live_days = {d:v for d,v in days.items() if start <= d < end}
+    ln = sum(v[0] for v in live_days.values())
+    if span >= 14 and ln >= WATCH_MIN_N and len(live_days) >= 7 and bs["days"]:
+        hd = bs["days"]; h0,h1=min(hd),max(hd)
+        avgs=[]
+        # Non-overlapping blocks, not thousands of overlapping pseudo-observations.
+        for k in range(h0,h1-span+2,span):
+            block=[v for d,v in hd.items() if k <= d < k+span]
+            bn=sum(v[0] for v in block)
+            if bn >= max(10,ln*0.5) and bn <= ln*2 and len(block)>=5:
+                avgs.append(sum(v[1] for v in block)/bn)
+        if len(avgs)>=12:
+            la=sum(v[1] for v in live_days.values())/ln
+            lo=min(avgs)
+            met.update(lo=round(lo,3), comparison_n=ln, comparison_avg=round(la,3),
+                       comparison_days=span, reference_blocks=len(avgs), availability="reference")
+            if la < lo - 0.05:
+                W["avg"] = f"виртуальный результат {la:+.2f}R за {span} дн. ({ln} сделок) ниже всех {len(avgs)} сопоставимых исторических периодов ({lo:+.2f}R); это не доказательство поломки исполнения"
+    # Deep daily-close drawdown is actionable context, not a probability estimate.
+    if n >= WATCH_MIN_N and len(days)>=7 and dd > bs["dd"] + 0.1:
+        W["dd"] = f"виртуальная просадка по дням {dd:.1f}R глубже исторической {bs['dd']:.1f}R"
+    # Streak and pause displayed only: simultaneous closes have ambiguous order,
+    # unrecorded downtime/market universe changes invalidate silence tests.
+    if slip and len(slip)>=WATCH_MIN_N:
+        a=sum(slip)/len(slip); met["slip"]={"n":len(slip),"avg":round(a,3)}
         if a <= WATCH_SLIP:
-            W["slip"] = f"реальные исполнения на Binance хуже плана в среднем на {abs(a):.2f}R ({len(slip)} сделок)"
-    return met, W
+            W["slip"]=f"подтверждённые исполнения Binance хуже плана в среднем на {abs(a):.2f}R ({len(slip)} сделок)"
+    return met,W
 
 
 def _watch_tin(t):
-    return float(t.get("t_in") or t.get("hour") or 0)
+    return _watch_number(t.get("t_in") or t.get("hour") or t.get("day") or t.get("post_time")) or 0
+
+
+# Keep _WATCH_MODS unchanged: the monthly report has its own legacy schema.
+_WATCH_EXTRA = (("cas","🌊 Каскад","_CAS","_cas_lock","CAS_MODEL_VER","CAS_ENABLED"),
+                ("rbx","📈 Пробой","_RBX","_rbx_lock","RBX_RULE_VER","RBX_ENABLED"),
+                ("neuro","🧠 Нейро","_NX","_nx_lock","NX_MODEL_VER","NEURO_ENABLED"),
+                ("zm","🎯 Сильные зоны","ZONES","_zones_lock","ZM_MODEL_VER","ZM_ENABLED"))
+
+
+def _watch_snapshot(key, store, lock):
+    with globals()[lock]:
+        S=globals()[store]
+        if key == "zm":
+            trades=[]
+            for z in S.get("zones") or []:
+                if not z.get("zm") or z.get("status") == "deleted": continue
+                tr=dict(z.get("trade") or {})
+                rs=z.get("result") or {}
+                if not isinstance(rs,dict): rs={}
+                tr.update(id=z.get("id"), post_time=z.get("post_time"), rv=z.get("zm_ver"),
+                          status=tr.get("status") or ("CLOSED" if z.get("status") in ("closed","old","expired","broken") else "OPEN"),
+                          r=tr.get("pnl_r") if tr.get("pnl_r") is not None else rs.get("r"), t_out=tr.get("exit_time") or tr.get("t_out") or rs.get("t_out"))
+                trades.append(tr)
+            model=_ZM.get("model")
+        else:
+            trades=[dict(t) for t in S.get("trades") or []]
+            model=S.get("model")
+    if key == "rbx":
+        model={k:v for k,v in globals().items() if k.startswith("RBX_") and k in (
+            "RBX_RULE_VER","RBX_PART","RBX_PART_R","RBX_PART_F","RBX_HALF","RBX_MIN_BRK","RBX_FAIL_K","RBX_LS_MAX",
+            "RBX_LIM_ATR","RBX_LIM_WAIT","RBX_CHARTS","RBX_STOP_ATR","RBX_DC","RBX_TIGHT_R","RBX_TIGHT_DC",
+            "RBX_TOP","RBX_COINS","RBX_FEE","RBX_FUND")}
+    return trades,model
+
+
+def _watch_exec(mine):
+    """Count recorded outcomes; no invented real P&L and no exchange/network calls."""
+    counts={"attempts":0,"opened":0,"skipped":0,"errors":0,"unknown":0,"unprotected":0}
+    hard=0
+    for t in mine:
+        a=t.get("autotrade") or {}
+        if not isinstance(a,dict): a={}
+        st=str(a.get("status") or "")
+        if not st:
+            if t.get("real"):
+                counts["attempts"]+=1; counts["opened"]+=1
+            else: counts["unknown"]+=1
+            continue
+        if st in ("WAIT","PENDING","LIMITS","DRY_RUN"):
+            if st!="WAIT" or t.get("status")!="CLOSED" or t.get("r") is None or t.get("real"):
+                continue
+            # A virtual fill completed while the exchange still had no entry.
+            detail=str(a.get("detail") or "").lower()
+            if not any(x in detail for x in ("марж","баланс","бюджет","минимум binance","нет ключей","no live price")):
+                continue
+            counts["attempts"]+=1; counts["skipped"]+=1; hard+=1
+            continue
+        counts["attempts"]+=1
+        if st in ("OPENED","OPENED_TP_SL_FAILED"):
+            counts["opened"]+=1
+            if st=="OPENED_TP_SL_FAILED": counts["unprotected"]+=1
+        elif st=="ERROR":
+            counts["errors"]+=1; hard+=1
+        elif st=="SKIPPED":
+            counts["skipped"]+=1
+            detail=str(a.get("detail") or "").lower()
+            if any(x in detail for x in ("марж","баланс","бюджет","минимум binance","нет ключей","no live price")):
+                hard+=1
+        else: counts["unknown"]+=1
+    counts["hard"]=hard
+    return counts
 
 
 def watch_check(now=None, send=True):
-    """every module: its figures and warnings; send — Telegram / the log and the state saved (the loop), else a preview"""
-    now = now or time.time()
-    st = watch_state(); mods = st.setdefault("mods", {}); out = {}
-    btd = bt_trades() or {}
-    for key, name, store, lock, ver, flag in _WATCH_MODS:
-        if not globals().get(flag):
-            continue
-        S, L, V = globals()[store], globals()[lock], globals()[ver]
-        with L:
-            trades = list(S.get("trades") or []); model = S.get("model")
+    """Read-only strategy reference and recorded execution diagnostics."""
+    now=now or time.time()
+    st=watch_state(); mods=st.setdefault("mods",{}); out={}
+    btd=bt_trades() or {}
+    for key,name,store,lock,ver,flag in _WATCH_MODS + _WATCH_EXTRA:
+        if not globals().get(flag): continue
+        trades,model=_watch_snapshot(key,store,lock)
+        V=globals()[ver]
+        ms=mods.setdefault(key,{})
+        bs=watch_bt_stats(btd.get(key) or [])
         if not model:
+            out[key]={"name":name,"availability":"unavailable","note":"модель ещё не загружена","warn":[]}
             continue
-        bs = watch_bt_stats(btd.get(key) or [])
-        if not bs:
-            continue
-        fp = _watch_fp(model); ms = mods.setdefault(key, {})
-        if ms.get("fp") != fp:   # a new model / rule: the comparison starts over
-            ms.clear(); ms.update({"fp": fp, "since": int(now), "warn": {}})
-        since = float(ms["since"])
-        mine = [t for t in trades if t.get("rv") == V and _watch_tin(t) >= since]
-        closed = [(float(t.get("t_out") or _watch_tin(t)), float(t["r"])) for t in mine if t.get("status") == "CLOSED" and t.get("r") is not None]
-        slip = [float(t["real"]["r_real"]) - float(t["r"]) for t in mine if t.get("status") == "CLOSED" and t.get("r") is not None
-                and (t.get("real") or {}).get("r_real") is not None] if key == "dlm" else None
-        met, W = watch_eval(bs, closed, [_watch_tin(t) for t in mine], since, now, slip)
-        met.update(name=name, warn=list(W.values()))
-        out[key] = met
-        if not send:
-            continue
-        prev = ms.get("warn") or {}
-        new = [k for k in W if k not in prev]; due = [k for k in W if k in prev and now - prev[k] >= WATCH_REMIND_SEC]
-        if new or due:
-            day = time.strftime("%d.%m.%Y", time.localtime(since))
-            txt = (f"⚠️ Сторож · {name} — обратите внимание\n" + "\n".join("• " + W[k] for k in W)
-                   + f"\nЖивые сделки с {day}: {met['n']}" + (f", в среднем {met['avg']:+.2f}R, прибыльных {met['wr']}%" if met["n"] else "")
-                   + f" · в бэктесте {bs['mu']:+.2f}R, {round(bs['wr'])}%"
-                   + ("\n(напоминание: держится неделю)" if due and not new else "")
-                   + "\nБот ничего не отключал и не менял — решать вам.")
-            send_telegram(txt, category="watch")
-            log_error(f"сторож: {name} — " + "; ".join(W[k] for k in (new or due)))
-            ms["warn"] = {k: now for k in W}
-        elif prev and not W:
-            send_telegram(f"✅ Сторож · {name}: снова в норме — живые сделки опять в пределах бэктеста"
-                          + (f" ({met['n']} сделок, в среднем {met['avg']:+.2f}R)" if met["n"] else ""), category="watch")
-            ms["warn"] = {}
+        fp=_watch_fp(model)
+        digest=bs.get("digest") if bs else None
+        if ms.get("schema")!=2:
+            ms.clear(); ms.update(schema=2,fp=fp,since=int(now),warn={},archive=digest)
+        elif ms.get("fp")!=fp:
+            stale=ms.get("archive")==digest
+            ms.clear(); ms.update(schema=2,fp=fp,since=int(now),warn={},archive=digest,stale=stale)
+        elif ms.get("archive")!=digest:
+            ms.update(archive=digest,stale=False,warn={})
+        since=float(ms["since"])
+        mine=[t for t in trades if _watch_tin(t)>=since and
+              (t.get("rv")==V or (key=="neuro" and t.get("rv") is None))]
+        # New Neuro records will carry rv; earlier versions have no version stamp.
+        # All migrated modules get new cohort only; pre-migration records excluded.
+        closed=[]
+        for t in mine:
+            r,ex=_watch_number(t.get("r")),_watch_number(t.get("t_out"))
+            if t.get("status")=="CLOSED" and r is not None and ex is not None and since<=ex<=now:
+                closed.append((ex,r))
+        entries=[_watch_tin(t) for t in mine if t.get("entry") is not None or t.get("r") is not None]
+        slip=[]
+        for t in mine:
+            rr=t.get("real")
+            if t.get("status")=="CLOSED" and isinstance(rr,dict):
+                a,b=_watch_number(rr.get("r_real")),_watch_number(t.get("r"))
+                if a is not None and b is not None: slip.append(a-b)
+        stale=bool(ms.get("stale")) or bool(_watch_number(model.get("trained_to")) and _watch_number(btd.get("made")) and
+                  float(model["trained_to"])>float(btd["made"]))
+        if bs and not stale:
+            met,W=watch_eval(bs,closed,entries,since,now,slip)
+            met["note"]="архив без версии модели: исторический ориентир, не подтверждённый тест текущих весов"
         else:
-            ms["warn"] = {k: prev[k] for k in W if k in prev}
-        ms["last"] = {k: met[k] for k in ("n", "avg", "wr", "dd", "streak", "pause_d")} | {"t": int(now), "warn": list(W)}
-    if send:
-        watch_save(st)
+            met={"n":len(closed),"since":int(since),"availability":"unavailable",
+                 "avg":round(sum(r for _,r in closed)/len(closed),3) if closed else None,
+                 "note":"нет сопоставимого архива сделок текущей модели" if stale else "нет хронологии бэктеста"}
+            W={}
+        ec=_watch_exec([t for t in mine if _watch_tin(t)>=now-7*86400]); met["execution"]=ec
+        if ec["hard"]>=3 and ec["attempts"] and ec["hard"]/ec["attempts"]>=0.3:
+            W["execution"]=f"за 7 дней {ec['hard']} из {ec['attempts']} записанных попыток не исполнены (ошибка/ограничение риска, маржи или данных); проверьте причины, это не убыток стратегии"
+        met.update(name=name,warn=list(W.values()))
+        out[key]=met
+        if not send: continue
+        prev=ms.get("warn") or {}
+        # First statistical anomaly is a UI finding; notify only after a new UTC
+        # close-day still shows it. Execution warnings require multiple records.
+        seen=ms.setdefault("seen",{})
+        newest=max((int(ex)//86400 for ex,_ in closed),default=0)
+        actionable={}
+        for k,v in W.items():
+            if k not in ("avg","dd") or k in prev:
+                actionable[k]=v
+            elif k in seen and newest>seen[k]:
+                actionable[k]=v
+            else:
+                seen.setdefault(k,newest)
+        ms["seen"]={k:v for k,v in seen.items() if k in W}
+        new=[k for k in actionable if k not in prev]
+        due=[k for k in actionable if k in prev and now-prev[k]>=WATCH_REMIND_SEC]
+        if new or due:
+            send_telegram(f"⚠️ Сторож · {name} — обратите внимание\n"+"\n".join("• "+actionable[k] for k in new+due)+
+                          "\nБот ничего не отключал и не менял.",category="watch")
+            log_error(f"сторож: {name} — "+"; ".join(actionable[k] for k in new+due))
+        # An absent warning is not proof of health; no green recovery on missing data.
+        ms["warn"]={k:(now if k in new or k in due else prev[k]) for k in actionable}
+        ms["last"]={"t":int(now),"n":met["n"],"avg":met.get("avg"),"warn":list(W)}
+    if send: watch_save(st)
     return out
 
 
@@ -41545,8 +42212,8 @@ def api_watch():
     try:
         mods = watch_check(send=False)
     except Exception as e:
-        return jsonify({"enabled": WATCH_ENABLED, "err": str(e)[:200]})
-    return jsonify({"enabled": WATCH_ENABLED, "mods": mods, "err": _WATCH["err"], "min_n": WATCH_MIN_N})
+        return jsonify({"enabled": WATCH_ENABLED, "err": str(e)[:200], "execution_guard": trade_guard_status()})
+    return jsonify({"enabled": WATCH_ENABLED, "mods": mods, "err": _WATCH["err"], "min_n": WATCH_MIN_N, "execution_guard": trade_guard_status()})
 
 
 # v0.99.785 — the daily backup (the user picked it: "резервная копия"): once a day (from 01:00 UTC = 04:00 Moscow) the bot's state
@@ -41559,7 +42226,7 @@ BACKUP_HOUR_UTC = 1
 BACKUP_MAX_BYTES = 45 * 1024 * 1024   # Telegram's bots take up to 50 MB
 _BACKUP_DIR = os.path.dirname(os.path.abspath(__file__))
 BACKUP_LAST_FILE = os.path.join(_BACKUP_DIR, "vp_backup_last.json")
-_BACKUP_EXTRA = ("vp_poc_settings.json", "vp_bn_income.json", "vp_bn_others.json", "vp_model_age.json", "vp_wd_state.json", "vp_watch_state.json")
+_BACKUP_EXTRA = ("vp_poc_settings.json", "vp_bn_income.json", "vp_bn_others.json", "vp_model_age.json", "vp_wd_state.json", "vp_watch_state.json", "vp_trade_guard.json")
 _BACKUP_DENY = ("credential", "auth", "tg_user", "token", "secret", "key")
 _BK = {"err": None}
 
@@ -47092,7 +47759,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="label">Предупреждать в Telegram</div>
-          <div class="sub hintx">раз в 30 минут живые сделки каждого модуля (и виртуальные) сравниваются с его бэктестом — с момента последней смены модели или правила. Сообщение, только если модуль вышел за то, что бэктест видел за всю историю: средний результат ниже нижней границы (от 20 сделок), серия убытков или просадка глубже худших, пауза без сделок дольше самой длинной, у ⚡ реальные исполнения хуже плана на 0.1R. Напоминание раз в неделю, пока держится, и «снова в норме», когда прошло. Бот сам ничего не отключает — только предупреждает.</div>
+          <div class="sub hintx">раз в 30 минут: отдельно виртуальная стратегия (по хронологии бэктеста, если есть сопоставимый архив) и записанные исходы попыток входа. Сравнение по календарным периодам учитывает серии коррелированных сделок. Недостаток данных не считается нормой. Повторные аномалии — предупреждение, без вмешательства в торговлю. Отдельно раз в 2 минуты проверяются реальные защитные стопы Binance; тревога только после двух согласующихся проверок. Ошибка связи не означает отсутствие стопа.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setWatchEnabled"><span class="switchSlider"></span></label>
       </div>
@@ -52746,17 +53413,27 @@ async function loadWatch() {   // v0.99.784 — the watchdog: every module's liv
   try {
     const d = await (await fetch('/api/watch')).json(), el = document.getElementById('watchStatus');
     if (!el) return;
-    if (d.err) { el.innerHTML = `<span class="loss">ошибка: ${d.err}</span>`; return; }
+    const e = d.execution_guard || {};
+    const et = e.status === 'warning' ? `⚠️ дважды подтверждено без полного стоп-маркета: ${e.missing}` :
+      e.status === 'checking' ? `⏳ нужна повторная проверка: ${e.pending}` :
+      e.status === 'ok' ? (e.checked ? `✅ стоп-маркет подтверждён у ${e.checked} отслеживаемых позиций` : 'нет сопоставленных открытых позиций бота') :
+      e.status === 'disabled' ? 'выключено' : 'нет полной актуальной проверки';
+    const eLine = `<b>Защитные стопы Binance:</b> ${et}${e.unknown ? ' · не проверено '+e.unknown : ''}${e.untracked ? ' · не сопоставлено с ботом '+e.untracked : ''}${e.t ? ' · '+new Date(e.t*1000).toLocaleTimeString('ru-RU') : ''}<br><br>`;
+    if (d.err) { el.innerHTML = eLine + `<span class="loss">ошибка статистики: ${d.err}</span>`; return; }
     const mods = Object.values(d.mods || {});
-    if (!mods.length) { el.textContent = 'модули ещё загружаются'; return; }
+    if (!mods.length) { el.innerHTML = eLine + 'модули ещё загружаются'; return; }
     const f = (v, p) => v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + v.toFixed(p === undefined ? 2 : p);
-    el.innerHTML = mods.map(m => {
-      const day = new Date(m.since * 1000).toLocaleDateString('ru-RU');
-      const avg = m.n ? `в среднем <b>${f(m.avg)}R</b> (бэктест ${f(m.bt.mu)}R${m.lo !== undefined ? ', граница ' + f(m.lo) + 'R' : ''}), прибыльных ${m.wr}% (${m.bt.wr}%)` : 'сделок пока нет';
-      const rest = `серия убытков ${m.streak} (худшая ${m.bt.streak}) · просадка ${m.dd}R (${m.bt.dd}R) · без новых сделок ${m.pause_d} дн. (${m.bt.gap_d})`
-        + (m.slip ? ` · исполнения ${f(m.slip.avg)}R к плану` : '');
-      const w = (m.warn || []).length ? '<br>' + m.warn.map(x => `<span class="warnTxt">⚠ ${x}</span>`).join('<br>') : '';
-      return `${(m.warn || []).length ? '⚠️' : '✅'} <b>${m.name}</b> — с ${day}: ${m.n} сделок${m.n < d.min_n ? ' (судить рано: нужно ' + d.min_n + ')' : ''}, ${avg}<br><span style="opacity:.8">${rest}</span>${w}`;
+    el.innerHTML = eLine + mods.map(m => {
+      const day = m.since ? new Date(m.since * 1000).toLocaleDateString('ru-RU') : '—';
+      const warned = (m.warn || []).length;
+      const mark = warned ? '⚠️' : 'ℹ️';
+      const avg = m.n ? `виртуально <b>${f(m.avg)}R</b> в среднем` : 'завершённых сделок пока нет';
+      const ref = m.bt ? ` · история ${f(m.bt.mu)}R · просадка по дням ${m.dd}R (${m.bt.dd}R) · пауза ${m.pause_d} дн. (информация)` : '';
+      const sample = m.availability === 'reference' ? ` · сравнение ${m.comparison_days} дн., ${m.reference_blocks} исторических периодов` : ' · данных недостаточно для вывода';
+      const x = m.execution;
+      const ex = x ? `<br>За 7 дн.: записано попыток ${x.attempts}, входов ${x.opened}, пропусков ${x.skipped}, ошибок ${x.errors}, без записи исхода ${x.unknown}. Реальный P&L отдельно не подтверждён.` : '';
+      const w = warned ? '<br>' + m.warn.map(x => '<span class="warnTxt">⚠ '+x+'</span>').join('<br>') : '';
+      return `${mark} <b>${m.name}</b> — с ${day}: ${m.n || 0} сделок, ${avg}${ref}${sample}${ex}<br><span style="opacity:.8">${m.note || ''}</span>${w}`;
     }).join('<br><br>') + (d.enabled ? '' : '<br><br>предупреждения выключены');
   } catch (e) {}
 }
@@ -54310,7 +54987,8 @@ if __name__ == "__main__":
     threading.Thread(target=rbs_loop, daemon=True).start()   # v0.99.757 — 🚀 Пробой 4ч (virtual)
     threading.Thread(target=dlm_loop, daemon=True).start()   # v0.99.679 — ⚡ 15m deep limits
     threading.Thread(target=wd_loop, daemon=True).start()   # v0.99.779 — the withdrawal advice, the 1st of every month
-    threading.Thread(target=watch_loop, daemon=True).start()   # v0.99.784 — live trades vs the backtest: warnings only
+    threading.Thread(target=watch_loop, daemon=True).start()
+    threading.Thread(target=trade_guard_loop, daemon=True).start()   # v0.99.784 — live trades vs the backtest: warnings only
     threading.Thread(target=backup_loop, daemon=True).start()   # v0.99.785 — the daily backup to the user's Telegram
     threading.Thread(target=model_age_loop, daemon=True).start()   # v0.99.768 — the models' age -> Telegram
     threading.Thread(target=bno_loop, daemon=True).start()   # v0.99.698 — P/R, SMC, EMA positions on Binance
