@@ -2,7 +2,7 @@
 подхваты после перезапусков"). Each of ⚡ / EMA / P/R / SMC / HTF / Классика / Binance's records / the settings:
 (A) a save before the load writes nothing (was: the empty state over the real file);
 (B) a broken file -> the .bak is read, the broken one kept aside, told in Telegram (was: "no trades" silently, then written over);
-    both broken -> an empty start, told, the broken files kept;
+    both broken -> an empty start (BNO only: preserve originals and block new entries), told, the broken files kept;
 (C) saves from 6 threads at once: no error, the file whole at every read (was: thousands of "No such file", a broken file);
 (D) a save -> load round trip; the previous state stays as .bak; no stray .tmp;
 (E) a stop: no new exchange operation, the one in flight ends first; then every module of the bundle is saved;
@@ -50,7 +50,15 @@ for nm, fa, st, ld, sv, key in MODS:
     # both broken -> an empty start, told, nothing silently
     for x in (fn, fn + ".bak"): open(x, "w").write('{"tra')
     told.clear(); st[key] = empty(key); ld()
-    b2 = len(st[key]) == 0 and len(told) == 1 and "запасной копии нет" in told[0] and len(glob.glob(fn + "*.bad-*")) >= 2; b2_ok &= b2
+    if fa == "BNO_FILE":  # unknown ownership is not an empty account
+        b2 = (len(st[key]) == 0 and len(told) == 1 and "запасной копии нет" in told[0]
+              and not st.get("loaded") and sv() is False and open(fn).read() == '{"tra'
+              and open(fn + ".bak").read() == '{"tra')
+        # Recover the real fixture before the next independent concurrency test.
+        json.dump(good(key, 50), open(fn, "w")); ld()
+    else:
+        b2 = len(st[key]) == 0 and len(told) == 1 and "запасной копии нет" in told[0] and len(glob.glob(fn + "*.bad-*")) >= 2
+    b2_ok &= b2
     # (C)
     errs.clear(); bad = [0]; stop = [False]; st["loaded"] = True; sv()
     def writer(k):
@@ -72,7 +80,7 @@ for nm, fa, st, ld, sv, key in MODS:
 chk("(A) запись до загрузки ничего не пишет — все 7 файлов", a_ok)
 chk("(D) запись → чтение, прежнее состояние в .bak, лишних .tmp нет", d_ok)
 chk("(B) испорченный файл: взята копия .bak, испорченный отложен, сказано в Telegram", b_ok)
-chk("(B) испорчены оба: пустой старт, сказано, файлы отложены", b2_ok)
+chk("(B) испорчены оба: BNO заморожен, остальные пустой старт, сказано, файлы сохранены", b2_ok)
 chk("(C) 6 потоков пишут сразу: ни одной ошибки, файл цел при каждом чтении", c_ok)
 # an older snapshot never lands over a newer one: the snapshot and the write are one step per file
 V._EMX["loaded"] = True; V._EMX["trades"] = [{"id": 1, "status": "OPEN", "symbol": "X_USDT", "t_in": 1}]
