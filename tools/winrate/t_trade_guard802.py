@@ -54,7 +54,7 @@ def req(method,path,**kw):
     if path.endswith("/openAlgoOrders"):return [stop]
     if path.endswith("/openOrders"):return []
     raise AssertionError(path)
-ns["bnf_req"]=req;ns["_tg_known_positions"]=lambda:{("BTCUSDT","LONG")}
+ns["bnf_req"]=req;ns["_tg_known_positions"]=lambda *args:{("BTCUSDT","LONG"):[(2.,100.,.01,"BOTH")]}
 assert ns["_tg_snapshot"]()["uncertain"]=={key}
 assert all(m=="GET" for m,_ in calls)
 positions[:]=[[pos],[pos]]
