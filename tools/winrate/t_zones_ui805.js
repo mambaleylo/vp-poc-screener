@@ -33,7 +33,7 @@ const turn=()=>new Promise(r=>setImmediate(r));
   const sandbox={activeTab:'zones',document:{visibilityState:'visible',getElementById:()=>box,querySelectorAll:()=>[]},
     window:{},localStorage:{getItem:()=>null},AbortController,Map,Promise,
     setTimeout:(fn,ms)=>setTimeout(fn,ms===3000||ms===20000?10:ms),clearTimeout,
-    anyOverlayOpen:()=>overlay,setPanelHtml:(p,h)=>{p.innerHTML=h;},fxNew:()=>'',fxCountUp:()=>renderCount++,zonesRSpark:()=>'',fxSgR:v=>String(v)+'R',
+    anyOverlayOpen:()=>overlay,setPanelHtml:(p,h)=>{if(p._vpHtml===h)return;p.innerHTML=h;p._vpHtml=h;},fxNew:()=>'',fxCountUp:()=>renderCount++,zonesRSpark:()=>'',fxSgR:v=>String(v)+'R',
     console:{error:(...args)=>errors.push(args)},
     fetch:async (url, {signal}={})=>{
       requests.push({url,signal});
@@ -69,6 +69,10 @@ const turn=()=>new Promise(r=>setImmediate(r));
   behavior='badPrimary';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('TEST'));assert(box.innerHTML.includes('Не удалось загрузить зоны'));assert(box.innerHTML.includes('Повторить'));
   behavior='timeoutPrimary';box.innerHTML='';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('Не удалось загрузить зоны'));assert(!box.innerHTML.includes('Загружаю зоны'));
   behavior='success';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('TEST'));assert(!box.innerHTML.includes('data-zones-error'));
+  // stablePanels skips identical HTML; the warning must still disappear.
+  const same=box.innerHTML;
+  behavior='badPrimary';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('data-zones-error'));
+  behavior='success';await run('refreshZones(_uiPoll)');assert.equal(box.innerHTML,same);
   behavior='badOptionalCard';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('TEST'));assert(box.innerHTML.includes('Карточка временно недоступна'));assert(!box.innerHTML.includes('data-zones-error'));
   behavior='badRender';await run('refreshZones(_uiPoll)');assert(box.innerHTML.includes('TEST'));assert(box.innerHTML.includes('Не удалось отобразить данные зон'));
   behavior='success';await run('refreshZones(_uiPoll)');assert(!box.innerHTML.includes('data-zones-error'));

@@ -51157,6 +51157,9 @@ function _zonesRefreshError(panel, ctx, message) {
     box = panel.querySelector('[data-zones-error]');
   }
   box.querySelector('span').textContent = message;
+  // This warning is inserted outside stablePanels' HTML setter. Invalidate
+  // its equality cache so an identical successful payload clears the warning.
+  panel._vpHtml = undefined;
 }
 async function _zonesUtStatus(ctx) {
   if (window._zutRemote) return window._zutRemote;
