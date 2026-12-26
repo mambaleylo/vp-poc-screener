@@ -6,6 +6,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,8 +15,10 @@ SRC = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().paren
 OLD = "--expect-old" in sys.argv
 src = SRC.read_text()
 tree = ast.parse(src)
-names = {"self_update_url", "self_update_download", "auto_update_check"}
-mod = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[])
+names = {"self_update_url", "self_update_download", "auto_update_check", "_file_version"}
+mod = ast.Module(body=[n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in names)
+    or (isinstance(n, ast.Assign) and any(isinstance(t,ast.Name) and t.id == "_UPDATE_INSTALL_LOCK" for t in n.targets))],
+    type_ignores=[])
 app_version = "0.99.806"
 next_version = "0.99.807"
 A = "a" * 40
@@ -52,7 +55,7 @@ def fixture(tmp, replies, bad=None):
             raise reply
         return reply
     boot = {"bad": bad}
-    g = {"re": re, "os": os, "shutil": shutil, "time": time, "APP_VERSION": app_version,
+    g = {"re": re, "os": os, "shutil": shutil, "time": time, "threading": threading, "APP_VERSION": app_version,
          "SELF_UPDATE_API": API, "SELF_UPDATE_RAW_AT": RAW, "SELF_UPDATE_URL": BRANCH,
          "__file__": str(me), "requests": SimpleNamespace(get=get),
          "_auto_upd": {"sha": None, "t": None, "err": None},

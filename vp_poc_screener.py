@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.807"
+APP_VERSION = "0.99.808"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -246,16 +246,18 @@ def state_read(path, label=None):
 # a limit and its record): the restart used to cut between them — a position without a stop or without the bot's record until
 # the next start's take-over. New operations do not start once a stop is asked; the ones in flight get EXCH_QUIET_SEC to end.
 EXCH_QUIET_SEC = 25
-_XOP = {"n": 0, "stop": 0.0, "lock": threading.Lock(), "tl": threading.local()}
+_XOP = {"n": 0, "stop": 0.0, "lock": threading.Condition(), "tl": threading.local()}
+_SELF_RESTART_LOCK = threading.Lock()  # mutual exclusion: exec and keepalive takeover
+_SELF_RESTART_SCHEDULE = threading.Lock()  # coalesce duplicate self_restart requests
 
 
 class exchange_op:
     def __enter__(self):
         d = getattr(_XOP["tl"], "d", 0)
         if not d:
-            while time.time() < _XOP["stop"]:   # the bot is stopping: wait it out (the process ends meanwhile)
-                time.sleep(0.2)
             with _XOP["lock"]:
+                while time.time() < _XOP["stop"]:
+                    _XOP["lock"].wait(0.2)
                 _XOP["n"] += 1
         _XOP["tl"].d = d + 1
         return self
@@ -265,6 +267,8 @@ class exchange_op:
         if not _XOP["tl"].d:
             with _XOP["lock"]:
                 _XOP["n"] -= 1
+                if not _XOP["n"]:
+                    _XOP["lock"].notify_all()
         return False
 
 
@@ -276,13 +280,19 @@ def exchange_guarded(fn):
     return w
 
 
-def exchange_quiesce(sec=EXCH_QUIET_SEC):
-    """no new exchange operation from now (for sec + 60 s); -> True when none is in flight within sec"""
-    _XOP["stop"] = time.time() + sec + 60
-    t_end = time.time() + sec
-    while time.time() < t_end and _XOP["n"] > 0:
-        time.sleep(0.1)
-    return _XOP["n"] <= 0
+def exchange_quiesce(sec=EXCH_QUIET_SEC, hold=False):
+    """Atomically close admission and wait for outermost operations already admitted."""
+    with _XOP["lock"]:
+        _XOP["stop"] = max(_XOP["stop"], float("inf") if hold else time.time() + sec + 60)
+        return _XOP["lock"].wait_for(lambda: not _XOP["n"], timeout=sec)
+
+
+def _exchange_resume():
+    with _XOP["lock"]:
+        if _XOP.get("terminating"):  # external SIGTERM already owns admission
+            return
+        _XOP["stop"] = 0.0
+        _XOP["lock"].notify_all()
 
 # ----------------------------------------------------------------------------
 # Config (env-overridable, no secrets required for base functionality)
@@ -23657,11 +23667,14 @@ ZONES = {"posts": [], "zones": [], "tg_offset": 0, "learned": None, "stats": Non
          "train_mode": False}
 
 
+_zones_ready = False  # both unreadable files are left untouched for recovery
 _zones_save_seq = [0, 0]   # v0.99.511 — [last snapshot taken, last snapshot written]
 
 
 def zones_save():
     with _zones_lock:
+        if not _zones_ready:
+            return False
         _zones_save_seq[0] += 1
         seq = _zones_save_seq[0]
         data = json.dumps({k: ZONES[k] for k in ("posts", "zones", "tg_offset", "learned", "stats", "approach", "train_mode", "own_last_scan", "monitor_ok", "fine_only", "pb_tg", "recheck_v515", "live_sanity_v544") if k in ZONES}, default=str)
@@ -23696,6 +23709,10 @@ _zones_save_lock = threading.Lock()
 def zones_load():
     """The saved state; a damaged file (the phone died while writing) falls
     back to the previous copy (.bak) and is kept aside, never overwritten."""
+    global _zones_ready
+    with _zones_lock:
+        _zones_ready = False
+    failed = False
     try:   # v0.99.511 — temp files left by a write cut short (never the state itself)
         import glob as _glob
         for f_ in _glob.glob(ZONES_FILE + ".*tmp"):
@@ -23703,26 +23720,39 @@ def zones_load():
     except OSError:
         pass
     for path in (ZONES_FILE, ZONES_FILE + ".bak"):
-        if not os.path.exists(path):
-            continue
         try:
             with open(path) as f:
                 d = json.load(f)
+            if not isinstance(d, dict) or not all(isinstance(d.get(k), list) and
+                    all(isinstance(row, dict) for row in d[k]) for k in ("posts", "zones")):
+                raise ValueError("invalid zones or posts in state file")
             with _zones_lock:
                 for k in ("posts", "zones", "tg_offset", "learned", "stats", "approach", "train_mode",
                           "own_last_scan", "monitor_ok", "fine_only", "pb_tg", "recheck_v515", "live_sanity_v544"):
                     if k in d:
                         ZONES[k] = d[k]
+                _zones_ready = True
+                ZONES.pop("load_error", None)
                 ZONES["train_mode"] = False   # v0.99.480 — the switch is gone: new posts are always live
             if path != ZONES_FILE:
                 log_error(f"zones_load: main file damaged — restored from {path}")
-            return
+            return True
+        except FileNotFoundError:
+            continue
         except Exception as e:
+            failed = True
             log_error(f"zones_load {path}: {e}")
             try:
                 shutil.copyfile(path, f"{path}.corrupt-{int(time.time())}")
             except OSError:
                 pass
+    with _zones_lock:
+        _zones_ready = not failed  # first install: both paths were genuinely absent
+        if failed:
+            ZONES["load_error"] = "Не удалось прочитать сохранённые зоны и резервную копию; файлы оставлены без изменений."
+    if failed:
+        _state_note("⚠️ " + ZONES["load_error"] + " Проверьте открытые позиции на бирже и восстановите файл зон.")
+    return not failed
 
 
 def zones_deps():
@@ -24793,6 +24823,8 @@ def zones_tp_px(st, avg, s, sl, tp_pct):
 def zones_auto_on(lead):
     """v0.99.616 — real orders for this ladder: the author's posts by the zones switch, our finder by its
     own switch, «сильные зоны» by theirs (independent of the others)"""
+    if ZONES.get("load_error"):
+        return False
     if lead.get("zm"):
         return AUTOTRADE_ENABLED_ZONES_ZM and (BINANCE_MIGRATED_LIVE or AUTOTRADE_DRY_RUN)
     return AUTOTRADE_ENABLED_ZONES and not lead.get("oc") and (not lead.get("own") or AUTOTRADE_ENABLED_ZONES_OWN)
@@ -26085,7 +26117,7 @@ def zones_approach_on_new_post(post):
             f"(перед 1-й линией {ap['target']:.6g}, {ap['dist_pct']:g}%), стоп {sl:.6g} ({best['sl']:g}%)\n"
             f"   по истории: цена доходит в {st.get('reach_pct')}% постов · с этим стопом WR {best['wr']}%, "
             f"{best['avg_r']:+.2f}R на сделку ({best['n']} постов)")
-    if AUTOTRADE_ENABLED_ZONES_APPROACH:
+    if AUTOTRADE_ENABLED_ZONES_APPROACH and not ZONES.get("load_error"):
         tr = {"symbol": post["symbol"], "direction": "LONG" if d > 0 else "SHORT", "time": int(now), "entry": price,
               "sl": sl, "tp": tp, "status": "OPEN", "result": None, "exit_price": None, "exit_time": None,
               "pnl_r": None, "autotrade_fired": False, "autotrade": None, "kind": "approach"}
@@ -26920,21 +26952,27 @@ def zones_replay_past(z):
 ZONES_OUTBOX_FILE = os.environ.get("VP_ZONES_OUTBOX_FILE", "vp_zones_outbox.json")
 _zones_outbox = []
 _zones_outbox_lock = threading.Lock()
+_zones_outbox_io = threading.RLock()
 _zones_outbox_event = threading.Event()
 
 
 def _zones_outbox_save():
-    with _zones_outbox_lock:
-        data = json.dumps(_zones_outbox)
-    try:
-        tmp = ZONES_OUTBOX_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, ZONES_OUTBOX_FILE)
-    except Exception as e:
-        log_error(f"zones outbox save: {e}")
+    with _zones_outbox_io:
+        if _zones_outbox_loaded[0] is not True:
+            return False
+        with _zones_outbox_lock:
+            data = json.dumps(_zones_outbox)
+        try:
+            tmp = ZONES_OUTBOX_FILE + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, ZONES_OUTBOX_FILE)
+            return True
+        except Exception as e:
+            log_error(f"zones outbox save: {e}")
+            return False
 
 
 TELEGRAM_ALERTS_TRADE_RESULTS = os.environ.get("VP_TG_TRADE_RESULTS", "1") == "1"            # v0.99.457
@@ -26998,18 +27036,25 @@ _zones_outbox_loaded = [False]
 
 
 def zones_outbox_load():
-    """once, at start (before anything is queued): unsent messages from disk"""
-    if _zones_outbox_loaded[0]:
-        return
-    _zones_outbox_loaded[0] = True
-    try:
-        if os.path.exists(ZONES_OUTBOX_FILE):
+    """Load once, before any append can publish to disk."""
+    with _zones_outbox_io:
+        if _zones_outbox_loaded[0]:
+            return _zones_outbox_loaded[0] is True
+        try:
             with open(ZONES_OUTBOX_FILE) as f:
-                old = json.load(f) or []
+                old = json.load(f)
+            if not isinstance(old, list):
+                raise ValueError("outbox is not a JSON array")
             with _zones_outbox_lock:
                 _zones_outbox[:0] = [m for m in old if isinstance(m, dict) and m.get("text")]
-    except Exception as e:
-        log_error(f"zones outbox load: {e}")
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log_error(f"zones outbox load: {e}; original file retained, new messages in RAM only")
+            _zones_outbox_loaded[0] = "blocked"
+            return False
+        _zones_outbox_loaded[0] = True
+        return True
 
 
 def zones_outbox_loop():
@@ -27112,7 +27157,7 @@ def _zones_open_trade(z, price, p):
           "params": {k: p[k] for k in ("entry", "buf", "tp")}, "status": "OPEN", "result": None,
           "exit_price": None, "exit_time": None, "pnl_r": None, "autotrade_fired": False, "autotrade": None}
     res = None
-    if AUTOTRADE_ENABLED_ZONES and (not z.get("own") or AUTOTRADE_ENABLED_ZONES_OWN):
+    if not ZONES.get("load_error") and AUTOTRADE_ENABLED_ZONES and (not z.get("own") or AUTOTRADE_ENABLED_ZONES_OWN):
         try:
             res = execute_autotrade("zones", z["symbol"], direction, price, sl, tp, extra={"zone": z["id"]},
                                     risk_pct_override=auto_risk_for("zones", z["symbol"]))
@@ -27218,7 +27263,7 @@ def _zones_recheck_open(z, price, p):
     line within 10 minutes, try once more. Never a second position."""
     tr = z["trade"]
     at = tr.get("autotrade") or {}
-    if not AUTOTRADE_ENABLED_ZONES or at.get("status") != "ERROR" or tr.get("autotrade_fired") or tr.get("err_done"):
+    if ZONES.get("load_error") or not AUTOTRADE_ENABLED_ZONES or at.get("status") != "ERROR" or tr.get("autotrade_fired") or tr.get("err_done"):
         return False
     if z.get("own") and not AUTOTRADE_ENABLED_ZONES_OWN:
         return False
@@ -27284,7 +27329,7 @@ def _zm_bn_records():
                 and not z["trade"]["real"].get("done")]
 
 def _zm_bn_reserved(bsym):
-    return any(t["real"].get("bsym") == bsym for _, t in _zm_bn_records())
+    return bool(ZONES.get("load_error")) or any(t["real"].get("bsym") == bsym for _, t in _zm_bn_records())
 
 def _zm_bn_prices(symbols):
     prices = bnf_prices()
@@ -27346,8 +27391,8 @@ def _zm_bn_loss(real, tr):
     q = sum(float(x.get("qty") or 0) for x in real.get("legs") or [])
     return q * abs(float(real.get("entry_px") or 0) - float(real.get("sl_px") or 0))
 
-@_zm_bn_serialized
 @exchange_guarded
+@_zm_bn_serialized
 def _zm_bn_place(tr, pos_map, now):
     if not BINANCE_MIGRATED_LIVE and not AUTOTRADE_DRY_RUN:
         return _zm_bn_note(tr, "SKIPPED", "Binance: включите «Binance: новые модули» после проверки")
@@ -27492,8 +27537,8 @@ def _zm_bn_cleanup(tr):
                 ok = False
     return ok
 
-@_zm_bn_serialized
 @exchange_guarded
+@_zm_bn_serialized
 def _zm_bn_close(tr, why):
     """Only reduce an exchange-confirmed, zone-owned position; no Gate fallback."""
     try:
@@ -27538,8 +27583,8 @@ def _zm_bn_close(tr, why):
         log_error(f"strong zones Binance close ({why}) {tr['symbol']}: {e}")
         return False
 
-@_zm_bn_serialized
 @exchange_guarded
+@_zm_bn_serialized
 def _zm_bn_step(tr, pos_map):
     r = tr.get("real")
     if not r or r.get("done") or "_raw_pos" not in pos_map or AUTOTRADE_DRY_RUN:
@@ -28652,6 +28697,9 @@ def zones_tg_loop():
     configured chat (TELEGRAM_CHAT_ID). Photos and image files are taken."""
     while True:
         heartbeat("zones_tg_loop")
+        if ZONES.get("load_error"):  # avoid replaying old commands with unknown offset
+            time.sleep(60)
+            continue
         if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
             time.sleep(60)
             continue
@@ -29304,6 +29352,45 @@ def autostart_status():
             "bashrc": os.path.exists(p["bashrc"]) and BASHRC_MARK in open(p["bashrc"]).read(), "extras": autostart_extras()}
 
 
+def _autostart_handover(p):
+    """Give the replacement a bounded opportunity to take over; never compete with exec."""
+    if not _SELF_RESTART_LOCK.acquire(blocking=False):
+        return False
+    try:
+        time.sleep(2)
+        warned = False
+        while not os.path.exists(p["off"]) and not _XOP.get("terminating"):
+            if exchange_quiesce(EXCH_QUIET_SEC, hold=True):
+                break
+            _exchange_resume()
+            if not warned:
+                tg_outbox_push("⏳ Автозапуск: передача управления отложена до окончания биржевой операции.")
+                warned = True
+            time.sleep(60)
+        else:
+            return False
+        if save_everything_before_exit() is False:
+            return False
+        if os.path.exists(p["off"]) or _XOP.get("terminating"):
+            return False
+        subprocess.Popen([shutil.which("sh") or "/bin/sh", p["keep"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        # Normally the replacement SIGTERMs this process before this delay ends.
+        # If it cannot, restore service instead of stranding the old process.
+        time.sleep(60)
+        if not _XOP.get("terminating"):
+            msg = "Автозапуск: новая копия не приняла управление за минуту; текущая копия продолжает работать."
+            log_error(msg)
+            tg_outbox_push("⚠️ " + msg)
+        return False
+    except Exception as e:
+        log_error(f"autostart takeover: {e}")
+        return False
+    finally:
+        _exchange_resume()
+        _SELF_RESTART_LOCK.release()
+
+
 def autostart_set(on):
     """-> the status (+ "restart": the bot moves under the keepalive loop now)"""
     p = _autostart_paths()
@@ -29334,12 +29421,7 @@ def autostart_set(on):
                 pass
         st = autostart_status()
         if not st["under_loop"]:   # this copy was started by hand: the loop takes over (its copy stops this one on start)
-            def _go():
-                time.sleep(2)
-                save_everything_before_exit()
-                subprocess.Popen([shutil.which("sh") or "/bin/sh", p["keep"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-            threading.Thread(target=_go, daemon=True).start()
+            threading.Thread(target=_autostart_handover, args=(p,), daemon=True).start()
             st["restart"] = True
         return st
     with open(p["off"], "w") as f:
@@ -29616,6 +29698,9 @@ def api_boot():
     return jsonify({"boot": _PROC_START, "version": APP_VERSION, "expect": dict(EXPECT_YEAR[k], kind=k)})
 
 
+_UPDATE_INSTALL_LOCK = threading.Lock()
+
+
 def self_update_download(only_if_newer=False, commit_sha=None):
     """Fresh file from GitHub main, checked (a whole, compiling bot), swapped in
     place of this one (old kept as .bak). Returns the new version; RuntimeError
@@ -29644,19 +29729,41 @@ def self_update_download(only_if_newer=False, commit_sha=None):
     except SyntaxError as e:
         raise RuntimeError(f"в скачанной версии ошибка ({e}) — оставил текущую")
     me = os.path.abspath(__file__)
-    tmp = me + ".new"
-    with open(tmp, "wb") as f:
-        f.write(code)
-    try:
-        shutil.copy2(me, me + ".bak")
-    except OSError:
-        pass
-    os.replace(tmp, me)
-    try:   # v0.99.791 — for the boot guard: the update's time (a version that dies at the start right after it is rolled back)
-        _boot_write(dict(_boot_read(), upd_t=int(time.time()), fails=0))
-    except Exception:
-        pass
-    return m_.group(1).decode()
+    target = m_.group(1).decode()
+    if target == APP_VERSION:
+        return APP_VERSION  # manual same-version check must not overwrite the good backup
+    with _UPDATE_INSTALL_LOCK:
+        disk_version = _file_version(me)
+        if disk_version == target:
+            return target  # another request staged this version; preserve the previous good backup
+        if disk_version != APP_VERSION:
+            raise RuntimeError("Файл бота уже изменён; не заменяю версию, ожидающую перезапуска")
+        tag = f".{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp, bk = me + ".new" + tag, me + ".bak" + tag
+        try:
+            with open(tmp, "wb") as f:
+                f.write(code)
+                f.flush()
+                os.fsync(f.fileno())
+            shutil.copy2(me, bk)  # never stage an update without a usable rollback copy
+            with open(bk, "rb") as f:
+                os.fsync(f.fileno())
+            os.replace(bk, me + ".bak")
+            stamp = int(time.time())
+            _boot_write(dict(_boot_read(), upd_t=stamp, fails=0))
+            mark = _boot_read()
+            if mark.get("upd_t") != stamp or mark.get("fails") != 0:
+                raise RuntimeError("Не записан маркер отката: текущая версия оставлена")
+            os.replace(tmp, me)
+        except OSError as e:
+            raise RuntimeError(f"Не удалось сохранить обновление с резервной копией: {e}") from e
+        finally:
+            for f in (tmp, bk):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        return target
 
 
 # v0.99.600 — user: after "✅ Уже последняя версия … GitHub отдаёт его с задержкой" the bot itself
@@ -29752,8 +29859,10 @@ def save_everything_before_exit(wait_tg=10.0, quiet=EXCH_QUIET_SEC):
     try:   # v0.99.791 — no new exchange operation from here, the one in flight ends first (an entry with its stop and record)
         if not exchange_quiesce(quiet):
             log_error("stop: an exchange operation was still in flight — the next start's take-over checks Binance")
+            return False
     except Exception as e:
         log_error(f"stop: exchange quiesce: {e}")
+        return False
     for fn in (save_state, save_neuro_state, save_nq_state, save_settings, zones_save, _zones_outbox_save,
                dlm_save, bno_save, emx_save, prx_save, smc_save, htf_save, cfl_save):   # v0.99.791 — the bundle's modules too
         try:
@@ -29769,14 +29878,21 @@ def save_everything_before_exit(wait_tg=10.0, quiet=EXCH_QUIET_SEC):
         time.sleep(0.2)
     if wait_tg:
         time.sleep(1.2)   # the message being sent right now
+    return True
 
 
 def _on_sigterm(signum, frame):
     """v0.99.486 — pkill from Termux (the manual update command) or another copy
     starting: save everything, then leave"""
     try:
+        with _XOP["lock"]:
+            _XOP["terminating"] = True
+            _XOP["stop"] = float("inf")
         print("stopping: saving state…", flush=True)
-        save_everything_before_exit(wait_tg=3.0, quiet=12)   # v0.99.791 — the new copy waits 25 s for this one
+        if not save_everything_before_exit(wait_tg=3.0, quiet=12):
+            # External stop is not a restart we can defer. The durable intent records
+            # remain for reconciliation; do not wait forever on a stuck operation's locks.
+            boot_clear()
     finally:
         os._exit(0)
 
@@ -29784,6 +29900,8 @@ def _on_sigterm(signum, frame):
 def self_restart(why, delay=1.5):
     """Restart this same process (same arguments and environment); the next
     start reports itself in Telegram (RESTART_NOTE_FILE)."""
+    if not _SELF_RESTART_SCHEDULE.acquire(blocking=False):
+        return
     try:
         with open(RESTART_NOTE_FILE, "w") as f:
             json.dump({"t": time.time(), "old": APP_VERSION, "why": why}, f)
@@ -29791,26 +29909,49 @@ def self_restart(why, delay=1.5):
         pass
 
     def _restart():
-        time.sleep(delay)   # let the answer reach the page / Telegram
-        save_everything_before_exit()
-        # the web server's listening socket is inheritable and would keep the port
-        # taken in the new process. v0.99.472 — NOT closed by hand: Android's fdsan
-        # aborts the process when a descriptor owned by someone else (a FILE*, the
-        # asyncio selector) is closed under it ("fdsan: attempted to close …",
-        # "Aborted"). Every descriptor is only marked close-on-exec; the kernel
-        # closes them at the exec itself, which fdsan does not watch.
+        _SELF_RESTART_LOCK.acquire()
         try:
-            fds = [int(x) for x in os.listdir("/proc/self/fd")]
-        except OSError:
-            fds = list(range(3, 4096))
-        for fd in fds:
-            if fd > 2:
-                try:
-                    os.set_inheritable(fd, False)
-                except OSError:
-                    pass
-        os.execv(sys.executable, [sys.executable] + sys.argv)
-    threading.Thread(target=_restart, daemon=True).start()
+            time.sleep(delay)   # let the answer reach the page / Telegram
+            warned = False
+            while not exchange_quiesce(EXCH_QUIET_SEC, hold=True):
+                _exchange_resume()
+                if not warned:
+                    msg = "Перезапуск отложен: биржевая операция ещё не закончилась. Бот продолжает работу; повторю через минуту."
+                    log_error(msg)
+                    tg_outbox_push("⏳ " + msg)
+                    warned = True
+                time.sleep(60)
+            if save_everything_before_exit() is False:
+                # The held admission cannot normally fail to drain again; do not exec if it did.
+                log_error("restart: final state flush could not begin")
+                return
+            # the web server's listening socket is inheritable and would keep the port
+            # taken in the new process. v0.99.472 — NOT closed by hand: Android's fdsan
+            # aborts the process when a descriptor owned by someone else (a FILE*, the
+            # asyncio selector) is closed under it ("fdsan: attempted to close …",
+            # "Aborted"). Every descriptor is only marked close-on-exec; the kernel
+            # closes them at the exec itself, which fdsan does not watch.
+            try:
+                fds = [int(x) for x in os.listdir("/proc/self/fd")]
+            except OSError:
+                fds = list(range(3, 4096))
+            for fd in fds:
+                if fd > 2:
+                    try:
+                        os.set_inheritable(fd, False)
+                    except OSError:
+                        pass
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        finally:
+            # Successful exec does not return. An error must not strand the live process.
+            _exchange_resume()
+            _SELF_RESTART_LOCK.release()
+            _SELF_RESTART_SCHEDULE.release()
+    try:
+        threading.Thread(target=_restart, daemon=True).start()
+    except Exception:
+        _SELF_RESTART_SCHEDULE.release()
+        raise
 
 
 def restart_note_on_start():
@@ -40404,15 +40545,53 @@ _bno_lock = threading.Lock()
 
 
 def bno_load():
-    _BNO.pop("_persisted", None)
-    try:
-        d = state_read(BNO_FILE, "позиции P/R, SMC, EMA, HTF, Классики на Binance")   # v0.99.791
-        if d is not None:
+    """A malformed ownership map is unknown, never a verified empty account."""
+    with _state_lock(BNO_FILE):
+        _BNO.pop("_persisted", None)
+        _BNO["loaded"] = False
+        bad = []
+        for path in (BNO_FILE, BNO_FILE + ".bak"):
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+                pos = data.get("pos") if isinstance(data, dict) else None
+                if not isinstance(pos, dict) or not all(isinstance(row, dict) and
+                                                         all(isinstance(row.get(k), str) and row[k] for k in ("mode", "bsym"))
+                                                         for row in pos.values()):
+                    raise ValueError("неверная структура списка позиций")
+            except FileNotFoundError:
+                continue
+            except Exception as e:
+                log_error(f"bn others load {os.path.basename(path)}: {e}")
+                bad.append(path)
+                continue
+            if bad:
+                try:
+                    # Remove the invalid primary only after confirming the backup is readable.
+                    # Otherwise the next state_write would copy it over our working backup.
+                    os.replace(bad[0], f"{bad[0]}.bad-{time.time_ns()}")
+                except OSError as e:
+                    _BNO["load_error"] = f"Не удалось отложить повреждённый файл записей Binance: {e}"
+                    _state_note("⚠️ " + _BNO["load_error"])
+                    return False
+                _state_note("⚠️ Повреждён файл записей Binance: взята предыдущая копия.")
             with _bno_lock:
-                _BNO["pos"] = dict(d.get("pos") or {})
-    except Exception as e:
-        log_error(f"bn others load: {e}")
-    _BNO["loaded"] = True
+                _BNO["pos"] = pos
+                _BNO.pop("load_error", None)
+                _BNO["loaded"] = True
+            return True
+        if bad:
+            # Both originals stay in place; the next restart must not mistake this for a new account.
+            # A read failure (e.g. permission denied) is never proof that no records exist.
+            _BNO["load_error"] = ("Не удалось прочитать позиции Binance, исправной запасной копии нет. "
+                                  "Новые входы приостановлены; восстановите файл и проверьте позиции на бирже.")
+            _state_note("⚠️ " + _BNO["load_error"])
+            return False
+        with _bno_lock:
+            _BNO["pos"] = {}
+            _BNO.pop("load_error", None)
+            _BNO["loaded"] = True  # first launch, both files genuinely absent
+        return True
 
 
 @state_saver("BNO_FILE")
@@ -40520,7 +40699,7 @@ def bno_trade_pending(mode,t):
 
 def _bno_reserved(bsym):
     with _bno_lock:
-        return any(r.get("bsym")==bsym for r in _BNO["pos"].values())
+        return bool(_BNO.get("load_error")) or any(r.get("bsym")==bsym for r in _BNO["pos"].values())
 
 
 def _bno_dlm_reserved(bsym,sym):
@@ -40820,9 +40999,11 @@ def _bno_safe_cancel(rec, keys=("sl", "tp")):
                 ok = False
     return ok
 
-@_zm_bn_serialized
 @exchange_guarded
+@_zm_bn_serialized
 def _bno_safe_close(mode, symbol, direction, trade=None):
+    if _BNO.get("load_error"):
+        return {"ok": False, "reason": _BNO["load_error"]}
     try:
         with _bno_lock:
             rec = _BNO["pos"].get(symbol)
@@ -40889,8 +41070,8 @@ def _bno_safe_close(mode, symbol, direction, trade=None):
     except Exception as e:
         return {"ok": False, "reason": str(e)[:150]}
 
-@_zm_bn_serialized
 @exchange_guarded
+@_zm_bn_serialized
 def _bno_safe_part(mode, t, frac):
     try:
         with _bno_lock:
@@ -40948,8 +41129,8 @@ def _bno_safe_part(mode, t, frac):
     except Exception as e:
         return {"ok": False, "note": str(e)[:150]}
 
+@exchange_guarded   # a restart waits for admission before the venue lock
 @_zm_bn_serialized
-@exchange_guarded   # v0.99.791 — a restart waits for it
 def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=None, trade_id=None):
     """the real trade of P/R / SMC / EMA on Binance -> {"status": OPENED | OPENED_TP_SL_FAILED | SKIPPED | DRY_RUN, "detail"}"""
     if AUTOTRADE_DRY_RUN:
@@ -40963,7 +41144,7 @@ def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=N
     if not info or not info["ok"]:
         return {"status": "SKIPPED", "detail": f"{bsym} сейчас не торгуется на Binance"}
     if not _BNO.get("loaded"):
-        return {"status": "SKIPPED", "detail": "Binance: состояние ордеров ещё загружается"}
+        return {"status": "SKIPPED", "detail": _BNO.get("load_error") or "Binance: состояние ордеров ещё загружается"}
     if _zm_bn_reserved(bsym) or _bno_reserved(bsym) or _bno_dlm_reserved(bsym,symbol):
         return {"status":"SKIPPED","detail":"Binance: есть другая подтверждаемая заявка или позиция"}
     opn=bnf_req("GET","/fapi/v1/openOrders",{"symbol":bsym})
@@ -41099,7 +41280,8 @@ def bno_tick():
 
 def bno_loop():
     time.sleep(60)
-    bno_load()
+    if not _BNO.get("loaded") and not _BNO.get("load_error"):
+        bno_load()   # already loaded at startup: do not reload over active mutations
     while True:
         heartbeat("bno_loop")
         try:
@@ -41153,6 +41335,7 @@ def _dlm_entry_answer(o, x):
     return True
 
 
+@exchange_guarded
 @_zm_bn_serialized
 def _dlm_entry_recover(o):
     c = o.get("cid_ctx") or {}
@@ -41167,6 +41350,7 @@ def _dlm_entry_recover(o):
     return _dlm_entry_answer(o,x)
 
 
+@exchange_guarded
 @_zm_bn_serialized
 def dlm_bn_place(o):
     sym, s = o["symbol"], o["side"]
@@ -41924,6 +42108,7 @@ def dlm_adopt_off():
     return None
 
 
+@exchange_guarded
 def dlm_bn_adopt(now=None):
     """v0.99.708 — the user: "хочу сейчас запустить с другого телефона, но не хочу удалять ордера с биржи, хочу чтобы новый
     телефон их узнал": a bot without its state (another phone, a lost file) takes over what this bot left on Binance,
@@ -41937,6 +42122,8 @@ def dlm_bn_adopt(now=None):
         now — managed again); with a stop + take trigger -> P/R / SMC / EMA's record (the module by the take / stop
         distance: P/R 0.75, SMC 1.5, EMA 2), its trigger cleaned up after the exchange closes it; with no stop -> told only.
     Runs at the start and every DLM_ADOPT_SEC. -> the lines of what was taken over"""
+    if _BNO.get("load_error") or ZONES.get("load_error"):
+        return []   # cannot safely assign an unknown existing managed position to another module
     now = now or time.time()
     opn = bnf_req("GET", "/fapi/v1/openOrders") or []
     try:
@@ -45592,6 +45779,8 @@ def api_zones_status():
     # browser asks for the live subset: no own/OC/PB statistics or model fit.
     core = request.args.get("view") == "core"
     out = _ZonesStatusPayload()
+    if ZONES.get("load_error"):
+        return jsonify({"error": ZONES["load_error"]}), 503
     # Use the same coherent raw zones list for the rows and ladder counters.
     # Serialization remains outside the state lock.
     zones = None
@@ -56698,11 +56887,7 @@ if __name__ == "__main__":
         calc_worker_main()
         sys.exit(0)
     stop_previous_instances()   # v0.99.410
-    try:   # v0.99.486 — a stop by pkill / another copy saves everything first
-        import signal as _signal
-        _signal.signal(_signal.SIGTERM, _on_sigterm)
-    except Exception as e:
-        log_error(f"SIGTERM handler: {e}")
+    zones_outbox_load()  # other store loads can report safely
     load_state()
     load_neuro_state()
     load_nq_state()
@@ -56718,6 +56903,15 @@ if __name__ == "__main__":
             _ld()
         except Exception as e:
             log_error(f"early state load {_ld.__name__}: {e}")
+    zones_load()  # before any Binance worker or shutdown flush
+    if not ZONES.get("load_error"):
+        zones_fix_dup_pids()   # synchronous saves must precede the SIGTERM handler
+    restart_note_on_start()
+    try:   # v0.99.486 — a stop by pkill / another copy saves everything first
+        import signal as _signal
+        _signal.signal(_signal.SIGTERM, _on_sigterm)
+    except Exception as e:
+        log_error(f"SIGTERM handler: {e}")
     threading.Thread(target=_telegram_sender_worker, daemon=True).start()
     t = threading.Thread(target=scan_loop, daemon=True)
     t.start()
@@ -56760,10 +56954,6 @@ if __name__ == "__main__":
     # v0.99.618 — the old W/M touch alerts and their statistics are replaced by «EMA — касания» (emx_loop)
     threading.Thread(target=emx_loop, daemon=True).start()
     threading.Thread(target=battery_watch_loop, daemon=True).start()   # v0.99.582
-    zones_load()   # v0.99.438
-    zones_fix_dup_pids()   # v0.99.549
-    zones_outbox_load()   # v0.99.455 — unsent zone messages from before the restart
-    restart_note_on_start()   # v0.99.458 — "back in work" after /update, /restart or the button
     threading.Thread(target=zones_tg_loop, daemon=True).start()
     threading.Thread(target=retrain_reports_loop, daemon=True).start()
     threading.Thread(target=zones_outbox_loop, daemon=True).start()   # v0.99.455 — messages survive no-network / restarts
