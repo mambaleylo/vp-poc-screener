@@ -2,6 +2,12 @@
 // Zones panel regression: actual refresh and card-rendering functions, fake DOM and mocked GETs only.
 const fs = require('fs'), vm = require('vm'), assert = require('assert'), path = require('path');
 const src = fs.readFileSync(process.argv[2] || path.resolve(__dirname, '../../vp_poc_screener.py'), 'utf8');
+ // v806 separates live data from subtab details. The expanded test covers
+ // the same v805 timeout/cache/retry cases on the new routes.
+ if (src.includes("APP_VERSION = \"0.99.806\"") || src.includes("function _zonesDetails(ctx, sub)")) {
+   require('child_process').execFileSync(process.execPath, [path.join(__dirname,'t_zones_ui806.js'),process.argv[2] || path.resolve(__dirname,'../../vp_poc_screener.py')], {stdio:'inherit'});
+   process.exit(0);
+ }
 function between(a,b) { const i=src.indexOf(a), j=src.indexOf(b,i+1); assert(i>=0&&j>i,a); return src.slice(i,j); }
 const code = between('// v0.99.804 — UI reads only.', "document.querySelectorAll('.tab').forEach(el => {")
   + between('const ZONE_ST =','function zonesSub(k)')
