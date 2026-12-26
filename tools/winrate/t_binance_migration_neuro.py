@@ -8,12 +8,12 @@ import sys
 
 src=Path(sys.argv[1] if len(sys.argv)>1 else "/tmp/neuro_test_candidate.py").read_text()
 nodes={n.name:n for n in ast.parse(src).body if isinstance(n,ast.FunctionDef)}
-funcs=["_nx_funding","_nx_closed","_nx_limit_touched","_nx_limit_touched_since","_nx_trade_candles","_nx_real_outcome","_nx_finish","nx_open","nx_watch_tick","nx_settle","_nx_open_count"]
+funcs=["_model_unverified_close","_model_close_notice","_model_exit_record_allowed","_nx_funding","_nx_closed","_nx_limit_touched","_nx_limit_touched_since","_nx_trade_candles","_nx_real_outcome","_nx_finish","nx_open","nx_watch_tick","nx_settle","_nx_open_count"]
 mod=ast.Module(body=[nodes[x] for x in funcs],type_ignores=[])
 calls=[]
 clock=100000
 G={
-    "time":SimpleNamespace(time=lambda:clock),"_nx_lock":threading.Lock(),
+    "TELEGRAM_ALERTS_TRADE_RESULTS":False,"time":SimpleNamespace(time=lambda:clock),"_nx_lock":threading.Lock(),
     "_NX":{"trades":[],"model":{"rule":{"entry_lim_atr":0.3}}},
     "_nx_fund_cache":{}, "bn_routed":lambda mode:mode=="neuro",
     "bnf_req":lambda m,p,args,signed=True: calls.append((m,p,args,signed)) or [{"fundingTime":1000,"fundingRate":"0.01"}],
@@ -56,8 +56,12 @@ opens=[x for x in calls if x[0]=="open"]
 assert len(opens)==1 and opens[-1][2]["risk_pct_override"]==0.5
 f("nx_open")(m,c,clock,101)
 assert len([x for x in calls if x[0]=="open"])==1
+# A historical virtual outcome cannot trigger a close of a live trade.
+before=len([x for x in calls if x[0]=="close"])
+f("_nx_finish")(t,{"status":"CLOSED","result":"NO_FILL","r":None})
+assert t["status"]=="OPEN" and len([x for x in calls if x[0]=="close"])==before
 # An unconfirmed terminal close stays open with pending marker; retry uses same trade identity.
-record={"status":"CLOSED","result":"TIME_EXIT","exit":102,"r":None,"t_out":clock+3600}
+record={"status":"CLOSED","result":"TIME_EXIT","r_basis":"actual_entry_strategy_exit","exit":102,"r":None,"t_out":clock+3600}
 f("_nx_finish")(t,record)
 assert t["status"]=="OPEN" and t["_nx_close_pending"]==record
 assert [x for x in calls if x[0]=="close"][-1][2]["trade"] is t

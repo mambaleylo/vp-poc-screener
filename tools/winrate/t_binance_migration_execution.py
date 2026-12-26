@@ -28,20 +28,22 @@ with tempfile.TemporaryDirectory() as tmp:
  v.bnf_positions=lambda:state['positions']
  v.bnf_order_by_cid=lambda b,c:state['order'] if state['order'] and state['order']['clientOrderId']==c else None
  v.bnf_order=lambda b,i:state['order']
- def cond(b,s,kind,px,dual):
-    calls.append(('COND',kind,px));return 'algo',kind
+ def cond(b,s,kind,px,dual,cid=None):
+    calls.append(('COND',kind,px));state['algos'].append(dict(symbol=b,side="SELL" if s>0 else "BUY",positionSide="BOTH",algoId=kind,clientAlgoId=cid,algoStatus="NEW",orderType=kind,closePosition=True,triggerPrice=px,workingType="CONTRACT_PRICE"));return 'algo',kind
  v.bnf_place_cond=cond
  v.bnf_cond_done=lambda *a:False
  def cancel(b,k,i):
     calls.append(('CANCEL',k,i))
     if k=='order':state['order']['status']='CANCELED'
+    if k=='algo':state['algos']=[x for x in state['algos'] if x['algoId']!=i]
     return True
  v.bnf_cancel=cancel
- state={'positions':{},'order':None};calls=[]
+ state={'positions':{},'order':None,'algos':[]};calls=[]
  def req(method,path,params=None,*a,**k):
     calls.append((method,path,params))
     if method=='GET':
       if path.endswith('dual'):return {'dualSidePosition':False}
+      if path.endswith('openAlgoOrders'):return state['algos'][:]
       if 'open' in path:return []
     if method=='POST' and path.endswith('/order'):
       if params['type']=='LIMIT':
@@ -86,3 +88,4 @@ with tempfile.TemporaryDirectory() as tmp:
  assert v._bno_safe_close('neuro','X_USDT','LONG')['ok']
  assert not state['positions']
  print('PASS: mocked Binance limit entry, fill, SL/TP, reduce-only confirmed close, failed durable save blocks entry; market route same risk cap and close. Zero external requests.')
+
