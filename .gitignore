@@ -47,3 +47,7 @@ vp_poc_screener.py.boot
 vp_poc_screener.py.boot.*.tmp
 vp_poc_screener.py.bak
 vp_poc_screener.py.broken
+
+# Local review/monitor state (never publish)
+vp_retrain_review.json*
+vp_trade_guard.json*

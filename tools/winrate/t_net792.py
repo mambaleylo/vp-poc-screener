@@ -164,26 +164,48 @@ added = V.dlm_rescan_run(now)
 chk(f"просмотр, не успевший за 10 минут, сделан целиком позже ({added} заявок), заявки можно выставлять", added == len(coins) and not V._DLM.get("rescan")
     and not any(o_.get("cu") for o_ in V._DLM["orders"]))
 V.dlm_rescan_add(st, t_bar, [], now); chk("пропущенных нет — повтор не ставится", not V._DLM.get("rescan"))
-# ---- /orders (the user: "команду показывающую количество лимиток в p/r, лимиток, выставленных на бирже и количество сделок активных")
-V._PRX["trades"] = [{"status": "PENDING", "lv": 1.0, "hour": int(now), "wait": 3, "side": 1}, {"status": "PENDING", "lv": 1.0, "hour": int(now), "wait": 3, "side": -1},
-                    {"status": "PENDING", "lv": 1.0, "hour": int(now) - 5 * 3600, "wait": 3, "side": 1},   # its wait is over
-                    {"status": "PENDING", "lv": 1.0, "hour": int(now), "wait": 3, "side": 1, "rt": True},   # reached: not a limit any more
-                    {"status": "OPEN", "side": 1, "real": False, "hour": int(now)}]
-V._DLM["orders"] = [dict(order("A_USDT"), real={"id": "1"}), dict(order("B_USDT"), real={"id": "2"}, side=-1), dict(order("C_USDT"), real={"id": "3"}),
-                    order("D_USDT"), dict(order("E_USDT"), real={"status": "SKIPPED"}), dict(order("F_USDT"), status="EXPIRED", real={"id": "9"})]
-V._DLM["trades"] = [{"status": "OPEN", "real": {"bsym": "XUSDT"}, "side": 1}, {"status": "OPEN", "real": None, "side": 1}, {"status": "CLOSED", "real": {"bsym": "Y"}, "side": 1}]
-V._BNO["pos"] = {"X_USDT": {"mode": "prv"}, "Y_USDT": {"mode": "smc"}, "Z_USDT": {"mode": "smc"}}
-for st_ in (V._EMX, V._SMC, V._HTF, V._CFL): st_["trades"] = []
-V._SMC["trades"] = [{"status": "OPEN", "real": False}]
-txt = V.bot_orders_text(now)
-print("   " + txt.replace("\n", "\n   "))
-chk("/orders: лимитки P/R 2 (лонг 1, шорт 1)", "Лимитки P/R (ждут цену): 2 — лонг 1, шорт 1" in txt)
-chk("/orders: лимитки ⚡ на бирже 3, ждут цену 1", "Лимитки ⚡ на бирже: 3 — лонг 2, шорт 1; ещё ждут подхода цены: 1" in txt)
-chk("/orders: активные сделки на бирже 4 по модулям", "Активные сделки на бирже: 4 — ⚡ 1, P/R 1, 🧱 SMC 2" in txt)
-chk("/orders: виртуальные 3", "Виртуальные сделки (без денег): 3" in txt)
-sent = []; V.tg_outbox_push = lambda t: sent.append(t)
-chk("команда /orders (и /count) через Telegram, есть в /help", V.bot_command("/orders") and V.bot_command("/count") and len(sent) == 2 and sent[0].startswith("📋") and "/orders" in V.BOT_COMMANDS_HELP)
-V._DLM["loaded"] = False; chk("сразу после запуска — честная пометка", "записи ещё читаются" in V.bot_orders_text(now)); V._DLM["loaded"] = True
+# ---- /orders v0.99.802: real Binance snapshot vs recorded waits, no writes
+V._PRX["trades"] = [{"status":"PENDING","lv":1.0,"hour":int(now),"wait":3,"side":1},
+                    {"status":"PENDING","lv":1.0,"hour":int(now),"wait":3,"side":-1},
+                    {"status":"PENDING","lv":1.0,"hour":int(now)-5*3600,"wait":3,"side":1},
+                    {"status":"PENDING","lv":1.0,"hour":int(now),"wait":3,"side":1,"rt":True},
+                    {"status":"OPEN","side":1,"real":False,"hour":int(now)}]
+V._DLM["orders"] = [dict(order("A_USDT"),real={"id":"1","ex":"binance","bsym":"AUSDT"}),
+                   dict(order("B_USDT"),real={"id":"2","ex":"binance","bsym":"BUSDT"},side=-1),
+                   dict(order("C_USDT"),real={"id":"3","ex":"binance","bsym":"CUSDT"}),
+                   order("D_USDT"),dict(order("E_USDT"),real={"status":"SKIPPED"}),
+                   dict(order("F_USDT"),status="EXPIRED",real={"id":"9","ex":"binance","bsym":"FUSDT"})]
+V._DLM["trades"] = [{"status":"OPEN","real":{"bsym":"DLMXUSDT","ex":"binance","filled":1},"symbol":"DLMX_USDT","side":1},
+                   {"status":"OPEN","real":None,"side":1}]
+V._BNO["pos"] = {"X_USDT":{"mode":"prv","bsym":"XUSDT","side":1,"qty":1},
+                  "Y_USDT":{"mode":"smc","bsym":"YUSDT","side":1,"qty":1},
+                  "Z_USDT":{"mode":"smc","bsym":"ZUSDT","side":1,"qty":1}}
+for st_ in (V._EMX,V._SMC,V._HTF,V._CFL,V._NX,V._CAS,V._RBX): st_["trades"]=[]
+V._SMC["trades"]=[{"status":"OPEN","real":False}]
+V.ZONES["zones"]=[]
+for st_ in (V._BNO,V._DLM,V._PRX,V._EMX,V._SMC,V._HTF,V._CFL,V._NX,V._CAS,V._RBX):st_["loaded"]=True
+prior_req=V.bnf_req
+prior_key,prior_secret=V.BINANCE_API_KEY,V.BINANCE_API_SECRET
+V.BINANCE_API_KEY=V.BINANCE_API_SECRET="mock"
+def order_snapshot(method,path,**kwargs):
+    assert method=="GET"
+    if "positionRisk" in path:
+        return [{"symbol":s,"positionAmt":"1","positionSide":"BOTH"} for s in ("DLMXUSDT","XUSDT","YUSDT","ZUSDT")]
+    if path.endswith("/openOrders"):
+        return [{"symbol":s,"orderId":i,"type":"LIMIT","side":side,"positionSide":"BOTH"} for s,i,side in (("AUSDT",1,"BUY"),("BUSDT",2,"SELL"),("CUSDT",3,"BUY"))]
+    if path.endswith("/openAlgoOrders"):return []
+    raise AssertionError(path)
+V.bnf_req=order_snapshot
+txt=V.bot_orders_text(now)
+print("   "+txt.replace("\n","\n   "))
+chk("/orders: P/R waits and one DLM wait", "Ждут входа (бот, без биржевого ордера): 3" in txt)
+chk("/orders: three actual entry limit orders", "Лимитки входа Binance, записи бота: 3" in txt)
+chk("/orders: actual four positions without double count", "открытых позиций 4" in txt and "Сопоставлены с записями бота: 4" in txt)
+chk("/orders: three virtual positions", "Виртуальные открытые (бот): 3" in txt)
+sent=[]; V.tg_outbox_push=lambda t:sent.append(t)
+chk("команда /orders (и /count) через Telegram, есть в /help",V.bot_command("/orders") and V.bot_command("/count") and len(sent)==2 and sent[0].startswith("📋") and "/orders" in V.BOT_COMMANDS_HELP)
+V._DLM["loaded"]=False; chk("сразу после запуска — честная пометка","состояние бота ещё загружается" in V.bot_orders_text(now)); V._DLM["loaded"]=True
+V.bnf_req=prior_req;V.BINANCE_API_KEY,V.BINANCE_API_SECRET=prior_key,prior_secret
 # ---- v0.99.794 — a limit Binance no longer knows (the user's log: "-2013 Order does not exist" every 6 s for H_USDT)
 errs.clear(); V._dlm_bn_fills = lambda now=None: False; V._dlm_bn_cancel_pre = lambda r, **k: None; V._dlm_touch_note = lambda *a: None
 def gone(bsym, oid): raise BE(-2013, "Order does not exist.")
