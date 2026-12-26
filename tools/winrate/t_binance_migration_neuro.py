@@ -31,7 +31,7 @@ G={
     "trade_exchange":lambda mode,t:t.get("ex") or ("gate" if t.get("real") else "binance"),
     "close_position_for_mode":lambda *a,**kw:calls.append(("close",a,kw)) or {"ok":False},
     "notify_trade_result":lambda *a,**kw:calls.append(("notify",a,kw)),
-    "nx_save":lambda:calls.append(("save",)),
+    "nx_save":lambda:calls.append(("save",)) or True, "NX_MODEL_VER":5,"bno_trade_pending":lambda *a:False,"bno_has_trade":lambda *a:False,
     "AUTOTRADE_ENABLED_NEURO":True,"TELEGRAM_ALERTS_NEURO":False,
     "MODULE_RISK_PCT":{},"NX_RISK_DEFAULT":0.5,"NX_FEE":0.001,"NX_FUND":0.0003,
     "execute_autotrade":lambda *a,**kw:calls.append(("open",a,kw)) or {"status":"OPENED","ex":"binance"},
@@ -60,13 +60,13 @@ assert len([x for x in calls if x[0]=="open"])==1
 record={"status":"CLOSED","result":"TIME_EXIT","exit":102,"r":None,"t_out":clock+3600}
 f("_nx_finish")(t,record)
 assert t["status"]=="OPEN" and t["_nx_close_pending"]==record
-assert calls[-2][0]=="close" and calls[-2][2]["trade"] is t
+assert [x for x in calls if x[0]=="close"][-1][2]["trade"] is t
 G["close_position_for_mode"]=lambda *a,**kw:calls.append(("close",a,kw)) or {"ok":True}
 f("nx_settle")(clock+3600)
 assert t["status"]=="CLOSED" and "_nx_close_pending" not in t
 # Do not act on legacy pending Gate price levels; live new limit uses Binance touch.
 pending={"status":"PENDING","symbol":"BTC_USDT","side":1,"direction":"LONG","lv":95,"hour":clock,"risk":2,"take_r":3,"score":0.8}
-t_old=pending.copy(); t_new=pending.copy(); t_new["scan_ex"]="binance"
+t_old=dict(pending,id="old"); t_new=dict(pending,id="new"); t_new["scan_ex"]="binance"
 G["_NX"]["trades"]=[t_old,t_new]
 f("nx_watch_tick")()
 assert t_old["rt"] and not t_old.get("real")

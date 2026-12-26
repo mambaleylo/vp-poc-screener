@@ -32,7 +32,8 @@ for mode in d['BN_MIGRATED_MODES']:
  d['BINANCE_MIGRATED_LIVE']=True
  assert d['execute_autotrade'](mode,'X_USDT','LONG',100,90,120)['status']=='SKIPPED'
  d['BINANCE_API_KEY']='fake'
- assert d['trade_exchange'](mode,{'real':True,'symbol':'X_USDT','direction':'LONG'})=='gate'
+ assert d['trade_exchange'](mode,{'real':True,'symbol':'X_USDT','direction':'LONG'})=='binance'
+ assert d['trade_exchange'](mode,{'real':True,'ex':'gate'})=='gate'
  assert d['trade_exchange'](mode,{'real':True,'ex':'binance'})=='binance'
  assert d['trade_exchange'](mode,{'real':False})=='binance'
 # minimum lots must not exceed risk, free margin or buy if zero
