@@ -56,7 +56,7 @@ def state():
     return {"orders": [], "trades": [], "loaded": True, "scan": None, "model": model}
 g = dict(math=math,hashlib=hashlib, bisect=bisect, json=json, threading=threading, time=time,
          _DLM=state(), _dlm_lock=threading.Lock(), _dlm_scan_active=set(),
-         _BNC={}, _bnc_lock=threading.Lock(), DLM_MODEL_VER=3, DLM_BINANCE=True, DLM_STATE_FILE="mock", DLM_RESCAN_SEC=(1, 2, 4),
+         _BNC={}, _bnc_lock=threading.Lock(), DLM_MODEL_VER=3, DLM_BINANCE=True, DLM_BOOST=False, DLM_STATE_FILE="mock", DLM_RESCAN_SEC=(1, 2, 4),
          dlm_model=lambda: model, dlm_coins=lambda: list(universe),
          _dlm_chart=chart, heartbeat=lambda *a: None, log_error=lambda *a: None,
          dlm_candidates4=lambda *a, **k: [{"side": 1, "lv": .5, "atr": .2, "f": [1]}] if len(a[0]) >= k["min_bars"] else [],

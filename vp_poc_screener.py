@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.809"
+APP_VERSION = "0.99.810"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -1454,6 +1454,7 @@ def get_settings():
         "telegram_alerts_nq": TELEGRAM_ALERTS_NQ,
         "telegram_alerts_network": TELEGRAM_ALERTS_NETWORK,
         "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
+        "telegram_queue_ready": bool(_outbox_dest(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)),
         "autotrade_dry_run": AUTOTRADE_DRY_RUN,
         "autotrade_risk_pct": AUTOTRADE_RISK_PCT_OF_BALANCE,
         "risk_pct_neuro": MODULE_RISK_PCT["neuro"], "risk_pct_snr": MODULE_RISK_PCT["snr"],   # v0.99.435
@@ -1506,7 +1507,7 @@ def get_settings():
 
 
 
-def apply_settings(updates):
+def apply_settings(updates, from_disk=False):
     """Mutates the module-level flags directly — every place that checks
     them (scan_loop, scan_symbol, send_telegram, ...) reads the name at
     call time, not at import time, so this takes effect on the very next
@@ -1760,10 +1761,16 @@ def apply_settings(updates):
         globals()["TELEGRAM_TRADE_RESULTS_REAL_ONLY"] = bool(updates["telegram_trade_results_real_only"])
     if "dlm_boost" in updates:   # v0.99.795 — «Режим разгона»: switched on -> its losses' limit counts from now
         on_ = bool(updates["dlm_boost"])
-        if on_ and not DLM_BOOST and globals().get("_DLM") is not None:
-            b_ = _boost_st(); b_["base"] = float(b_.get("net") or 0); b_["off"] = None
-            if _DLM.get("loaded"):
-                dlm_save()
+        if on_ and not from_disk and globals().get("_DLM") is not None and (not DLM_BOOST or _boost_blocked()):
+            if not _DLM.get("loaded"):
+                raise RuntimeError("Разгон: состояние ещё загружается, повторите позже")
+            b_ = _boost_st()
+            old_base, old_off = b_.get("base"), b_.get("off")
+            b_["base"] = float(b_.get("net") or 0); b_["off"] = None
+            if not dlm_save():
+                b_["base"], b_["off"] = old_base, old_off
+                globals()["DLM_BOOST"] = False
+                raise RuntimeError("Разгон не включён: не удалось записать сброс лимита")
         globals()["DLM_BOOST"] = on_
     for k_, g_, lo_, hi_ in (("dlm_boost_usd", "DLM_BOOST_USD", 0, 1e7), ("dlm_boost_cap", "DLM_BOOST_CAP", 1, 1000)):
         if k_ in updates and updates[k_] not in (None, "", False, True):
@@ -1903,23 +1910,32 @@ def apply_settings(updates):
         globals()["_zones_learn_event"].set()
 
 
-_SETTINGS_IO = {"loaded": False}
+_SETTINGS_IO = {"loaded": False, "persisted": None}
+_SETTINGS_REQUEST_LOCK = threading.Lock()
+_SETTINGS_NOT_SAVED = "Изменение действует сейчас, но не записано на диск. После перезапуска могут вернуться прежние настройки."
 
 
 def save_settings():
-    if not _SETTINGS_IO["loaded"]:   # v0.99.791 — never the defaults over the file before it is read
-        return
-    try:
-        state_write(SETTINGS_FILE, json.dumps(get_settings()))   # v0.99.791 — safely, the previous file kept as .bak
-    except Exception as e:
-        log_error(f"save_settings: {e}")
+    # Serialize the snapshot as well as the write (state_write uses this same RLock).
+    with _state_lock(SETTINGS_FILE):
+        if not _SETTINGS_IO["loaded"]:
+            _SETTINGS_IO["persisted"] = False
+            return False   # never write defaults before reading the file
+        try:
+            state_write(SETTINGS_FILE, json.dumps(get_settings()))
+            _SETTINGS_IO["persisted"] = True
+            return True
+        except Exception as e:
+            _SETTINGS_IO["persisted"] = False
+            log_error(f"save_settings: {e}")
+            return False
 
 
 def load_settings():
     try:
         saved = state_read(SETTINGS_FILE, "настройки бота")   # v0.99.791 — a broken file: its .bak, told in Telegram
         if saved is not None:
-            apply_settings({k: v for k, v in saved.items() if k in SETTINGS_KEYS})
+            apply_settings({k: v for k, v in saved.items() if k in SETTINGS_KEYS}, from_disk=True)
     except Exception as e:
         log_error(f"load_settings: {e}")
     _SETTINGS_IO["loaded"] = True
@@ -8122,6 +8138,8 @@ LOOP_MAX_GAP_SEC = {
     "emx_loop": 60 * 60,   # v0.99.618 — «EMA — касания» (the W/M loops no longer run); v0.99.619 — 15 -> 60 min, the hourly levels of 120 coins take longer on the phone (it beats per coin too)
     "battery_watch_loop": 30 * 60,   # v0.99.582
     "nx_loop": 60 * 60,   # v0.99.619 — Neuro v3 (the old live / mining loops no longer run)
+    "zones_monitor_loop": 20 * 60,  # active passes can legitimately last many minutes
+    "zm_loop": 2 * 3600,  # hourly scan, with time to finish the current sweep
     "reconcile_loop": 30 * 60,
     # backtest loops (v0.99.325): they now beat every minute while queued
     # for a slot or idle between cycles, so the gap only has to cover real
@@ -8140,6 +8158,8 @@ LOOP_LABELS = {
     "emx_loop": "EMA — касания",   # v0.99.618
     "bno_loop": "позиции модулей на Binance",   # v0.99.791
     "battery_watch_loop": "батарея телефона",   # v0.99.582
+    "zones_monitor_loop": "🎯 Зоны: сопровождение",
+    "zm_loop": "🎯 Сильные зоны: сканер",
 }
 BACKTEST_RETRY_AFTER_ERROR_SEC = int(os.environ.get("VP_BACKTEST_RETRY_AFTER_ERROR_SEC", 1800))  # v0.99.322 — failed backtest cycles retry in 30 min, not a full refresh interval later
 
@@ -8411,12 +8431,12 @@ def system_health_watchdog():
                     msg = (f"system_health_watchdog: {x['name']} silent for {x['silent_min']} min "
                            f"(max expected {x['max_gap_min']} min) — likely hung")
                     log_error(msg)
-                    send_telegram(f"⚠️ Зависание: {x['label']} — нет отклика {x['silent_min']} мин. "
-                                  f"Может потребоваться перезапуск сервера.")
+                    tg_outbox_push(f"⚠️ Зависание: {x['label']} — нет отклика {x['silent_min']} мин. "
+                                   f"Может потребоваться перезапуск сервера.",plain=True)
             for name in list(_loop_stall_alerted):
                 if name not in names:
                     _loop_stall_alerted.discard(name)
-                    send_telegram(f"✅ {LOOP_LABELS.get(name, name)} снова работает.")
+                    tg_outbox_push(f"✅ {LOOP_LABELS.get(name, name)} снова работает.",plain=True)
             stall_restart_check(stalled)   # v0.99.791
         except Exception as e:
             log_error(f"system_health_watchdog: {e}")
@@ -8500,6 +8520,9 @@ def send_telegram(text, category=None):
     if category == "nq" and not TELEGRAM_ALERTS_NQ:
         return
     if category == "network" and not TELEGRAM_ALERTS_NETWORK:
+        return
+    if category in ("network","watch"):
+        tg_outbox_push(text,plain=True)
         return
 
     def _do_send():
@@ -26952,26 +26975,95 @@ def zones_replay_past(z):
 ZONES_OUTBOX_FILE = os.environ.get("VP_ZONES_OUTBOX_FILE", "vp_zones_outbox.json")
 _zones_outbox = []
 _zones_outbox_lock = threading.Lock()
-_zones_outbox_io = threading.RLock()
 _zones_outbox_event = threading.Event()
+_zones_outbox_loaded = [False]
+_zones_outbox_diag = {"key": None, "at": 0.0}
+
+
+def _outbox_note(key, msg):
+    """Local diagnostics only: no private message, token or destination in the log."""
+    now = time.monotonic()
+    if key != _zones_outbox_diag["key"] or now - _zones_outbox_diag["at"] >= 3600:
+        _zones_outbox_diag.update(key=key, at=now)
+        log_error(msg)
+
+
+def _outbox_dest(token, chat):
+    """Numeric bot ID survives rotation of the same bot's token. Never persist the secret.
+    A username is reassignable; only stable signed numeric chat IDs can own a durable message."""
+    bot, sep, tail = str(token or "").partition(":")
+    chat = str(chat or "").strip()
+    if not (sep and tail and re.fullmatch(r"[1-9][0-9]{0,19}", bot)
+            and re.fullmatch(r"-?[1-9][0-9]{0,19}", chat)):
+        return None
+    return bot + ":" + chat
+
+
+def _outbox_valid(item):
+    if not (isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"]
+            and isinstance(item.get("target"), str)
+            and re.fullmatch(r"[1-9][0-9]{0,19}:-?[1-9][0-9]{0,19}", item["target"])):
+        return False
+    t = item.get("t")
+    return isinstance(t, (int, float)) and not isinstance(t, bool) and 0 <= t < 4102444800
+
+
+def zones_outbox_load():
+    """Don't let startup save an empty queue over undelivered records. Never infer old recipients."""
+    path = ZONES_OUTBOX_FILE + ".v2"
+    with _state_lock(path):
+        if _zones_outbox_loaded[0]:
+            return True
+        try:
+            # A rollback can't replay unbound records: preserve the original outside both send queues.
+            if os.path.isfile(ZONES_OUTBOX_FILE):
+                try:
+                    with open(ZONES_OUTBOX_FILE) as f:
+                        legacy = json.load(f)
+                    n = len(legacy) if isinstance(legacy, list) else None
+                except (ValueError, UnicodeError):
+                    n = None
+                os.replace(ZONES_OUTBOX_FILE, ZONES_OUTBOX_FILE + ".unbound-" + str(time.time_ns()))
+                if n != 0:
+                    _outbox_note("legacy", "Telegram: прежняя очередь сохранена локально; её получатель не подтверждён, автоматической отправки не будет.")
+            try:
+                with open(path) as f:
+                    doc = json.load(f)
+                if not isinstance(doc, dict) or doc.get("version") != 2 or not isinstance(doc.get("items"), list):
+                    raise ValueError("unsupported outbox")
+            except FileNotFoundError:
+                doc = {"items": []}
+            except (ValueError, UnicodeError):
+                os.replace(path, path + ".invalid-" + str(time.time_ns()))
+                _outbox_note("invalid", "Telegram: очередь не читается; исходный файл сохранён отдельно, без повторной отправки.")
+                doc = {"items": []}
+            items = [i for i in doc["items"] if _outbox_valid(i)]
+            if len(items) != len(doc["items"]):
+                # Retain the whole original unchanged for local review, but a bad timestamp must not kill delivery.
+                shutil.copyfile(path, path + ".invalid-" + str(time.time_ns()))
+                _outbox_note("rows", "Telegram: повреждённые записи очереди сохранены отдельно; остальные будут обработаны.")
+            with _zones_outbox_lock:
+                _zones_outbox[:0] = items
+            _zones_outbox_loaded[0] = True
+            return True
+        except OSError as e:
+            _outbox_note("load", "Telegram: не удалось прочитать очередь (" + type(e).__name__ + "); файл не перезаписан.")
+            return False
 
 
 def _zones_outbox_save():
-    with _zones_outbox_io:
-        if _zones_outbox_loaded[0] is not True:
+    path = ZONES_OUTBOX_FILE + ".v2"
+    # Serialize the snapshot AND commit, in that order; the exchange/queue lock never spans filesystem I/O.
+    with _state_lock(path):
+        if not zones_outbox_load():
             return False
-        with _zones_outbox_lock:
-            data = json.dumps(_zones_outbox)
         try:
-            tmp = ZONES_OUTBOX_FILE + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, ZONES_OUTBOX_FILE)
+            with _zones_outbox_lock:
+                data = json.dumps({"version": 2, "items": _zones_outbox}, ensure_ascii=False)
+            state_write(path, data)
             return True
         except Exception as e:
-            log_error(f"zones outbox save: {e}")
+            _outbox_note("save", "Telegram: очередь пока только в памяти (" + type(e).__name__ + ").")
             return False
 
 
@@ -26982,12 +27074,16 @@ _TRADE_MOD_NAMES = {"rbx": "📈 Пробой", "rbs": "🚀 Пробой 4ч", 
 
 
 def tg_outbox_push(text, reply_markup=None, plain=False):
-    """any message through the disk queue (no network / restart = later, not lost)"""
+    """Enqueue for the account/chat selected NOW; workers can never redirect old private records."""
     if not (TELEGRAM_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    target = _outbox_dest(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+    if target is None:
+        _outbox_note("dest", "Telegram: для отложенных сообщений нужен числовой ID чата и действительный токен бота.")
         return
     zones_outbox_load()
     with _zones_outbox_lock:
-        item = {"t": time.time(), "text": text}
+        item = {"t": time.time(), "text": text, "target": target}
         if reply_markup is not None:
             item["reply_markup"] = reply_markup
         if plain:
@@ -27019,87 +27115,66 @@ def notify_trade_result(module, symbol, direction, entry, exit_price, result, r=
 
 
 def zones_notify(text):
-    """v0.99.455 — the zones' messages go through a queue kept on disk: no
-    network (a lift, the road) or a restart only delays them, never loses
-    them; they are sent in order once the network is back, marked as late."""
-    zones_outbox_load()
-    if not (TELEGRAM_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID and TELEGRAM_ALERTS_ZONES):
-        return
+    if TELEGRAM_ALERTS_ZONES:
+        tg_outbox_push(text)
+
+
+def _outbox_remove(item):
     with _zones_outbox_lock:
-        _zones_outbox.append({"t": time.time(), "text": text})
-        del _zones_outbox[:-300]
+        for n, row in enumerate(_zones_outbox):
+            if row is item:
+                del _zones_outbox[n]
+                break
     _zones_outbox_save()
-    _zones_outbox_event.set()
-
-
-_zones_outbox_loaded = [False]
-
-
-def zones_outbox_load():
-    """Load once, before any append can publish to disk."""
-    with _zones_outbox_io:
-        if _zones_outbox_loaded[0]:
-            return _zones_outbox_loaded[0] is True
-        try:
-            with open(ZONES_OUTBOX_FILE) as f:
-                old = json.load(f)
-            if not isinstance(old, list):
-                raise ValueError("outbox is not a JSON array")
-            with _zones_outbox_lock:
-                _zones_outbox[:0] = [m for m in old if isinstance(m, dict) and m.get("text")]
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            log_error(f"zones outbox load: {e}; original file retained, new messages in RAM only")
-            _zones_outbox_loaded[0] = "blocked"
-            return False
-        _zones_outbox_loaded[0] = True
-        return True
 
 
 def zones_outbox_loop():
-    zones_outbox_load()
     delay = 5
     while True:
+        loaded = zones_outbox_load()
+        token, chat = TELEGRAM_BOT_TOKEN, str(TELEGRAM_CHAT_ID or "").strip()
+        target = _outbox_dest(token, chat) if TELEGRAM_ENABLED else None
         with _zones_outbox_lock:
-            item = _zones_outbox[0] if _zones_outbox else None
-        if item is None or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+            # Held targets never block current-target notifications.
+            item = next((i for i in _zones_outbox if i.get("target") == target), None) if target and loaded else None
+        if item is None:
             _zones_outbox_event.wait(30)
             _zones_outbox_event.clear()
             continue
-        late = time.time() - item["t"]
-        text = item["text"]
-        if late > 120:
-            mins = int(late // 60)
-            text = (f"⏳ с опозданием {mins // 60} ч {mins % 60} мин" if mins >= 60 else f"⏳ с опозданием {mins} мин") \
-                + f" (не было связи), событие в {time.strftime('%H:%M', time.localtime(item['t']))}\n" + text
         try:
-            body = {"chat_id": TELEGRAM_CHAT_ID, "text": text[:4000]}
+            text = item["text"]
+            late = time.time() - item["t"]
+            if late > 120:
+                mins = int(late // 60)
+                text = (f"⏳ с опозданием {mins // 60} ч {mins % 60} мин" if mins >= 60 else f"⏳ с опозданием {mins} мин") \
+                    + f", событие в {time.strftime('%H:%M', time.localtime(item['t']))}\n" + text
+            body = {"chat_id": chat, "text": text[:4000]}
             if not item.get("plain"):
                 body["parse_mode"] = "HTML"
             if item.get("reply_markup"):
                 body["reply_markup"] = item["reply_markup"]
-            r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=body, timeout=15)
-            if r.ok or r.status_code == 403:
-                with _zones_outbox_lock:
-                    if _zones_outbox and _zones_outbox[0] is item:
-                        _zones_outbox.pop(0)
-                _zones_outbox_save()
+            if not TELEGRAM_ENABLED or target != _outbox_dest(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID):
+                continue
+            # Use the captured matching configuration, not mutable globals in the actual request.
+            r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=15)
+            if r.ok:
+                _outbox_remove(item)
                 delay = 5
                 continue
             if r.status_code == 400 and not item.get("plain"):
-                item["plain"] = True   # bad HTML in the text: send it as plain text
+                with _zones_outbox_lock:
+                    item["plain"] = True
                 continue
             if r.status_code == 400:
-                with _zones_outbox_lock:
-                    if _zones_outbox and _zones_outbox[0] is item:
-                        _zones_outbox.pop(0)
-                _zones_outbox_save()
-                log_error(f"zones outbox: dropped unsendable message ({r.text[:120]})")
+                _outbox_remove(item)
+                _outbox_note("400", "Telegram: сообщение не принято даже в текстовом режиме (HTTP 400).")
                 continue
+            if r.status_code == 403:
+                _outbox_note("403", "Telegram: бот не может написать этому чату; очередь сохранена до восстановления доступа.")
+                delay = 120
             if r.status_code == 429:
                 try:
-                    delay = int(r.json().get("parameters", {}).get("retry_after", 5)) + 1
+                    delay = max(1, int(r.json().get("parameters", {}).get("retry_after", 5)) + 1)
                 except Exception:
                     delay = 10
         except Exception:
@@ -28425,7 +28500,9 @@ def zones_monitor_tick(last_track=0.0):
                        or (p_.get("pb_trade") or {}).get("status") in ("PENDING", "OPEN") for p_ in ZONES["posts"])
         real_tails = [z for z in ZONES["zones"] if z.get("status") not in ("watch", "in_trade") and _zones_real_live(z)]
     if not active and not any_appr and not real_tails:
+        _ZMON.update(idle_t=time.time(),pass_start=0.,stage="",since=0.)
         return last_track
+    _ZMON["idle_t"]=0.
     _ZMON["pass_start"] = time.time()
     _zmon("цены с биржи")
     bn_zones = [z for z in active + real_tails if _zm_bn_zone(z)]
@@ -28681,6 +28758,50 @@ def zones_monitor_loop():
         time.sleep(ZONES_POLL_SEC)
 
 
+class _ZoneTelegramRetry(RuntimeError):
+    def __init__(self, delay=15):
+        self.delay = max(1, min(300, int(delay)))
+
+
+def _zones_tg_file(file_id):
+    # A response with ok:false (429, 5xx, temporary malformed/proxy payload)
+    # is not a received photo. The caller must not acknowledge the update.
+    fr = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
+                      params={"file_id":file_id}, timeout=30)
+    if fr.status_code == 429:
+        try:
+            delay = fr.json().get("parameters",{}).get("retry_after",15)
+        except Exception:
+            delay = 15
+        raise _ZoneTelegramRetry(delay)
+    try:
+        doc = fr.json()
+    except ValueError:
+        raise _ZoneTelegramRetry()
+    if not isinstance(doc,dict):
+        raise _ZoneTelegramRetry()
+    if fr.status_code == 400 and doc.get("ok") is False:
+        # Telegram explicitly rejected this particular file. Do not hold all
+        # later updates hostage to one permanently invalid photo.
+        return None
+    if fr.status_code != 200 or doc.get("ok") is not True:
+        raise _ZoneTelegramRetry()
+    result = doc.get("result")
+    path = result.get("file_path") if isinstance(result,dict) else None
+    if not isinstance(path,str) or not path:
+        raise _ZoneTelegramRetry()
+    rd = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{path}", timeout=60)
+    if rd.status_code == 429:
+        try:
+            delay=rd.json().get("parameters",{}).get("retry_after",15)
+        except Exception:
+            delay=15
+        raise _ZoneTelegramRetry(delay)
+    if rd.status_code != 200 or not rd.content:
+        raise _ZoneTelegramRetry()
+    return rd.content
+
+
 def zones_tg_loop():
     """Posts forwarded to the bot: long-polling getUpdates, only from the
     configured chat (TELEGRAM_CHAT_ID). Photos and image files are taken."""
@@ -28757,16 +28878,18 @@ def zones_tg_loop():
                 if _zut_seen(ref):
                     continue   # already taken (a restart before the offset was saved)
                 try:
-                    fr = requests.get(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getFile",
-                                      params={"file_id": file_id}, timeout=30).json()
-                    path = fr["result"]["file_path"]
-                    rd = requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{path}", timeout=60)
-                    rd.raise_for_status()
-                    data = rd.content
-                except RETRYABLE_NETWORK_EXCEPTIONS + (requests.exceptions.HTTPError,):
+                    data = _zones_tg_file(file_id)
+                except Exception as e:
+                    # Scope to photo retrieval only: a temporary HTTP/JSON/transport
+                    # failure leaves this update unacknowledged even across restart.
                     with _zones_lock:
-                        ZONES["tg_offset"] = u["update_id"]   # v0.99.455 — no network: this post again later
-                    raise
+                        ZONES["tg_offset"] = u["update_id"]
+                    if isinstance(e,_ZoneTelegramRetry):
+                        raise
+                    raise _ZoneTelegramRetry() from None
+                if data is None:
+                    zones_notify("⚠️ Зоны: Telegram отклонил файл картинки. Перешлите его заново.")
+                    continue
                 try:
                     post, new = zones_add_post(data, post_time=post_time, source="tg", caption=msg.get("caption") or "",
                                                src_ref=ref)
@@ -28774,12 +28897,14 @@ def zones_tg_loop():
                 except Exception as e:
                     log_error(f"zones_tg photo: {e}")
                     zones_notify(f"⚠️ Зоны: не смог обработать картинку ({e})")
+            with _zones_lock:
+                ZONES["tg_last_error"] = None
             zones_save()
         except Exception as e:
             with _zones_lock:
-                ZONES["tg_last_error"] = str(e)[:200]
+                ZONES["tg_last_error"] = ("получение картинки повторится" if isinstance(e,_ZoneTelegramRetry) else type(e).__name__)
             zones_save()
-            time.sleep(15)
+            time.sleep(e.delay if isinstance(e,_ZoneTelegramRetry) else 15)
 
 
 # ---- v0.99.448: reading the group with the user's own Telegram account ----
@@ -29975,15 +30100,18 @@ def bot_status_text():
         zs = [z for z in ZONES["zones"] if z.get("status") in ("watch", "in_trade")]
     pub = [z for z in zs if not z.get("own") and not z.get("oc")]
     tr = [z for z in zs if z.get("status") == "in_trade"]
+    target = _outbox_dest(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
     with _zones_outbox_lock:
-        queued = len(_zones_outbox)
+        queued = sum(row.get("target")==target for row in _zones_outbox) if target else 0
+        held = len(_zones_outbox)-queued
     on = lambda b: "вкл" if b else "выкл"
     return (f"🤖 v{APP_VERSION} · работает {up // 86400} д {up % 86400 // 3600} ч {up % 3600 // 60} мин\n"
             f"Зоны: слежу {len(pub)}, наш поиск {len(zs) - len(pub)}, в сделке {len(tr)}\n"
             f"Автоторговля: Neuro {on(AUTOTRADE_ENABLED_NEURO)} · S/R {on(AUTOTRADE_ENABLED_SNR)} · "
             f"P/R {on(AUTOTRADE_ENABLED_PRV)} · Зоны {on(AUTOTRADE_ENABLED_ZONES)}"
             f"{' · бумажная (dry-run)' if AUTOTRADE_DRY_RUN else ''}"
-            + (f"\nв очереди на отправку: {queued}" if queued > 1 else ""))
+            + (f"\nв очереди на отправку: {queued}" if queued else "")
+            + (f"\nудержано сообщений для другой/непроверенной настройки Telegram: {held}" if held else ""))
 
 
 def bot_ping_text(msg_t=None):
@@ -29993,9 +30121,13 @@ def bot_ping_text(msg_t=None):
     with _zones_lock:
         mon = ZONES.get("monitor_ok")
     lag = f" · ответ через {max(0, int(now - msg_t))} с" if msg_t else ""
-    mon_txt = (f"цены проверены {int(now - mon)} с назад" if mon and now - mon < 600
-               else ("⚠️ мониторинг молчит " + (f"{int((now - mon) // 60)} мин" if mon else "с запуска")
-                     + (f" — {zones_monitor_stuck_txt(now)}" if zones_monitor_stuck_txt(now) else "")))
+    idle=_ZMON.get("idle_t") or 0
+    if idle and now-idle<600:
+        mon_txt=f"зоны: нет активных для сопровождения (проверка {int(now-idle)} с назад)"
+    else:
+        mon_txt = (f"цикл мониторинга зон завершён {int(now - mon)} с назад" if mon and now - mon < 600
+                   else ("⚠️ мониторинг молчит " + (f"{int((now - max(mon or 0,idle)) // 60)} мин" if mon or idle else "с запуска")
+                         + (f" — {zones_monitor_stuck_txt(now)}" if zones_monitor_stuck_txt(now) else "")))
     return f"🏓 На связи{lag}\nv{APP_VERSION} · работает {up // 86400} д {up % 86400 // 3600} ч {up % 3600 // 60} мин · {mon_txt}"
 
 
@@ -32387,20 +32519,25 @@ def zm_scan_once():
     rule = m["rule"]
     bh1 = bn_closed("BTC_USDT", "1h", 3600, 1000, now)
     bd1 = bn_closed("BTC_USDT", "1d", 86400, 400, now)
-    if not bh1 or not bd1:
+    if not (_scan_bar_fresh(bh1,3600,now) and _scan_bar_fresh(bd1,86400,now)):
+        with _zm_lock:
+            _ZM["last_scan"]={"t":int(now),"coins":0,"new":0,"near":[],"complete":False,"expected":len(RESEARCH_COINS_127),"missed":list(RESEARCH_COINS_127)}
         return 0
     btc = _oc_btc_series(bh1)
     bv = btc["v"][-1] if btc and btc["v"] else 0.0
     bh1 = bh1[-480:]
-    made, seen, found, near = 0, 0, [], []
+    made,seen,found,near,missed=0,0,[],[],[]
     for sym in RESEARCH_COINS_127:   # v0.99.673 — the tested coins only (was Gate's top ZM_TOP)
+        heartbeat("zm_loop")
         try:
             cs = bn_closed(sym, "1h", 3600, ZONES_OWN_BARS, now)
             h4 = bn_closed(sym, "4h", 4 * 3600, 480, now)
             d1 = bn_closed(sym, "1d", 86400, 400, now)
         except Exception:
+            missed.append(sym)
             continue
-        if not cs or not h4 or not d1 or len(cs) < 120 or len(d1) < 30:
+        if len(cs or [])<120 or len(d1 or [])<30 or not (_scan_bar_fresh(cs,3600,now) and _scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)):
+            missed.append(sym)
             continue
         seen += 1
         cands = oc_candidates_mtf([(1, cs), (4, h4), (24, d1[-365:])])
@@ -32448,7 +32585,7 @@ def zm_scan_once():
         if len(top) >= 6:
             break
     with _zm_lock:
-        _ZM["last_scan"] = {"t": int(now), "coins": seen, "new": made, "near": top}
+        _ZM["last_scan"] = {"t":int(now),"coins":seen,"new":made,"near":top,"complete":not missed,"missed":missed,"expected":len(RESEARCH_COINS_127)}
     if made:
         zones_save()
     return made
@@ -34004,12 +34141,12 @@ def nx_score(m, row):
 def nx_coin_row(sym, now, ref):
     """the feature row of the coin's last closed 1h bar (None when too short / not tradeable)"""
     h1 = _nx_closed(sym, "1h", 3600, 1000, now)
-    if not h1 or len(h1) < 400 or h1[-1]["time"] + 3600 < int(now // 3600 * 3600):
+    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
         return None, None
     h4 = _nx_closed(sym, "4h", 4 * 3600, 1000, now)
     d1 = _nx_closed(sym, "1d", 86400, 3000, now)
     funding = _nx_funding(sym, now)
-    if not h4 or not d1 or not ref["btc"] or not ref["eth"] or funding is None:
+    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)) or funding is None:
         return None, None
     rows = nx_series(h1, h4, d1, emw_bars(d1, "1w"), ref["btc"], ref["eth"], funding, start=len(h1) - 1)
     return rows[-1], h1
@@ -34021,6 +34158,41 @@ def _nx_open_count():
     return opn
 
 
+class _ScanMissingData(RuntimeError):
+    pass
+
+
+def _scan_bar_fresh(bars,sec,now):
+    return bool(bars and int(bars[-1]["time"])==int(now)//sec*sec-sec and
+                all(int(b["time"])-int(a["time"])==sec for a,b in zip(bars,bars[1:])))
+
+
+def _scan_work(prev,bar,key,universe):
+    same=bool(prev and prev.get(key)==bar and prev.get("expected")==len(universe) and isinstance(prev.get("missed"),list))
+    if same:
+        prior=set(prev["missed"])
+        return [s for s in universe if s in prior],True
+    return list(universe),False
+
+
+def _scan_due(previous,bar,key,now):
+    if not previous or previous.get(key)!=bar:
+        return True
+    attempts=int(previous.get("attempts") or 1)
+    delay=(120,300,600,1200)[min(3,max(0,attempts-1))]
+    # Permanently delisted/new coins must not drive a full-rate retry storm.
+    return attempts<5 and (bool(previous.get("missed")) or previous.get("complete") is False) and now-float(previous.get("t") or 0)>=delay
+
+
+def _scan_merge(previous,current,partial,missed,universe,counts):
+    if partial:
+        for key in counts:
+            current[key]=int(previous.get(key) or 0)+int(current.get(key) or 0)
+    current.update(expected=len(universe),missed=sorted(set(missed)),complete=bool(universe) and not missed,
+                   attempts=(int(previous.get("attempts") or 1)+1 if partial else 1))
+    return current
+
+
 def nx_scan_once(late=False):
     """at an hour's start: the just-closed bar of every liquid coin scored; above the bar — an entry"""
     m = nx_model()
@@ -34030,12 +34202,20 @@ def nx_scan_once(late=False):
     t_hour = int(now // 3600 * 3600)
     ref = {"btc": _nx_closed("BTC_USDT", "1h", 3600, 1000, now), "eth": _nx_closed("ETH_USDT", "1h", 3600, 1000, now)}
     i_atr = NX_NAMES.index("atr_pct")
-    cands, coins, best = [], 0, []
-    for sym in _research_syms(RESEARCH_COINS_127, mode="neuro"):   # the tested coins, on the chosen venue
+    universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="neuro")))
+    previous=_NX.get("scan") or {}
+    work,partial=_scan_work(previous,t_hour,"hour",universe)
+    late=bool(late or partial)
+    cands,coins,best,missed=[],0,[],[]
+    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
+    if not ref_ok:
+        missed.extend(work)
+    for sym in (work if ref_ok else []):   # the tested coins, on the chosen venue
         heartbeat("nx_loop")
         try:
             row, h1 = nx_coin_row(sym, now, ref)
             if not row:
+                missed.append(sym)
                 continue
             coins += 1
             if row[i_atr] < 0.1:
@@ -34047,7 +34227,9 @@ def nx_scan_once(late=False):
                     atr = row[i_atr] / 100 * h1[-1]["close"]
                     cands.append({"symbol": sym, "side": s, "score": round(sc[s], 3), "atr": atr, "px": h1[-1]["close"]})
         except Exception as e:
-            log_error(f"neuro scan {sym}: {e}")
+            missed.append(sym)
+            if not isinstance(e,_ScanMissingData):
+                log_error(f"neuro scan {sym}: {e}")
     best.sort(reverse=True)
     opened = 0
     cap = int(m.get("side_cap") or 12)
@@ -34058,11 +34240,13 @@ def nx_scan_once(late=False):
             continue
         if sum(1 for t in opn if t["side"] == c["side"]) >= cap:
             continue
-        nx_open(m, c, t_hour, live.get(c["symbol"]), late)
+        late=late or time.time()-t_hour>=20*60
+        nx_open(m,c,t_hour,None if late else live.get(c["symbol"]),late)
         opened += 1
     with _nx_lock:
-        _NX["scan"] = {"t": int(now), "hour": t_hour, "coins": coins, "signals": len(cands), "opened": opened}
-        _NX["last"] = [{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
+        _NX["scan"]=_scan_merge(previous,{"t": int(time.time()), "hour": t_hour, "coins": coins, "signals": len(cands), "opened": opened},partial,missed,universe,["coins","signals","opened"])
+        near=[{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
+        _NX["last"]=sorted((list(_NX.get("last") or []) if partial else [])+near,key=lambda b:-b["pct"])[:8]
     nx_save()
 
 
@@ -34096,8 +34280,9 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
     tr["scan_ex"] = "binance" if bn_routed("neuro") else "gate"
     if lim and tr["scan_ex"] == "binance" and not live_px:
         tr.update({"rt": True, "autotrade": {"status": "SKIPPED", "detail": "Binance: no live price at signal"}})
-    if late and tr.get("lv") and _nx_limit_touched_since(sym, s, tr["lv"], t_hour):
-        tr.update({"rt": True, "late": True})   # don't chase a limit already reached
+    if late:
+        tr.update(rt=True,late=True,autotrade={"status":"SKIPPED","detail":"Запоздалый или повторный скан — только виртуальный учёт"})
+        live_px=None
     with _nx_lock:
         if any(t["id"] == tr["id"] for t in _NX["trades"]):
             return
@@ -34253,7 +34438,8 @@ def nx_loop():
         nx_model()
     except Exception as e:
         log_error(f"nx_loop model: {e}")
-    last_hour = (_NX.get("scan") or {}).get("hour")
+    last_hour=None
+    scan_try=0
     while True:
         heartbeat("nx_loop")
         try:
@@ -34262,11 +34448,12 @@ def nx_loop():
             opn = _nx_open_count()
             if (NEURO_ENABLED or any(t.get("real") or t.get("entry_pending") or t.get("_nx_close_pending") for t in opn)) and h != last_hour and now - h >= 30:
                 nx_settle(now)
-                if NEURO_ENABLED:
-                    nx_scan_once(late=now - h >= 20 * 60)
-                last_hour = h
+                last_hour=h
             elif any(t.get("_nx_close_pending") for t in opn):
                 nx_settle(now)  # retry close confirmation, don't wait another hour
+            if NEURO_ENABLED and now-h>=30 and now-scan_try>=120 and _scan_due(_NX.get("scan"),h,"hour",now):
+                scan_try=now
+                nx_scan_once(late=now-h>=20*60 or (_NX.get("scan") or {}).get("hour")==h)
             if NEURO_ENABLED and AUTOTRADE_ENABLED_NEURO:
                 nx_watch_tick()
         except Exception as e:
@@ -34571,11 +34758,17 @@ def _bt_trades_get(need=None):
 def api_bt_trades():
     mod = request.args.get("mod", "rbx")
     try:
-        d = bt_trades(need=mod) or {}
-        tr = sorted(d.get(mod) or [], key=lambda x: -x["t"])
-        return jsonify({"trades": tr, "made": d.get("made")})
+        d = bt_trades(need=mod)
+        if not isinstance(d, dict) or not isinstance(d.get(mod), list):
+            return jsonify({"err": "архив сделок пока недоступен"}), 503
+        made = d.get("made")
+        stale = bool(_bt_cache.get("failures"))
+        if made is not None and request.args.get("made") == str(made):
+            return jsonify({"unchanged": True, "made": made, "stale": stale})
+        tr = sorted(d[mod], key=lambda x: -x["t"])
+        return jsonify({"trades": tr, "made": made, "stale": stale})
     except Exception as e:
-        return jsonify({"trades": [], "err": str(e)[:200]})
+        return jsonify({"err": str(e)[:200]}), 503
 
 
 RBX_RULE_VER = 667   # 667 — the crowd filter; 663 — the limit entry; v0.99.648 — the breakout's trading rule (stop 2 ATR, the channel 15 after +4R) for the live check; 654 — the partial take; 655 — strong only + the failed-breakout exit
@@ -34843,19 +35036,28 @@ def binance_recent(symbol, since):
     if key in _BN_REC:
         rows = _BN_REC[key]
     else:
-        rows, base = None, symbol.replace("_USDT", "")
+        rows,base=None,symbol.replace("_USDT","")
+        unknown=True
         for sym, scl in ((base + "USDT", 1.0), ("1000" + base + "USDT", 1000.0)):
             try:
                 r = requests.get("https://fapi.binance.com/fapi/v1/klines", params={"symbol": sym, "interval": "1m", "limit": 3}, timeout=6)
-                if r.status_code != 200:
-                    continue
+                if r.status_code!=200:
+                    try:
+                        if r.json().get("code")==-1121:
+                            continue
+                    except Exception:
+                        pass
+                    unknown=False
+                    break
+                unknown=False
                 rows = [(int(k[0]) // 1000, float(k[3]) / scl, float(k[2]) / scl) for k in r.json()]
                 break
             except Exception as e:
+                unknown=False
                 log_error(f"binance 1m {sym}: {e}")
                 break
         if rows is None:
-            _BN_MISS[symbol] = now + 3600
+            _BN_MISS[symbol]=now+(3600 if unknown else 15)
         if len(_BN_REC) > 5000:
             _BN_REC.clear()
         _BN_REC[key] = rows
@@ -35519,11 +35721,13 @@ def prx_save():
 def prx_coin_events(sym, now, ref, t_hour, tfs=(1, 4)):
     """the coin's events of the bars that closed at t_hour: [(tf hours, side, feature row, atr, close)]"""
     h1 = _zm_closed(sym, "1h", 3600, 1000, now)
-    if len(h1) < 400 or h1[-1]["time"] + 3600 != t_hour:
-        return []
+    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
+        raise _ScanMissingData("неполные свечи 1ч")
     h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, now)
     d1 = _zm_closed(sym, "1d", 86400, 3000, now)
-    out, row = [], None
+    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)):
+        raise _ScanMissingData("неполные свечи старших ТФ")
+    out,row=[],None
     charts = [(1, h1)] if 1 in tfs else []
     if 4 in tfs and t_hour % (4 * 3600) == 0 and h4 and h4[-1]["time"] + 4 * 3600 == t_hour:
         charts.append((4, h4))
@@ -35547,8 +35751,11 @@ def prx_scan_once(late=False):
     now = time.time()
     t_hour = int(now // 3600 * 3600)
     ref = {"btc": _zm_closed("BTC_USDT", "1h", 3600, 1000, now), "eth": _zm_closed("ETH_USDT", "1h", 3600, 1000, now)}
-    cands, coins, events, best, btc_skip = [], 0, 0, [], 0
-    for sym in _research_syms(RESEARCH_COINS_211, PRX_TOP + 100, mode="prv"):   # v0.99.673 — the 211 tested coins in Gate's top 300; v0.99.730 — on Binance all
+    universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_211,PRX_TOP+100,mode="prv")))
+    cands,coins,events,best,btc_skip,missed=[],0,0,[],0,[]
+    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
+    if not ref_ok:missed.extend(universe)
+    for sym in (universe if ref_ok else []):   # v0.99.673 — the 211 tested coins in Gate's top 300; v0.99.730 — on Binance all
         heartbeat("prx_loop")
         try:
             evs = prx_coin_events(sym, now, ref, t_hour, tuple(m.get("tfs") or PRX_TFS))
@@ -35567,6 +35774,8 @@ def prx_scan_once(late=False):
                         continue
                     cands.append({"symbol": sym, "side": s, "tf": hrs, "score": round(sc, 3), "atr": atr, "px": px})
         except Exception as e:
+            missed.append(sym)
+            if isinstance(e,_ScanMissingData):continue
             log_error(f"p/r scan {sym}: {e}")
     best.sort(reverse=True)
     live = _prx_live_prices() if cands else {}
@@ -35579,7 +35788,7 @@ def prx_scan_once(late=False):
         prx_open(m, c, t_hour, live.get(c["symbol"]), late)
         opened += 1
     with _prx_lock:
-        _PRX["scan"] = {"t": int(now), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened, "btc_skip": btc_skip}
+        _PRX["scan"] = {"t": int(now), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened":opened,"btc_skip":btc_skip,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
         _PRX["last"] = [{"symbol": b[1], "side": b[2], "tf": b[3], "score": b[4], "pct": round(100 * b[0])} for b in best[:8]]
     prx_save()
 
@@ -36145,16 +36354,17 @@ def _cas_close_confirmed(t, reason):
 def cas_coin_event(sym, now, ref, t_hour):
     """the coin's cascade cross of the bar that closed at t_hour: (side, feature row, atr, stop, close) or None"""
     h1 = _cas_closed(sym, "1h", 3600, 1000, now)
-    if len(h1) < 400 or h1[-1]["time"] + 3600 != t_hour:
-        return None
+    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
+        raise _ScanMissingData("неполные свечи 1ч")
     ev = cas_event(h1, ref["btc"], t_hour)
     if not ev:
         return None
     h4 = _cas_closed(sym, "4h", 4 * 3600, 1000, now)
     d1 = _cas_closed(sym, "1d", 86400, 3000, now)
-    if not h4 or not d1:
-        return None
-    row = nx_series(h1, h4, d1, emw_bars(d1, "1w"), ref["btc"], ref["eth"], _nx_funding(sym, now), start=len(h1) - 1)[-1]
+    funding=_nx_funding(sym,now)
+    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)) or funding is None:
+        raise _ScanMissingData("неполные свечи или funding")
+    row = nx_series(h1,h4,d1,emw_bars(d1,"1w"),ref["btc"],ref["eth"],funding,start=len(h1)-1)[-1]
     if row is None:
         return None
     s, f, a, stop = ev
@@ -36168,10 +36378,15 @@ def cas_scan_once(late=False):
     now = time.time()
     t_hour = int(now // 3600 * 3600)
     ref = {"btc": _cas_closed("BTC_USDT", "1h", 3600, 1000, now), "eth": _cas_closed("ETH_USDT", "1h", 3600, 1000, now)}
-    if not ref["btc"] or not ref["eth"]:
-        return
-    cands, coins, events, best = [], 0, 0, []
-    for sym in _research_syms(RESEARCH_COINS_127, mode="cas"):   # v0.99.673 — the tested coins only (was Gate's top CAS_TOP)
+    universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="cas")))
+    previous=_CAS.get("scan") or {}
+    work,partial=_scan_work(previous,t_hour,"hour",universe)
+    late=bool(late or partial)
+    cands,coins,events,best,missed=[],0,0,[],[]
+    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
+    if not ref_ok:
+        missed.extend(work)
+    for sym in (work if ref_ok else []):   # v0.99.673 — the tested coins only (was Gate's top CAS_TOP)
         heartbeat("cas_loop")
         try:
             ev = cas_coin_event(sym, now, ref, t_hour)
@@ -36187,7 +36402,9 @@ def cas_scan_once(late=False):
             if sc >= thr:
                 cands.append({"symbol": sym, "side": s, "score": round(sc, 3), "atr": atr, "stop": stop, "px": px})
         except Exception as e:
-            log_error(f"cascade scan {sym}: {e}")
+            missed.append(sym)
+            if not isinstance(e,_ScanMissingData):
+                log_error(f"cascade scan {sym}: {e}")
     best.sort(reverse=True)
     live = mod_live_prices("cas") if cands else {}
     opened, cap = 0, int(m.get("side_cap") or 12)
@@ -36196,11 +36413,12 @@ def cas_scan_once(late=False):
             opn = [t for t in _CAS["trades"] if t["status"] == "OPEN"]
         if any(t["symbol"] == c["symbol"] and t["side"] == c["side"] for t in opn) or sum(1 for t in opn if t["side"] == c["side"]) >= cap:
             continue
-        if cas_open(m, c, t_hour, None if late else live.get(c["symbol"])):   # v0.99.676 — late: the virtual record only
+        if cas_open(m, c, t_hour, None if late or time.time()-t_hour>=20*60 else live.get(c["symbol"])):   # v0.99.676 — late: the virtual record only
             opened += 1
     with _cas_lock:
-        _CAS["scan"] = {"t": int(now), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened}
-        _CAS["last"] = [{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
+        _CAS["scan"]=_scan_merge(previous,{"t": int(time.time()), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened},partial,missed,universe,["coins","events","signals","opened"])
+        near=[{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
+        _CAS["last"]=sorted((list(_CAS.get("last") or []) if partial else [])+near,key=lambda b:-b["pct"])[:8]
     cas_save()
 
 
@@ -36397,7 +36615,8 @@ def cas_loop():
         cas_model()
     except Exception as e:
         log_error(f"cas_loop model: {e}")
-    last_hour = (_CAS.get("scan") or {}).get("hour")
+    last_hour=None
+    scan_try=0
     while True:
         heartbeat("cas_loop")
         try:
@@ -36411,10 +36630,11 @@ def cas_loop():
             retry = any(t.get("close_pending") for t in opn)
             if (h != last_hour and now - h >= 40) or retry:
                 cas_settle(now)
-            if h != last_hour and now - h >= 40:
-                if CAS_ENABLED:
-                    cas_scan_once(late=now - h >= 20 * 60)
-                last_hour = h
+            if h!=last_hour and now-h>=40:
+                last_hour=h
+            if CAS_ENABLED and now-h>=40 and now-scan_try>=120 and _scan_due(_CAS.get("scan"),h,"hour",now):
+                scan_try=now
+                cas_scan_once(late=now-h>=20*60 or (_CAS.get("scan") or {}).get("hour")==h)
             if CAS_ENABLED:
                 pass
             with live_http():
@@ -36869,13 +37089,19 @@ def smc_arm(late=False):
     bh1 = _zm_closed("BTC_USDT", "1h", 3600, 1000, t_hour)
     bd1 = _zm_closed("BTC_USDT", "1d", 86400, 3000, t_hour)
     rule = m.get("rule") or {}
-    armed, coins, cands, best = [], 0, 0, []
-    for sym in _research_syms(RESEARCH_COINS_127, mode="smc"):   # v0.99.730 — on Binance all the tested coins
+    armed,coins,cands,best,missed=[],0,0,[],[]
+    universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="smc")))
+    ref_ok=_scan_bar_fresh(bh1,3600,t_hour) and _scan_bar_fresh(bd1,86400,t_hour)
+    if not ref_ok:missed.extend(universe)
+    for sym in (universe if ref_ok else []):   # v0.99.730 — on Binance all the tested coins
         heartbeat("smc_loop")
         try:
             h1 = _zm_closed(sym, "1h", 3600, 1000, t_hour)
             h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, t_hour)
             d1 = _zm_closed(sym, "1d", 86400, 3000, t_hour)
+            if not (_scan_bar_fresh(h1,3600,t_hour) and _scan_bar_fresh(h4,14400,t_hour) and _scan_bar_fresh(d1,86400,t_hour)):
+                missed.append(sym)
+                continue
             cs = smc_candidates(h1, h4, d1, bh1, bd1, t_hour)
             coins += 1
             if not cs:
@@ -36897,6 +37123,7 @@ def smc_arm(late=False):
                               "sl": lv - s * risk, "tp": lv + s * float(rule.get("take_r", 3.0)) * risk, "hour": t_hour, "px": px,
                               "dist": round((lv - px) / px * 100, 2)})
         except Exception as e:
+            missed.append(sym)
             log_error(f"smc levels {sym}: {e}")
     armed.sort(key=lambda a: -a["score"])
     best.sort(key=lambda x: -x[0])
@@ -36905,7 +37132,7 @@ def smc_arm(late=False):
             for sc, sym, c in best[:8]]
     with _smc_lock:
         _SMC["armed"], _SMC["armed_at"] = armed, t_hour
-        _SMC["scan"] = {"t": int(now), "coins": coins, "levels": cands, "armed": len(armed), "near": near}
+        _SMC["scan"] = {"t":int(now),"coins":coins,"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
     smc_save()
 
 
@@ -37282,13 +37509,19 @@ def htf_arm(late=False):
     rule = m.get("rule") or {}
     want = set(int(x) for x in m.get("htf_fams") or range(23))
     trig_f = 1 - float(rule.get("trig_pct", 0.1)) / 100
-    armed, coins, cands, best = [], 0, 0, []
-    for sym in _research_syms(RESEARCH_COINS_127, mode="htf"):
+    armed,coins,cands,best,missed=[],0,0,[],[]
+    universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="htf")))
+    ref_ok=_scan_bar_fresh(bh1,3600,t_hour) and _scan_bar_fresh(bd1,86400,t_hour)
+    if not ref_ok:missed.extend(universe)
+    for sym in (universe if ref_ok else []):
         heartbeat("htf_loop")
         try:
             h1 = _zm_closed(sym, "1h", 3600, 1000, t_hour)
             h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, t_hour)
             d1 = _zm_closed(sym, "1d", 86400, 3000, t_hour)
+            if not (_scan_bar_fresh(h1,3600,t_hour) and _scan_bar_fresh(h4,14400,t_hour) and _scan_bar_fresh(d1,86400,t_hour)):
+                missed.append(sym)
+                continue
             cs = smc_candidates(h1, h4, d1, bh1, bd1, t_hour, want=want)
             coins += 1
             if not cs:
@@ -37313,13 +37546,14 @@ def htf_arm(late=False):
                               "datr": round(c["datr"], 4), "sl": lv - risk, "tp": lv + float(rule.get("take_r", 3.0)) * risk, "hour": t_hour,
                               "px": px, "dist": round((lv - px) / px * 100, 2)})
         except Exception as e:
+            missed.append(sym)
             log_error(f"htf levels {sym}: {e}")
     armed.sort(key=lambda a: a["dist"], reverse=True)   # the nearest first
     best.sort(key=lambda x: -x[0])
     near = [{"symbol": sym, "fam": c["fam"], "pct": round(100 * x)} for x, sym, c in best[:8]]
     with _htf_lock:
         _HTF["armed"], _HTF["armed_at"] = armed, t_hour
-        _HTF["scan"] = {"t": int(now), "coins": coins, "levels": cands, "armed": len(armed), "near": near}
+        _HTF["scan"] = {"t":int(now),"coins":coins,"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
     htf_save()
 
 
@@ -38054,12 +38288,14 @@ def cfl_scan(t_close):
     thr_eff = thr2 if drought and thr is not None and thr2 < thr else thr
     thr_set = set(m.get("thr_coins") or m.get("coins") or [])
     btc1 = cfl_klines("BTCUSDT", "1h", CFL_W1 + 10); btcd = cfl_klines("BTCUSDT", "1d", CFL_WD + 2)
-    cands, coins, evn, errs = [], 0, 0, 0
-    for bsym in m.get("coins") or []:
+    universe=list(dict.fromkeys(m.get("coins") or []))
+    cands,coins,evn,errs,missed=[],0,0,0,[]
+    for bsym in universe:
         heartbeat("cfl_loop")
         try:
             h4 = cfl_klines(bsym, "4h", CFL_W4 + 1); d1 = cfl_klines(bsym, "1d", CFL_WD + 2)
-            if not h4[0] or not d1[0]:
+            if not h4[0] or not d1[0] or h4[0][-1]+14400<t_close or d1[0][-1]+86400<t_close:
+                missed.append(bsym)
                 continue
             with _cfl_lock:
                 first = _CFL["first"].get(bsym)
@@ -38087,7 +38323,8 @@ def cfl_scan(t_close):
                     cands.append({"bsym": bsym, "fam": CFL_FAMS[fam], "S": s, "score": round(sc, 4), "datr": round(f[2], 4), "fill": fill, "live": live})
             time.sleep(0.8)
         except Exception as e:
-            errs += 1
+            missed.append(bsym)
+            errs+=1
             if errs <= 3:
                 log_error(f"cfl {bsym}: {e}")
     cands.sort(key=lambda c: -c["score"])
@@ -38100,7 +38337,7 @@ def cfl_scan(t_close):
     with _cfl_lock:
         _CFL["scan"] = {"t": int(time.time()), "bar": t_close, "coins": coins, "events": evn, "thr": round(thr, 4) if thr is not None else None,
                         "thr2": round(thr2, 4) if thr2 is not None else None, "drought": bool(drought),
-                        "cands": len(cands), "opened": opened, "errs": errs,
+                        "cands":len(cands),"opened":opened,"errs":errs,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,
                         "near": [{"symbol": _bn_gate_sym(c["bsym"])[0], "fam": c["fam"], "side": -c["S"], "score": c["score"]} for c in cands[:8]]}
         _CFL["last_bar"] = t_close
         cut = str(int(t_close // 86400) - 220)
@@ -38502,14 +38739,18 @@ def rbs_scan(t_close):
         return
     bi = rbs_ind(*bk[1:])
     B = {"T": bk[0], "C": bk[4], "e200": bi["e200"], "atr": bi["atr"]}
-    cands, near, coins, evn, errs = [], [], 0, 0, 0
-    for bsym in m.get("coins") or []:
+    universe=list(dict.fromkeys(m.get("coins") or []))
+    previous=_RBS.get("scan") or {}
+    work,partial=_scan_work(previous,t_close,"bar",universe)
+    cands,near,coins,evn,errs,missed=[],[],0,0,0,[]
+    for bsym in work:
         heartbeat("rbs_loop")
         try:
             k = cfl_klines(bsym, "4h", RBS_W4 + 1)
             fill = next((o for t, o in zip(k[0], k[1]) if t == t_close), None)   # the next bar's open, if it has started
             T, O, H, L, C, V = _rbs_closed(k, t_close)
-            if len(T) < 300 or T[-1] + 14400 != t_close:
+            if len(T)<300 or T[-1]+14400!=t_close or any(b-a!=14400 for a,b in zip(T,T[1:])):
+                missed.append(bsym)
                 continue
             coins += 1
             ind = rbs_ind(O, H, L, C, V); i = len(C) - 1
@@ -38528,7 +38769,8 @@ def rbs_scan(t_close):
                     cands.append(best)
             time.sleep(0.5)
         except Exception as e:
-            errs += 1
+            missed.append(bsym)
+            errs+=1
             if errs <= 3:
                 log_error(f"rbs {bsym}: {e}")
     cands.sort(key=lambda c: -c["score"]); near.sort(key=lambda c: -c["score"])
@@ -38536,7 +38778,9 @@ def rbs_scan(t_close):
     with _rbs_lock:
         _RBS["scan"] = {"t": int(time.time()), "bar": t_close, "coins": coins, "events": evn, "thr": thr, "cands": len(cands), "opened": opened, "errs": errs,
                         "near": [{"symbol": _bn_gate_sym(c["bsym"])[0], "side": c["side"], "N": c["N"], "score": c["score"]} for c in near[:8]]}
-        _RBS["last_bar"] = t_close
+        _RBS["scan"]=_scan_merge(previous,_RBS["scan"],partial,missed,universe,("coins","events","cands","opened"))
+        if _RBS["scan"]["complete"]:
+            _RBS["last_bar"]=t_close
     rbs_save()
 
 
@@ -38622,14 +38866,16 @@ def rbs_loop():
         rbs_model()
     except Exception as e:
         log_error(f"rbs_loop model: {e}")
-    last_settle = None
+    last_settle=None
+    scan_try=0
     while True:
         heartbeat("rbs_loop")
         try:
             if RBS_ENABLED:
                 now = time.time()
                 b = int(now // 14400 * 14400)
-                if b != _RBS.get("last_bar") and now - b >= RBS_DELAY:
+                if b!=_RBS.get("last_bar") and now-b>=RBS_DELAY and now-scan_try>=120 and _scan_due(_RBS.get("scan"),b,"bar",now):
+                    scan_try=now
                     rbs_scan(b)
                 h = int(now // 3600 * 3600)
                 if h != last_settle and now - h >= 90:
@@ -38943,8 +39189,15 @@ _bnf_price_cache = {"at": 0.0, "data": {}}
 
 def _bnf_prices_fetch():
     try:
-        out = {x["symbol"]: float(x["price"]) for x in bnf_req("GET", "/fapi/v1/ticker/price", signed=False) or []}
-        return out if all(math.isfinite(v) and v > 0 for v in out.values()) else {}
+        out={}
+        rows=bnf_req("GET","/fapi/v1/ticker/price",signed=False)
+        if not isinstance(rows,list):return out
+        for row in rows:
+            try:
+                sym,v=row["symbol"],float(row["price"])
+                if sym and math.isfinite(v) and v>0:out[sym]=v
+            except (TypeError,ValueError,KeyError,OverflowError):continue
+        return out
     except Exception as e:
         log_error(f"binance prices: {e}")
         return {}
@@ -39478,6 +39731,10 @@ def dlm_load():
                         o.pop("cu_retry_t", None)
     except Exception as e:
         log_error(f"dlm state load: {e}")
+    # The independent boost tally may remember an auto-stop even if settings
+    # were restored from an older snapshot. Loading never resets that marker.
+    if DLM_BOOST and _boost_blocked():
+        globals()["DLM_BOOST"] = False
     _DLM["loaded"] = True
 
 
@@ -41897,10 +42154,22 @@ def _msk_day(t):
     return time.strftime("%Y-%m-%d", time.gmtime(int(t) + MSK))
 
 
+def _boost_blocked():
+    b = _boost_st()
+    if b.get("off"):
+        return True
+    try:
+        loss = float(b.get("base") or 0) - float(b.get("net") or 0)
+        cap = float(DLM_BOOST_CAP) * float(DLM_BOOST_USD)
+        return not (math.isfinite(loss) and math.isfinite(cap)) or (cap > 0 and loss >= cap - 1e-9)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 def dlm_boost_open(now=None):
     """may the next ⚡ limit be the day's «разгон»: on, a stake, under the losses' limit, no «разгон» trade today, none armed"""
     now = now or time.time()
-    if not (DLM_BOOST and DLM_BOOST_USD > 0):
+    if not (_DLM.get("loaded") and DLM_BOOST and DLM_BOOST_USD > 0) or _boost_blocked():
         return False
     b = _boost_st()
     if b.get("day") == _msk_day(now):
@@ -41997,7 +42266,7 @@ def dlm_boost_status(now=None):
         legacy = sum(bool(r.get("boost_done") and not r.get("boost_verified")) for r in closed)
     return {"pending_accounting":pending, "legacy_accounting":legacy, "ledger_note":
                 "Исторические итоги сохранены; не все итоги до проверки исполнений подтверждены." if legacy else None,
-            "on": DLM_BOOST, "stake": DLM_BOOST_USD, "cap": DLM_BOOST_CAP, "today": b.get("day") == _msk_day(now), "n": int(b.get("n") or 0),
+            "on": DLM_BOOST and _DLM.get("loaded", False) and not _boost_blocked(), "stake": DLM_BOOST_USD, "cap": DLM_BOOST_CAP, "today": b.get("day") == _msk_day(now), "n": int(b.get("n") or 0),
             "wins": int(b.get("wins") or 0), "losses": int(b.get("losses") or 0), "net": float(b.get("net") or 0),
             "left": round(DLM_BOOST_CAP * DLM_BOOST_USD - (float(b.get("base") or 0) - float(b.get("net") or 0)), 2) if DLM_BOOST_USD else None,
             "off": b.get("off"), "last": (b.get("last") or [])[-5:]}
@@ -43763,36 +44032,72 @@ def _tg_positions_raw():
         return _tg_pos_list(bnf_req("GET", "/fapi/v2/positionRisk", timeout=8))
 
 
-def _tg_known_positions():
-    """Only bot records with a concrete Binance symbol and side; no inferred
-    ownership from coin names, no balances or private keys in output."""
-    pairs = set()
-    def add(symbol, side):
-        if not isinstance(symbol,str) or not symbol:
+def _tg_owned_match(p, claims):
+    """Do not attribute a position from a waiting or unfilled order, or from an ambiguous symbol alone."""
+    matching=[]
+    for qty,entry,tick,ps in claims.get((p["symbol"],p["side"]),[]):
+        if qty>0 and entry>0 and p["entry"]>0 and qty+max(1e-9,qty*1e-8)>=p["qty"] and (ps is None or ps==p["ps"]):
+            if abs(entry-p["entry"])<=max(2*tick,abs(entry)*1e-6):
+                matching.append((qty,entry,tick,ps))
+    return len(matching)==1
+
+
+def _tg_known_positions(orders=()):
+    """Only confirmed filled records with matching venue, side, quantity and price can claim a position."""
+    out={}
+    seen=set()
+    open_ids={(x.get("symbol"),str(x.get("orderId") or "")):x for x in orders}
+    def add(r, side, qty, entry, identity=None):
+        symbol=r.get("bsym")
+        if not symbol or side not in (1,-1,"LONG","SHORT","long","short"):
             return
-        if side in (1,"LONG","long"):
-            pairs.add((symbol,"LONG"))
-        elif side in (-1,"SHORT","short"):
-            pairs.add((symbol,"SHORT"))
+        sd="LONG" if side in (1,"LONG","long") else "SHORT"
+        key=(symbol,sd)
+        ps=("LONG" if sd=="LONG" else "SHORT") if r.get("dual") else ("BOTH" if r.get("dual") is not None else None)
+        try:
+            qty,entry,tick=float(qty or 0),float(entry or 0),float(r.get("tick") or 0)
+            if not all(math.isfinite(v) and v>=0 for v in (qty,entry,tick)) or not qty or not entry:
+                return
+        except (ValueError,TypeError):
+            return
+        ident=(key,str(identity)) if identity else None
+        if ident and ident in seen:
+            return
+        if ident:seen.add(ident)
+        out.setdefault(key,[]).append((qty,entry,tick,ps))
+    def entry_order(r):
+        oid=str(r.get("id") or "")
+        return open_ids.get((r.get("bsym"),oid)) if oid else None
     with _bno_lock:
         for rec in (_BNO.get("pos") or {}).values():
-            add(rec.get("bsym"),rec.get("side"))
+            # pending qty is requested qty until a real entry reply sets entry_id.
+            if not rec.get("pending") or rec.get("entry_id"):
+                add(rec,rec.get("side"),rec.get("qty"),rec.get("entry"),rec.get("entry_id"))
     with _dlm_lock:
         for tr in _DLM.get("trades") or []:
             r=tr.get("real")
             if tr.get("status")=="OPEN" and isinstance(r,dict) and r.get("ex")=="binance":
-                add(r.get("bsym"),tr.get("side") or tr.get("direction"))
+                add(r,tr.get("side") or tr.get("direction"),r.get("filled"),
+                    float(tr.get("entry") or 0)*float(r.get("scl") or 1),r.get("order"))
         for o in _DLM.get("orders") or []:
             r=o.get("real")
             if o.get("status")=="OPEN" and isinstance(r,dict) and r.get("ex")=="binance":
-                add(r.get("bsym"),o.get("side"))
+                x=entry_order(r)
+                if x and x.get("side")==("BUY" if o.get("side")==1 else "SELL"):
+                    add(r,o.get("side"),x.get("executedQty"),x.get("avgPrice"),r.get("id"))
     with _zones_lock:
         for z in ZONES.get("zones") or []:
             tr=z.get("trade") or {}
             r=tr.get("real")
             if isinstance(r,dict) and r.get("ex")=="binance" and not r.get("done"):
-                add(r.get("bsym"),tr.get("direction") or z.get("side"))
-    return pairs
+                legs=r.get("legs") or []
+                filled=sum(float(l.get("filled") or 0) for l in legs)
+                ident="|".join(str(l.get("id") or l.get("cid") or "") for l in legs)
+                entry=r.get("avg_px")
+                if not entry and len(legs)==1 and filled>0:
+                    entry=legs[0].get("avg_px")
+                add(r,tr.get("direction") or z.get("side"),filled,entry,ident or None)
+    return out
 
 
 def _tg_bool(v):
@@ -43867,7 +44172,6 @@ def _tg_stop_coverage(p, orders, algos):
 def _tg_snapshot():
     """Two position reads around regular/algo orders. Only unchanged positions
     can be judged; incomplete network responses never create an absence alert."""
-    known=_tg_known_positions()
     first=_tg_positions_raw()
     if first:
         orders=_tg_order_rows(bnf_req("GET","/fapi/v1/openOrders",timeout=8))
@@ -43875,14 +44179,17 @@ def _tg_snapshot():
     else:
         orders,algos=[],[]
     second=_tg_positions_raw()
+    known=_tg_known_positions(orders)
     all_keys=set(first)|set(second)
     stable={k:p for k,p in second.items() if first.get(k)==p}
     checked={}
     uncertain=set()
     untracked=0
     for k,p in stable.items():
-        if (p["symbol"],p["side"]) in known:
+        if _tg_owned_match(p,known):
             checked[k]=_tg_stop_coverage(p,orders,algos)
+        elif (p["symbol"],p["side"]) in known:
+            uncertain.add(k)
         else:
             untracked+=1
     for k in all_keys-set(stable):
@@ -45159,13 +45466,17 @@ def rbx_scan_once(chart):
     sec = cfg["hrs"] * 3600
     now = time.time()
     t_bar = int(now // sec * sec)
-    cands, watch, coins = [], [], 0
-    venue = _rbx_venue()
-    for sym in (RBX_COINS or _own_top_syms(RBX_TOP)):   # v0.99.672 — the research's coins
+    cands,watch,coins,missed=[],[],0,[]
+    venue=_rbx_venue()
+    universe=list(dict.fromkeys(RBX_COINS or _own_top_syms(RBX_TOP)))
+    previous=(_RBX.get("scan") or {}).get(chart) or {}
+    work,partial=_scan_work(previous,t_bar,"bar",universe)
+    for sym in work:   # v0.99.672 — the research's coins
         heartbeat("rbx_loop")
         try:
             bars = rbx_bars(sym, chart, now, venue=venue)
-            if not bars or bars[-1]["time"] + sec != t_bar:
+            if not bars or bars[-1]["time"]+sec!=t_bar:
+                missed.append(sym)
                 continue
             coins += 1
             s, info = rbx_state(bars, cfg)
@@ -45177,6 +45488,7 @@ def rbx_scan_once(chart):
                 watch.append({"symbol": sym, "chart": chart, "side": 1 if up else -1, "rg": info["rg"],
                               "dist": round((lvl - info["close"]) / info["close"] * 100, 2)})
         except Exception as e:
+            missed.append(sym)
             log_error(f"rbx scan {chart} {sym}: {e}")
     watch.sort(key=lambda w: abs(w["dist"]))
     live = _rbx_prices(venue) if cands else {}
@@ -45196,18 +45508,20 @@ def rbx_scan_once(chart):
         if any(t["symbol"] == c["symbol"] and t["side"] == c["side"] for t in opn) or \
                 sum(1 for t in opn if t["side"] == c["side"] and t.get("chart", "1d") == chart) >= cfg["cap"]:
             continue
-        rbx_open(c, chart, t_bar, live.get(c["symbol"]), venue=venue)
+        late=partial or time.time()-t_bar>=20*60
+        rbx_open(c,chart,t_bar,None if late else live.get(c["symbol"]),venue=venue,late=late)
         opened += 1
     with _rbx_lock:
         sc = dict(_RBX.get("scan") or {})
         sc[chart] = {"t": int(now), "bar": t_bar, "coins": coins, "signals": len(cands) - weak, "weak": weak, "crowd": crowd, "opened": opened}
-        sc["t"] = int(now)
+        sc[chart]=_scan_merge(previous,dict(sc[chart],t=int(time.time())),partial,missed,universe,("coins","signals","weak","crowd","opened"))
+        sc["t"]=int(time.time())
         _RBX["scan"] = sc
         _RBX["watch"] = [w for w in (_RBX.get("watch") or []) if w.get("chart", "1d") != chart] + watch[:8]
     rbx_save()
 
 
-def rbx_open(c, chart, t_bar, live_px=None, venue=None):
+def rbx_open(c, chart, t_bar, live_px=None, venue=None,late=False):
     venue = venue or _rbx_venue()
     cfg = RBX_CHARTS[chart]
     s, sym = c["side"], c["symbol"]
@@ -45222,6 +45536,9 @@ def rbx_open(c, chart, t_bar, live_px=None, venue=None):
           "lvl": c["hh"] if s > 0 else c["ll"], "fail_k": RBX_FAIL_K, "status": "PENDING" if RBX_LIM_ATR else "OPEN",
           "lim_atr": RBX_LIM_ATR, "wait": RBX_LIM_WAIT, "lv": px - s * RBX_LIM_ATR * c["atr"], "result": None, "r": None, "exit": None, "t_out": None, "real": False,
           "rv": RBX_RULE_VER, "signal_ex": venue}
+    if late:
+        tr.update(rt=True,late=True,autotrade={"status":"SKIPPED","detail":"Запоздалый или повторный скан — только виртуальный учёт"})
+        live_px=None
     with _rbx_lock:
         if any(t["id"] == tr["id"] for t in _RBX["trades"]):
             return
@@ -45636,8 +45953,7 @@ def rbx_watch_tick():
 def rbx_loop():
     time.sleep(200)
     rbx_load()
-    last = (_RBX.get("scan") or {}).get("t")
-    last_bar = int(last // 43200 * 43200) if last else None
+    scan_try={}
     settle_bar = None  # never infer settlement completion from scan timestamp on restart
     while True:
         heartbeat("rbx_loop")
@@ -45651,12 +45967,12 @@ def rbx_loop():
                 if (b != settle_bar or recheck) and now - b >= 120:
                     if rbx_settle(now):
                         settle_bar = b
-                if b != last_bar and now - b >= 120:
-                    if RBX_ENABLED and now - b < 6 * 3600:
-                        if b % 86400 == 0:
-                            rbx_scan_once("1d")
-                        rbx_scan_once("12h")
-                    last_bar = b
+                if RBX_ENABLED and 120<=now-b<6*3600:
+                    for chart in (("1d","12h") if b%86400==0 else ("12h",)):
+                        previous=(_RBX.get("scan") or {}).get(chart)
+                        if now-float(scan_try.get(chart) or 0)>=120 and _scan_due(previous,b,"bar",now):
+                            scan_try[chart]=now
+                            rbx_scan_once(chart)
                 if RBX_ENABLED and AUTOTRADE_ENABLED_RBX:
                     rbx_watch_tick()
                 if has_real:
@@ -46402,6 +46718,21 @@ class _ZonesStatusPayload:
         return json.dumps(value, cls=getattr(app, "json_encoder", json.JSONEncoder),
                           sort_keys=True, allow_nan=False)
 
+    @staticmethod
+    def valid_row(key, row):
+        if not isinstance(row, dict):
+            return False
+        if key == "zones":
+            levels = row.get("levels")
+            if not isinstance(levels, list):
+                return False
+            # Old JSON rows can contain numeric strings; keep any finite level.
+            try:
+                return all(not isinstance(x, bool) and math.isfinite(float(x)) for x in levels)
+            except (TypeError, ValueError, OverflowError):
+                return False
+        return True
+
     def add(self, key, getter, rows=False):
         try:
             value = getter()
@@ -46410,7 +46741,7 @@ class _ZonesStatusPayload:
             self.parts[key] = "null"
             return
         try:
-            if rows and isinstance(value, list) and any(not isinstance(row, dict) for row in value):
+            if rows and isinstance(value, list) and any(not self.valid_row(key, row) for row in value):
                 raise ValueError('invalid zones row')
             self.parts[key] = self.dumps(value)
         except Exception as exc:
@@ -46420,7 +46751,7 @@ class _ZonesStatusPayload:
                 valid = []
                 for row in value:
                     try:
-                        if not isinstance(row, dict):
+                        if not self.valid_row(key, row):
                             raise ValueError('invalid zones row')
                         valid.append(self.dumps(row))
                     except Exception:
@@ -46468,6 +46799,8 @@ def _zones_status_act(zones):
                       "virt_open": sum(1 for t in live if t["status"] == "OPEN" and not t.get("real")),
                       "no_auto": sum(1 for t in live if t.get("no_auto")),
                       "finder": len(finder)}
+    idle = _ZMON.get("idle_t") or 0.
+    act["monitor_idle"] = bool(idle and time.time()-idle<600)
     act["monitor_age"] = round(time.time() - mon_ok) if mon_ok else None
     act["now"] = time.time()
     return act
@@ -48469,7 +48802,8 @@ def api_reset_risk_autotune():
 
 @app.route("/api/settings", methods=["GET"])
 def api_get_settings():
-    return jsonify(get_settings())
+    with _SETTINGS_REQUEST_LOCK:
+        return jsonify(dict(get_settings(), settings_persisted=_SETTINGS_IO["persisted"]))
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -48477,9 +48811,16 @@ def api_post_settings():
     try:
         body = request.get_json(force=True, silent=True) or {}
         updates = {k: v for k, v in body.items() if k in SETTINGS_KEYS}
-        apply_settings(updates)
-        save_settings()
-        return jsonify({"ok": True, "settings": get_settings()})
+        with _SETTINGS_REQUEST_LOCK:
+            apply_settings(updates)
+            persisted = save_settings()
+            result = {"ok": persisted, "applied": True, "persisted": persisted, "settings": get_settings()}
+        if not persisted:
+            # Keep the operator's current choice, especially disabling real trading.
+            # Do not report it as durable or silently undo a safety toggle.
+            result["warning"] = _SETTINGS_NOT_SAVED
+            return jsonify(result), 503
+        return jsonify(result)
     except Exception as e:
         log_error(f"api_post_settings: {e}")
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -48645,7 +48986,21 @@ def api_positions_summary():
             ok_any = True
         except Exception as e:
             errors.append(f"{account_label(acc)}: {e}")
-    data = {"ok": ok_any, "open": total, "by_account": by_acc, "errors": errors[:3], "checked_at": now}
+    if BINANCE_API_KEY and BINANCE_API_SECRET:
+        try:
+            with live_http():
+                positions = bnf_positions()
+            # The current Binance helper returns one list per symbol (hedge sides separate).
+            if not isinstance(positions, dict):
+                raise ValueError("неполный ответ Binance")
+            n = sum(1 for sides in positions.values() for p in sides if float(p["amt"]) != 0)
+            by_acc["Binance"] = n
+            total += n
+            ok_any = True
+        except Exception as e:
+            errors.append(f"Binance: {e}")
+    data = {"ok": ok_any, "complete": ok_any and not errors, "open": total,
+            "by_account": by_acc, "errors": errors[:3], "checked_at": now}
     _POS_SUMMARY_CACHE.update(at=now, data=data)
     return jsonify(data)
 
@@ -48751,6 +49106,43 @@ def api_autotrade_retry():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
+def _entry_mode_status():
+    """Configuration/credentials only; never claims that orders actually exist."""
+    switches = {"neuro": (NEURO_ENABLED, AUTOTRADE_ENABLED_NEURO), "snr": (SNR_ENABLED, AUTOTRADE_ENABLED_SNR),
+                "prv": (PRV_ENABLED, AUTOTRADE_ENABLED_PRV), "zones": (True, AUTOTRADE_ENABLED_ZONES),
+                "zones_approach": (True, AUTOTRADE_ENABLED_ZONES_APPROACH), "emw": (EMW_ENABLED, AUTOTRADE_ENABLED_EMW),
+                "cas": (CAS_ENABLED, AUTOTRADE_ENABLED_CAS), "rbx": (RBX_ENABLED, AUTOTRADE_ENABLED_RBX),
+                "smc": (SMC_ENABLED, AUTOTRADE_ENABLED_SMC), "htf": (HTF_ENABLED, AUTOTRADE_ENABLED_HTF),
+                "cfl": (CFL_ENABLED, AUTOTRADE_ENABLED_CFL), "dlm": (DLM_ENABLED, AUTOTRADE_ENABLED_DLM),
+                "zones_zm": (ZM_ENABLED, AUTOTRADE_ENABLED_ZONES_ZM)}
+    with _hdg_lock:
+        hc = dict(_HDG["cfg"])
+    switches["hdg"] = (True, hc.get("on"))
+    configured = {m: bool(on and auto) for m, (on, auto) in switches.items()}
+    bn_keys = bool(BINANCE_API_KEY and BINANCE_API_SECRET)
+    def gate_keys(m):
+        c = MODULE_CREDENTIALS.get(m)
+        if c:
+            return bool(c.get("api_key") and c.get("api_secret"))
+        return bool(GATE_API_KEY and GATE_API_SECRET)
+    def ready(m):
+        if not configured[m] or AUTOTRADE_DRY_RUN:
+            return False
+        if m == "hdg":
+            dst, src = hc.get("dst"), hc.get("src")
+            ids = {"default", *MODULE_ACCOUNT_MODES}
+            return bool(dst in ids and src in ids and dst != src and gate_keys(dst) and gate_keys(src))
+        if m == "zones_zm":
+            return bn_keys and BINANCE_MIGRATED_LIVE
+        if m == "dlm":
+            return bn_keys if DLM_BINANCE else gate_keys("dlm")
+        m = "zones" if m == "zones_approach" else m
+        if bn_routed(m):
+            return bn_keys and (m not in BN_MIGRATED_MODES or BINANCE_MIGRATED_LIVE)
+        return gate_keys(m)
+    return configured, {m: bool(ready(m)) for m in configured}
+
+
 @app.route("/api/autotrade/status")
 def api_autotrade_status():
     with state_lock:
@@ -48759,9 +49151,13 @@ def api_autotrade_status():
     dry_run_n = sum(1 for e in log if e["status"] == "DRY_RUN")
     skipped = sum(1 for e in log if e["status"] == "SKIPPED")
     errors = sum(1 for e in log if e["status"] == "ERROR")
+    configured, ready = _entry_mode_status()
     return jsonify({
         "dry_run": AUTOTRADE_DRY_RUN,
         "gate_api_configured": bool(GATE_API_KEY and GATE_API_SECRET),
+        "binance_api_configured": bool(BINANCE_API_KEY and BINANCE_API_SECRET),
+        "entry_modes": configured, "entry_ready": ready,
+        "dlm_management_readonly": bool(AUTOTRADE_DRY_RUN),
         "total": len(log), "opened": opened, "dry_run_count": dry_run_n,
         "skipped": skipped, "errors": errors,
         "enabled": {m: globals().get(f"AUTOTRADE_ENABLED_{m.upper()}", False) for m in MODULE_ACCOUNT_MODES},   # v0.99.408 — the live modules (was the long-removed Bounce/Scalp/FT5/Mirror)
@@ -49485,6 +49881,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     <button id="settingsCloseBtn">Закрыть</button>
   </div>
   <div id="settingsBody">
+    <div id="settingsSaveState" class="warnTxt" role="status" hidden></div>
     <div id="settingsSearchWrap">
       <input type="text" id="settingsSearch" placeholder="Поиск по настройкам…">
     </div>
@@ -50431,6 +50828,16 @@ function _stripUsdt(root) {
 // v0.99.804 — UI reads only. One job per panel, bounded GETs, no stale writes
 // after a tab/saver/visibility/modal transition; no trading request is affected.
 const _uiPoll = Symbol('periodic');
+// The scan summary covers only confirmed fresh data. Older API versions do
+// not report completeness; don't turn a missing field into a false warning.
+function _scanCoverageHtml(sc) {
+  if (!sc || sc.complete !== false) return '';
+  const count = Number.isSafeInteger(sc.coins) && sc.coins >= 0 ? sc.coins : null;
+  const total = Number.isSafeInteger(sc.expected) && sc.expected >= 0 ? sc.expected : null;
+  const covered = count !== null && total !== null ? `: проверено ${count} из ${total}` : '';
+  return `<div class="zbanner warn">Неполный скан${covered}. По непроверенным монетам наличие сигналов неизвестно.</div>`;
+}
+
 const _uiJobs = new Map(), _btTradesInflight = new Map();
 let _uiEpoch = 0, _uiTabEpoch = 0, _uiScreenSaver = false, _uiAllJob = null;
 function _uiCanRefresh() {
@@ -51572,7 +51979,7 @@ async function _refreshNeuro(_ctx) {   // v0.99.619 — Neuro v3: the model, the
   const sc = d.scan, near = d.near || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.pct}%</span></span>`;
-  h += card('🔎 Последний час', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
+  h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
     <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
@@ -52050,8 +52457,8 @@ function zonePostBlocks(list) {
   }
   const btn = 'background:var(--ctl);border:none;color:var(--tx);padding:3px 8px;border-radius:var(--r-xs);';
   return [...groups.values()].sort((a, b) => (b[0].post_time || 0) - (a[0].post_time || 0)).map(g => {
-    const z0 = g[0], coin = ((window._zPostSym && z0.post_id && window._zPostSym[z0.post_id]) || z0.symbol || '?').replace('_USDT', '');   // v0.99.540 — the post's coin
-    g.sort((a, b) => (a.side === b.side ? 0 : a.side === 'short' ? -1 : 1) || (b.levels[0] || 0) - (a.levels[0] || 0));
+    const z0 = g[0], coin = String((window._zPostSym && z0.post_id && window._zPostSym[z0.post_id]) || z0.symbol || '?').replace('_USDT', '');   // v0.99.540 — the post's coin
+    g.sort((a, b) => (a.side === b.side ? 0 : a.side === 'short' ? -1 : 1) || (b.levels?.[0] || 0) - (a.levels?.[0] || 0));
     const inTrade = g.some(z => z.status === 'in_trade');
     return `<div class="fx-zpost ${fxNew('zpost:' + (z0.post_id || z0.id))}${inTrade ? ' fx-intrade' : ''}" style="margin-bottom:10px;padding:10px;background:var(--card);border-radius:var(--r-lg);border:1px solid var(--line);">
       <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">
@@ -52063,7 +52470,9 @@ function zonePostBlocks(list) {
           <button onclick="zonesDelPost('${z0.post_id}')" title="удалить пост и все его зоны" style="background:var(--neg-bg);border:none;color:var(--neg);padding:3px 8px;border-radius:var(--r-xs);">🗑</button>` : ''}
         </div>
       </div>
-      ${g.map(zoneRowHtml).join('')}
+      ${g.map(z => { try { return zoneRowHtml(z); }
+        catch (e) { console.error('zone row render', e); return '<div class="warnTxt">Повреждена запись зоны. Остальные строки доступны.</div>'; }
+      }).join('')}
     </div>`;
   }).join('');
 }
@@ -52076,10 +52485,11 @@ function zStatusHtml(d) {
   const out = [];
   const m = a.monitor || {};
   const mAge = m.t ? now - m.t : null;
-  if (mAge == null) out.push(row('⏳', 'мониторинг зон запускается…'));
+  if (a.monitor_idle === true) out.push(row('🟢', 'бот работает · нет активных зон для сопровождения'));
+  else if (mAge == null) out.push(row('⏳', 'мониторинг зон запускается…'));
   else if (m.ok === false) out.push(row('🔴', `<span class="loss">мониторинг: ошибка</span> — ${m.error || ''} (повторяю каждые 20 с)`));
   else if (mAge > 120) out.push(row('🔴', `<span class="loss">мониторинг молчит ${ago(m.t)}</span> — ${a.stuck || 'бот завис или выключен'}`));
-  else out.push(row('🟢', `бот работает · проверка цен ${ago(m.t)}`));
+  else out.push(row('🟢', `бот работает · цикл мониторинга ${ago(m.t)}`));
   const b = a.boot;
   if (b) out.push(row('🔁', `запущен ${hm(b.t)} (v${b.version}) · восстановлено с диска: активных зон ${b.zones}, лесенок ${b.ladders}${b.positions ? `, в позиции ${b.positions}` : ''}${b.real ? `, с ордерами на бирже ${b.real}` : ''}`));
   const l = a.learn || {};
@@ -52305,6 +52715,11 @@ async function _refreshZones(_ctx) {
   let d;
   try {
     const r = await _uiGet(_ctx, '/api/zones/status?view=core', true);
+    if (r.status === 503 && typeof r.data?.error === 'string' && r.data.error.trim()) {
+      _zonesRefreshError(panel, _ctx, r.data.error.trim().slice(0,500) +
+        ' Если уже были данные, они сохранены до следующего успешного обновления.');
+      return;
+    }
     if (r.status < 200 || r.status >= 300 || !r.data || !Array.isArray(r.data.zones))
       throw new Error('Invalid zones status');
     d = r.data;
@@ -52773,6 +53188,7 @@ function _zmHtml(d, zmZ) {
   }
   const lv = o;
   body += `<div class="zsub" style="margin-bottom:6px;"><b>Вживую</b>${o.last_scan ? ` · скан ${dt(o.last_scan.t)}: ${o.last_scan.coins} монет, новых ${o.last_scan.new}` : ''}:</div>
+    ${_scanCoverageHtml(o.last_scan)}
     ${o.last_scan && (o.last_scan.near || []).length && !o.last_scan.new ? `<div class="dim" style="font-size:var(--fs-xs);margin-bottom:6px;">ближе всех к порогу (100% — зона берётся): ${o.last_scan.near.map(x => `<b>${(x.symbol || '').replace('_USDT', '')}</b> ${x.side === 'long' ? '↑' : '↓'} ${x.pct}%`).join(' · ')}</div>` : ''}
     <div class="ztiles z3">${tile('активных', o.active || 0, '')}${tile('отработало', o.n || 0, o.n ? `${sgR(o.avg)} · WR ${o.wr}%` : (o.per_week != null ? `~${o.per_week} зон в неделю` : ''))}${tile('итого', o.n ? sgR(o.sum) : '—', o.auto ? 'реальные сделки' : 'виртуально')}</div>
     ${act.length ? `<div style="margin-top:8px;">${zonePostBlocks(act)}</div>` : '<div class="dim" style="margin-top:6px;">активных сильных зон сейчас нет — модель ждёт хорошую</div>'}
@@ -53327,6 +53743,7 @@ function emwTakeStopTxt(b, atrPct) {   // v0.99.591 — mirrors emw_take_txt() /
   return `тейк <b>${b.tk} дн. ATR</b>${pc(b.tk)} — такой откат давали ${Math.round(b.q_take * 100)}% касаний · стоп <b>${b.sl} дн. ATR</b>${pc(b.sl)} за входом — дальше не выносило ${Math.round(b.q_stop * 100)}% откатов`;
 }
 async function emwChart(o) {
+  const ctx = _vgiBegin();
   const tfTxt = o.tf === '1M' ? 'M' : 'W';
   document.getElementById('vgiModalTitle').textContent = `${o.symbol.replace('_USDT', '')} | EMA${o.ema}(${tfTxt}) | ${o.direction || 'SHORT'}`;
   document.getElementById('vgiModalParams').textContent = 'загрузка...';
@@ -53336,7 +53753,9 @@ async function emwChart(o) {
   const q = new URLSearchParams({tf: o.tf || '1w', time: o.time || 0, exit_time: o.exit_time || 0,
     key: `${o.tf || '1w'}|${o.ema}|${(o.direction || 'SHORT') === 'SHORT' ? 'S' : 'L'}`, level: o.level || '', entry: o.entry != null ? o.entry : (o.trigger || '')});
   let d;
-  try { d = await (await fetch(`/api/emw/chart/${o.symbol}?${q}`)).json(); } catch (e) { document.getElementById('vgiModalParams').textContent = 'нет связи'; return; }
+  try { d = await _vgiRead(`/api/emw/chart/${o.symbol}?${q}`, ctx); }
+  catch (e) { if (_vgiCurrent(ctx)) document.getElementById('vgiModalParams').textContent = 'нет связи'; return; }
+  if (!_vgiCurrent(ctx)) return;
   if (d.error) { document.getElementById('vgiModalParams').textContent = d.error; return; }
   const cc = d.calc || {};
   o = Object.assign({}, o);
@@ -53766,6 +54185,7 @@ async function _refreshHdg(_ctx) {   // v0.99.628 — 🪞 hedge mirror
 
 // v0.99.637 — the backtest trades (📈 breakout, P/R) as a collapsed list, and a chart of any trade (backtest or live)
 window._btData = window._btData || {};
+window._btMeta = window._btMeta || {};
 window._btSt = window._btSt || {};
 window._btLive = window._btLive || {};
 const BT_CH = {'1d': 'день', '12h': '12ч', '1h': '1ч', '2h': '2ч', '4h': '4ч', '4h±': '4ч со сдвигом', '15m': '15м'};
@@ -53788,27 +54208,37 @@ const BT_KIND = {fail: 'ложный пробой', FAILED: 'ложный про
   TIME_EXIT: 'по времени', BREAKEVEN: 'безубыток', TIME: 'по времени'};
 const BT_KIND_SHORT = {hard: 'авар. стоп', HARD_STOP: 'авар. стоп', STOP_CLOSE: 'стоп закр.', time: 'время', TIME: 'время', TIME_EXIT: 'время', be: 'б/у', be2: 'б/у +2R', BREAKEVEN: 'б/у', fail: 'ложн. пробой', FAILED: 'ложн. пробой', trend: 'тренд', TREND_END: 'тренд'};
 function btSection(mod, title) {
-  const body = window._btData[mod] ? btListHtml(mod) : '<div class="dim">загружаю…</div>';
+  const body = btLedgerHtml(mod);
   return `<details class="zcard" data-bt-module="${mod}" ontoggle="btLoad(this, '${mod}')"><summary class="zh" style="margin:0;cursor:pointer;">📜 ${title}</summary><div id="btBox_${mod}" style="margin-top:6px;">${body}</div></details>`;
+}
+function btLedgerHtml(mod) {
+  const m = window._btMeta[mod] || {};
+  const warn = m.error ? '<div class="warnTxt">Архив сделок недоступен. Повторю позже.</div>' :
+    m.stale ? '<div class="warnTxt">Показан последний доступный архив; обновление пока не удалось.</div>' : '';
+  return warn + (Array.isArray(window._btData[mod]) ? btListHtml(mod) : (warn ? '' : '<div class="dim">загружаю…</div>'));
 }
 function btLoad(det, mod) {
   const tab = mod === 'emx' ? 'emw' : mod;
-  if (!det.open || window._btData[mod]) return Promise.resolve();
+  const meta = window._btMeta[mod] || (window._btMeta[mod] = {});
+  if (!det.open || Date.now() < (meta.next || 0)) return Promise.resolve();
   return _uiRunRefresh('bt:' + mod, tab, async _ctx => {
     try {
-      const d = await _uiGet(_ctx, '/api/bt/trades?mod=' + mod);
-      if (!d || !Array.isArray(d.trades)) throw new Error('invalid ledger');
-      window._btData[mod] = d.trades;
+      const seen = Array.isArray(window._btData[mod]) && meta.made != null ? '&made=' + encodeURIComponent(meta.made) : '';
+      const {status, data:d} = await _uiGet(_ctx, '/api/bt/trades?mod=' + mod + seen, true);
+      if (status < 200 || status >= 300 || !d || d.err ||
+          (!Array.isArray(d.trades) && !(d.unchanged === true && Array.isArray(window._btData[mod]))))
+        throw new Error('invalid ledger');
+      if (Array.isArray(d.trades)) window._btData[mod] = d.trades;
+      Object.assign(meta, {made:d.made, stale:!!d.stale, error:false, next:Date.now()+60000});
     } catch (e) {
-      if (!_uiCurrent(_ctx)) return;
-      const b = document.getElementById('btBox_' + mod);
-      if (b) b.innerHTML = '<div class="dim">нет связи</div>';
-      return;
+      // A timeout aborts the context but still belongs to this panel.
+      if (!_uiRelevant(_ctx) || _uiJobs.get('bt:' + mod)?.ctx !== _ctx) return;
+      Object.assign(meta, {error:true, next:Date.now()+15000});
     }
-    if (_uiCurrent(_ctx)) btRender(mod);
+    if (_uiRelevant(_ctx) && _uiJobs.get('bt:' + mod)?.ctx === _ctx) btRender(mod);
   }, true);
 }
-function btRender(mod) { const b = document.getElementById('btBox_' + mod); if (b) b.innerHTML = btListHtml(mod); }
+function btRender(mod) { const b = document.getElementById('btBox_' + mod); if (b) b.innerHTML = btLedgerHtml(mod); }
 function btSet(mod, k, v) { const st = window._btSt[mod] || (window._btSt[mod] = {f: 'all', n: 40}); st[k] = v; if (k === 'f') st.n = 40; btRender(mod); }
 function btListHtml(mod) {
   const all = window._btData[mod] || [];
@@ -53949,6 +54379,7 @@ function btFromPrx(t) {
   return {mod: 'prv', s: t.symbol, d: t.side, c: (t.tf || 1) + 'h', t: t.hour, e: t.entry != null ? t.entry : t.px, sl: t.sl, tp: t.tp, hs: t.hs, x: t.t_out, xp: t.exit, r: t.r, k: t.result, live: true, vnote: btVnote(t)};
 }
 async function btChart(o) {
+  const ctx = _vgiBegin();
   const coin = (o.s || '').replace('_USDT', ''), side = o.d > 0 ? 'ЛОНГ' : 'ШОРТ';
   document.getElementById('vgiModalTitle').textContent = `${coin} | ${o.mod === 'rbx' ? '📈 Пробой' : o.mod === 'rbs' ? '🚀 Пробой' : (o.mod === 'emx' ? '📐' : (o.mod === 'cas' ? '🌊 Каскад' : (o.mod === 'smc' ? '🧱 SMC' : (o.mod === 'htf' ? '📏 HTF' : (o.mod === 'cfl' ? '🔄 Классика' : (o.mod === 'dlm' ? '⚡ Лимитка' : 'P/R'))))))} ${btLabel(o)} | ${side}${o.live ? '' : ' · бэктест'}`;
   document.getElementById('vgiModalParams').textContent = 'загрузка...';
@@ -53956,7 +54387,9 @@ async function btChart(o) {
   window._vgiLast = null;
   window._emwRedraw = null;
   let d;
-  try { d = await (await fetch(`/api/btchart/${o.s}?c=${o.c}&t=${o.t}&x=${o.x || 0}&before=${o.mod === 'rbx' || o.mod === 'rbs' ? (o.n || (o.c === '12h' ? 30 : 20)) + 3 : (o.mod === 'cas' ? 90 : (o.mod === 'dlm' ? 16 : 6))}${o.mod === 'dlm' ? '&after=12' : ''}`)).json(); } catch (e) { document.getElementById('vgiModalParams').textContent = 'нет связи'; return; }
+  try { d = await _vgiRead(`/api/btchart/${o.s}?c=${o.c}&t=${o.t}&x=${o.x || 0}&before=${o.mod === 'rbx' || o.mod === 'rbs' ? (o.n || (o.c === '12h' ? 30 : 20)) + 3 : (o.mod === 'cas' ? 90 : (o.mod === 'dlm' ? 16 : 6))}${o.mod === 'dlm' ? '&after=12' : ''}`, ctx); }
+  catch (e) { if (_vgiCurrent(ctx)) document.getElementById('vgiModalParams').textContent = 'нет связи'; return; }
+  if (!_vgiCurrent(ctx)) return;
   if (d.error) { document.getElementById('vgiModalParams').textContent = d.error; return; }
   const coarse = d.c && d.c !== o.c;   // v0.99.659 — Gate has no 1h candles that old: drawn on 4h / day
   if (coarse) o = Object.assign({}, o, {c: d.c, c0: o.c});
@@ -54072,7 +54505,8 @@ async function _refreshRbx(_ctx) {   // v0.99.626 — 📈 range breakout: day +
   const w = d.watch || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;"><b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.chart === '12h' ? '12ч' : 'день'} · коридор ${a.rg} · до пробоя ${a.dist > 0 ? '+' : ''}${a.dist}%</span></span>`;
   const sc = d.scan || {};
-  h += card('👀 В сжатии сейчас', (w.length ? `<div>${w.map(chip).join('')}</div><div class="dim" style="font-size:var(--fs-xs);">монеты в узком коридоре по своему тренду; закроется свеча за границей — будет сигнал${d.auto ? ' и сделка' : ''}</div>` : '<div class="dim" style="font-size:var(--fs-sm);">сейчас подходящих сжатий нет</div>')
+  h += card('👀 В сжатии сейчас', ['1d','12h'].map(c => sc[c]?.complete === false ?
+      `<div class="zsub">${c==='1d'?'День':'12ч'}</div>` + _scanCoverageHtml(sc[c]) : '').join('') + (w.length ? `<div>${w.map(chip).join('')}</div><div class="dim" style="font-size:var(--fs-xs);">монеты в узком коридоре по своему тренду; закроется свеча за границей — будет сигнал${d.auto ? ' и сделка' : ''}</div>` : '<div class="dim" style="font-size:var(--fs-sm);">сейчас подходящих сжатий нет</div>')
     + `<div class="dim" style="font-size:var(--fs-xs);margin-top:4px;">${['1d', '12h'].map(c => sc[c] ? `${c === '1d' ? 'день' : '12ч'}: проверка ${dd(sc[c].t)}, ${sc[c].coins} монет, пробоев ${sc[c].signals}${sc[c].weak ? ` (+${sc[c].weak} слабых пропущено)` : ''}${sc[c].crowd ? `, ${sc[c].crowd} — толпа уже там` : ''}, открыто ${sc[c].opened}` : '').filter(Boolean).join(' · ')}${sc.t ? ' · ' : ''}следующая — в 03:00 и 15:00 МСК</div>`);
   const op = d.open || [];
   const row = (t, i) => `<div onclick="btLiveOpen('rbx', ${i})" style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-sm);cursor:pointer;">
@@ -54129,7 +54563,7 @@ async function _refreshCas(_ctx) {   // v0.99.653 — 🌊 EMA cascade: the mode
   const sc = d.scan, near = d.near || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.pct}%</span></span>`;
-  h += card('🔎 Последний час', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, `монет · пробоев каскада ${sc.events}`)}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
+  h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · пробоев каскада ${sc.events}`)}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
     <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
@@ -54181,7 +54615,7 @@ async function _refreshSmc(_ctx) {   // v0.99.678 — 🧱 SMC: the model on the
   const sc = d.scan, armed = d.armed || [], near = (sc && sc.near) || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${nm(a.fam)}${a.dist != null ? ' · ' + a.dist + '%' : (a.pct != null ? ' · ' + a.pct + '%' : '')}</span></span>`;
-  h += card('🔎 Этот час', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('лимиток', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
+  h += card('🔎 Этот час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('лимиток', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
     ${armed.length ? `<div class="zsub" style="margin-top:8px;">лимитки этого часа (расстояние от цены):</div><div>${armed.map(chip).join('')}</div>`
       : (near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : '')}
     <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
@@ -54234,7 +54668,7 @@ async function _refreshHtf(_ctx) {   // v0.99.732 — 📏 HTF: two models on th
   const sc = d.scan, armed = d.armed || [], near = (sc && sc.near) || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="win">↑</span> <span class="dim">${nm(a.fam)}${a.dist != null ? ' · ' + a.dist + '%' : (a.pct != null ? ' · ' + a.pct + '%' : '')}</span></span>`;
-  h += card('🔎 Этот час', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('уровней', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
+  h += card('🔎 Этот час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('уровней', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
     ${armed.length ? `<div class="zsub" style="margin-top:8px;">уровни этого часа (расстояние от цены):</div><div>${armed.map(chip).join('')}</div>`
       : (near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : '')}
     <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
@@ -54285,7 +54719,7 @@ async function _refreshRbs(_ctx) {   // v0.99.757 — 🚀 Пробой 4ч: the
   const sc = d.scan, near = (sc && sc.near) || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">коридор ${a.N} · ${a.score > 0 ? '+' : ''}${a.score}R</span></span>`;
-  h += card('🔎 Последний скан', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('пробоев', sc.events, 'на этой свече')}${tile('выше порога', sc.cands, `открыто ${sc.opened}`)}</div>
+  h += card('🔎 Последний скан', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('пробоев', sc.events, 'на этой свече')}${tile('выше порога', sc.cands, `открыто ${sc.opened}`)}</div>
     <div class="dim" style="font-size:var(--fs-xs);">порог +${sc.thr}R · свеча ${hm(sc.bar)} · ${hm(sc.t)}${sc.errs ? ` · не ответили ${sc.errs} монет` : ''} · следующий скан на закрытии 4ч-свечи (00, 04, 08… UTC)</div>
     ${near.length ? `<div class="dim" style="font-size:var(--fs-xs);margin-top:6px;">лучшие оценки пробоев этой свечи:</div><div style="margin-top:4px;">${near.map(chip).join('')}</div>` : ''}`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый скан — на закрытии ближайшей 4ч-свечи (00, 04, 08… UTC); 127 монет — несколько минут</div>`);
@@ -54337,7 +54771,7 @@ async function _refreshCfl(_ctx) {   // v0.99.739 — 🔄 Классика на
   const sc = d.scan, near = (sc && sc.near) || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">против: ${nm(a.fam)} · ${a.score}</span></span>`;
-  h += card('🔎 Последний скан', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('сигналов', sc.events, 'на этой свече')}${tile('выше порога', sc.cands, `открыто ${sc.opened}`)}</div>
+  h += card('🔎 Последний скан', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('сигналов', sc.events, 'на этой свече')}${tile('выше порога', sc.cands, `открыто ${sc.opened}`)}</div>
     <div class="dim" style="font-size:var(--fs-xs);">порог ${sc.thr != null ? sc.thr : '— (мало оценок)'} · свеча ${hm(sc.bar)} · ${hm(sc.t)}${sc.errs ? ` · не ответили ${sc.errs} монет` : ''} · следующий скан на закрытии 4ч-свечи (00, 04, 08… UTC)</div>
     ${near.length ? `<div style="margin-top:6px;">${near.map(chip).join('')}</div>` : ''}`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый скан — на закрытии ближайшей 4ч-свечи (00, 04, 08… UTC); загрузка 127 монет занимает несколько минут</div>`);
@@ -54359,9 +54793,7 @@ function btFromCfl(t) {   // v0.99.739 — a live 🔄 trade -> the chart's trad
 }
 
 async function dlmSetEx(on) {   // v0.99.684 — the exchange of the real limits
-  try {
-    await fetch('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({dlm_binance: on})});
-  } catch (e) { alert('Не удалось сохранить: ' + e); }
+  await _settingsWrite({dlm_binance: on});
   refreshDlm(true);
 }
 
@@ -54544,7 +54976,7 @@ async function _refreshPrv(_ctx) {   // v0.99.624 — Peak Reversal v2: the mode
   const sc = d.scan, near = d.near || [];
   const chip = a => `<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;margin:0 6px 6px 0;border-radius:999px;background:var(--card);border:1px solid var(--line-2);font-size:var(--fs-sm);white-space:nowrap;">
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.tf}ч · ${a.pct}%</span></span>`;
-  h += card('🔎 Последний час', sc ? `<div class="ztiles z3">${tile('проверено', sc.coins, `монет · выходов за полосу ${sc.events}`)}${tile('сигналов', sc.signals, sc.btc_skip ? `ещё ${sc.btc_skip} против BTC — пропущены` : '')}${tile('открыто', sc.opened, '')}</div>
+  h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · выходов за полосу ${sc.events}`)}${tile('сигналов', sc.signals, sc.btc_skip ? `ещё ${sc.btc_skip} против BTC — пропущены` : '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
     <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
@@ -55196,16 +55628,22 @@ function refreshAutotradeBanner(mode) {
 async function _refreshAutotradeBanner(_ctx) {
   try {
     const s = await _uiGet(_ctx, '/api/autotrade/status');
-    const anyEnabled = Object.values(s.enabled).some(v => v);
+    if (typeof s.dry_run !== 'boolean' || !s.entry_modes || !s.entry_ready) throw new Error('invalid trade mode');
+    const anyEnabled = Object.values(s.entry_modes).some(v => v);
     const el = document.getElementById('autotradeBanner');
-    if (!anyEnabled) {
+    if (s.dry_run) {
+      el.innerHTML = '<span class="pill pos" title="Новые реальные ордера не отправляются. Существующие реальные ордера и позиции могут оставаться; их сопровождение в Лимитках приостановлено.">Dry-run · без новых ордеров</span>';
+    } else if (!anyEnabled) {
       el.innerHTML = '';
-    } else if (!s.dry_run) {
-      el.innerHTML = '<span class="pill neg" title="автоторговля открывает реальные ордера на бирже"><span class="dot"></span>Реальные ордера</span>';
     } else {
-      el.innerHTML = '<span class="pill pos"><span class="dot"></span>Автоторговля: тест</span>';
+      const ready = Object.values(s.entry_ready).some(v => v);
+      el.innerHTML = ready
+        ? '<span class="pill neg" title="настроена отправка реальных ордеров; наличие ордеров не проверяется"><span class="dot"></span>Реальные ордера</span>'
+        : '<span class="pill warn" title="реальный режим настроен, но для новых входов не выполнены условия настроек или ключей">Реальный режим: входы заблокированы</span>';
     }
-  } catch(e) {}
+  } catch(e) {
+    if (_uiRelevant(_ctx)) document.getElementById('autotradeBanner').innerHTML = '<span class="pill warn">Режим торговли не проверен</span>';
+  }
 }
 
 
@@ -55309,31 +55747,37 @@ function refreshAutotrade(mode) {
   return _uiRunRefresh('Autotrade', 'autotrade', _ctx => _refreshAutotrade(_ctx), mode === _uiPoll);
 }
 async function _refreshAutotrade(_ctx) {
-  const [status, log] = await Promise.all([
-    _uiGet(_ctx, '/api/autotrade/status'),
-    _uiGet(_ctx, '/api/autotrade/log'),
-  ]);
   const panel = document.getElementById('autotradePanel');
-  const modeLabels = {bounce: 'Bounce', breakout: 'Breakout', scalp: 'Скальпинг', ft5: 'FT5', msnr: 'MSNR', mirror: 'Зеркало', lsw: 'Sweep', neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M'};
-  const enabledTxt = Object.entries(status.enabled)
-    .map(([k, v]) => `<span class="${v ? 'win' : 'dim'}">${modeLabels[k]}: ${v ? 'вкл' : 'выкл'}</span>`)
+  let status;
+  try {
+    const r = await _uiGet(_ctx, '/api/autotrade/status', true);
+    if (r.status < 200 || r.status >= 300 || !r.data || typeof r.data.dry_run !== 'boolean' || !r.data.enabled)
+      throw new Error('invalid autotrade status');
+    status = r.data;
+  } catch (e) {
+    if (_uiRelevant(_ctx) && _uiJobs.get('Autotrade')?.ctx === _ctx)
+      { panel._autoStatusHeader = null; setPanelHtml(panel, '<div class="warnTxt">Режим автоторговли не проверен. Повторю позже.</div>'); }
+    return;
+  }
+  const modeLabels = {bounce: 'Bounce', breakout: 'Breakout', scalp: 'Скальпинг', ft5: 'FT5', msnr: 'MSNR', mirror: 'Зеркало', lsw: 'Sweep', neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M', cas: 'Каскад', rbx: 'Пробой', smc: 'SMC', htf: 'HTF', cfl: 'Классика', dlm: 'Лимитки', zones: 'Зоны', zones_approach: 'Подход к зоне', zones_zm: 'Сильные зоны', hdg: 'Хедж'};
+  const enabledTxt = Object.entries(status.entry_modes || status.enabled)
+    .map(([k, v]) => `<span class="${v ? 'win' : 'dim'}">${modeLabels[k] || k}: ${v ? 'вкл' : 'выкл'}${v && !status.dry_run && status.entry_ready && !status.entry_ready[k] ? ' (новый вход заблокирован настройками/ключами)' : ''}</span>`)
     .join(' &nbsp;·&nbsp; ');
 
   let bannerHtml = '';
   if (!status.dry_run) {
     bannerHtml = `<div style="background:var(--neg-bg);border:1px solid var(--neg);border-radius:var(--r);padding:12px 14px;margin-bottom:14px;">
       <b style="color:var(--neg);">⚠️ РЕАЛЬНЫЕ ОРДЕРА ВКЛЮЧЕНЫ</b><br>
-      <span style="font-size:var(--fs);color:var(--neg);">Dry-run выключен — включённые режимы будут открывать настоящие позиции на бирже за реальные деньги.</span>
+      <span style="font-size:var(--fs);color:var(--neg);">Dry-run выключен. Новые реальные входы возможны у режимов с выполненными условиями настроек и ключей; наличие позиций нужно проверять отдельно.</span>
     </div>`;
   } else {
     bannerHtml = `<div style="background:var(--pos-bg);border:1px solid var(--pos);border-radius:var(--r);padding:10px 14px;margin-bottom:14px;">
-      <span style="color:var(--pos);font-size:var(--fs);">✓ Dry-run включён — реальные ордера не отправляются. Действующие биржевые ордера не отменяются; контролируйте их самостоятельно, сопровождение приостановлено.</span>
+      <span style="color:var(--pos);font-size:var(--fs);">✓ Dry-run включён — новые реальные ордера не отправляются. Существующие реальные заявки, позиции и защитные ордера этим не отменяются. Автоматическое сопровождение реальных сделок приостановлено. Сторож продолжает проверять защиту; контролируйте открытые позиции самостоятельно.</span>
     </div>`;
   }
 
-  const apiTxt = status.gate_api_configured
-    ? '<span class="win">ключи Gate.io сохранены</span>'
-    : '<span class="loss">ключи Gate.io не заданы — реальные ордера невозможны</span>';
+  const apiTxt = (status.gate_api_configured ? '<span class="win">ключи Gate.io сохранены</span>' : '<span class="dim">основные ключи Gate.io не заданы</span>') + ' · ' +
+    (status.binance_api_configured ? '<span class="win">ключи Binance сохранены</span>' : '<span class="dim">ключи Binance не заданы</span>');
 
   const headerHtml = `
     ${bannerHtml}
@@ -55345,6 +55789,27 @@ async function _refreshAutotrade(_ctx) {
       <span class="dim">пропущено: ${status.skipped}</span> · <span class="loss">ошибок: ${status.errors}</span>
     </div>`;
 
+  // The latest safety status is useful even if the historical log stalls.
+  if (panel._autoStatusHeader !== headerHtml) {
+    panel._autoStatusHeader = headerHtml;
+    setPanelHtml(panel, headerHtml + '<div class="dim">Обновляю журнал…</div>');
+  }
+  let log;
+  const controller = new AbortController(), parent = _ctx.controller.signal;
+  const cancel = () => controller.abort();
+  if (parent.aborted) cancel(); else parent.addEventListener('abort', cancel, {once:true});
+  try {
+    const r = await _uiReadJson('/api/autotrade/log', controller, 8000);
+    if (!_uiCurrent(_ctx)) return;
+    if (r.status < 200 || r.status >= 300 || !Array.isArray(r.data)) throw new Error('invalid autotrade log');
+    log = r.data;
+  } catch (e) {
+    if (_uiCurrent(_ctx)) setPanelHtml(panel, headerHtml + '<div class="warnTxt">Журнал временно недоступен; показан текущий режим.</div>');
+    return;
+  } finally {
+    parent.removeEventListener('abort', cancel);
+    controller.abort();
+  }
   const statusRu = {
     OPENED: 'Открыта',
     OPENED_TP_SL_FAILED: 'Открыта (стоп не встал)',
@@ -55548,6 +56013,15 @@ function refreshAll(mode) {
   _uiAllJob = job;
   job.promise = (async () => {
     const tab = _uiRefreshTab(); // visible module starts immediately, header reads in their own lane
+    // Revalidate only open shared backtest ledgers according to their own TTL.
+    tab.then(() => {
+      if (_uiCanRefresh() && job.epoch === _uiEpoch) {
+        document.querySelectorAll('details[open][data-bt-module]').forEach(det => {
+          const mod = det.dataset.btModule;
+          if ((mod === 'emx' ? 'emw' : mod) === activeTab) btLoad(det, mod);
+        });
+      }
+    }).catch(() => {});
     for (const fn of [refreshStatus, refreshOverview, refreshAutotradeBanner, refreshGlobalErrors]) {
       if (!_uiCanRefresh() || job.epoch !== _uiEpoch) break;
       await fn(_uiPoll);
@@ -55970,16 +56444,75 @@ const setValueInputs = {
   calc_workers_boost: document.getElementById('setCalcWorkersBoost'),
 };
 
-function applySettingsToInputs(s) {
+// Serialize GET/POST snapshots for this page; do not repaint a control with a
+// snapshot from before its queued edit. Inputs are re-enabled after the reply.
+let _settingsTail = Promise.resolve();
+const _settingsPending = new Map();
+const _settingsNotSaved = 'Настройки действуют сейчас, но не записаны на диск. После перезапуска могут вернуться прежние значения.';
+function _settingsQueue(work) {
+  const p = _settingsTail.then(work);
+  _settingsTail = p.catch(() => {});
+  return p;
+}
+function _settingsWarn(msg) {
+  const el = document.getElementById('settingsSaveState');
+  if (el) { el.textContent = msg || ''; el.hidden = !msg; }
+}
+function applySettingsToInputs(s, resolved = new Set()) {
+  const canApply = key => s[key] !== undefined && (!_settingsPending.has(key) || resolved.has(key));
   for (const key in setInputs) {
-    if (s[key] !== undefined) setInputs[key].checked = s[key];
+    if (canApply(key)) setInputs[key].checked = s[key];
   }
   for (const key in setValueInputs) {
-    if (s[key] !== undefined) setValueInputs[key].value = s[key];
+    if (canApply(key) && (resolved.has(key) || document.activeElement !== setValueInputs[key]))
+      setValueInputs[key].value = s[key];
   }
   document.getElementById('setTelegramSub').textContent = s.telegram_configured
-    ? 'токен найден'
+    ? (s.telegram_queue_ready === false ? '⚠️ Для надёжной очереди уведомлений нужен числовой ID чата и действительный токен бота' : 'токен найден')
     : 'токен не найден — уведомления не уйдут, даже если включено';
+  updateHeaderButtonVisibility(s);
+  syncMirrors();
+}
+async function _settingsRead(resolved) {
+  const {status, data:s} = await _uiReadJson('/api/settings', new AbortController());
+  if (status < 200 || status >= 300 || !s || typeof s.autotrade_dry_run !== 'boolean')
+    throw new Error('Не удалось прочитать настройки');
+  applySettingsToInputs(s, resolved);
+  _settingsWarn(s.settings_persisted === false ? _settingsNotSaved : '');
+}
+function _settingsWrite(updates) {
+  const keys = Object.keys(updates), token = Symbol();
+  for (const key of keys) _settingsPending.set(key, token);
+  const resolved = () => new Set(keys.filter(k => _settingsPending.get(k) === token));
+  return _settingsQueue(async () => {
+    try {
+      const ctl = new AbortController();
+      let timer;
+      let resp, r;
+      try {
+        const read = (async () => {
+          const response = await fetch('/api/settings', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(updates), signal:ctl.signal});
+          return [response, await response.json()];
+        })();
+        [resp, r] = await Promise.race([read, new Promise((_, reject) => {
+          timer = setTimeout(() => { ctl.abort(); reject(new Error('Нет подтверждения за 30 с')); }, 30000);
+        })]);
+      } finally { clearTimeout(timer); }
+      if (!r || !r.settings || (!(resp.ok && r.ok) && !(r.applied === true && r.persisted === false)))
+        throw new Error(r?.error || 'Не удалось подтвердить настройку');
+      applySettingsToInputs(r.settings, resolved());
+      const warning = r.persisted === false ? (r.warning || _settingsNotSaved) : '';
+      _settingsWarn(warning);
+      if (warning) alert(warning);
+    } catch (e) {
+      // The request may have reached the server even if we couldn't read its reply.
+      try { await _settingsRead(resolved()); }
+      catch (_) { _settingsWarn('Не удалось проверить фактические настройки.'); }
+      alert('Не удалось подтвердить сохранение настройки: ' + e);
+    } finally {
+      for (const k of resolved()) _settingsPending.delete(k);
+    }
+  });
 }
 
 async function refreshGateApiStatus() {
@@ -55992,11 +56525,10 @@ async function refreshGateApiStatus() {
 }
 
 async function loadSettings() {
-  try {
-    const s = await (await fetch('/api/settings')).json();
-    applySettingsToInputs(s);
-    updateHeaderButtonVisibility(s);
-  } catch (e) {}
+  await _settingsQueue(async () => {
+    try { await _settingsRead(); }
+    catch (e) { _settingsWarn('Не удалось проверить фактические настройки.'); }
+  });
   loadLiq(); loadModelAge(); loadWd(); loadWatch(); loadBackup(); loadReport(); loadBoost();   // v0.99.795 — loadBoost
 }
 async function loadModelAge() {   // v0.99.768 — the models' age
@@ -56016,8 +56548,10 @@ async function loadBoost() {   // v0.99.795 — «Режим разгона»: i
     if (d.on && !(d.stake > 0)) p.push('<span class="warnTxt">укажите ставку — без неё разгон не работает</span>');
     if (d.n) p.push(`ставок ${d.n}: в плюс ${d.wins}, в минус ${d.losses} · итог <b class="${d.net >= 0 ? 'win' : 'loss'}">${d.net >= 0 ? '+' : ''}${d.net.toFixed(2)}$</b>`
                     + (d.on && d.left !== null ? ` · до лимита потерь ${d.left.toFixed(2)}$` : ''));
-    if (d.legacy_accounting) p.push('Исторический итог сохранён; часть старых исполнений не проверена.');
-    if (d.pending_accounting) p.push('<span class="warnTxt">Ждёт подтверждения исполнения предыдущей ставки; новых ставок «Разгона» пока нет.</span>');
+    const pending = Number.isSafeInteger(d.pending_accounting) && d.pending_accounting > 0;
+    if (Number.isSafeInteger(d.legacy_accounting) && d.legacy_accounting > 0)
+      p.push(`<span class="warnTxt">исторический итог включает неподтверждённые расчёты: ${d.legacy_accounting}; сохранён без пересчёта</span>`);
+    if (pending) p.push(`<span class="warnTxt">закрытые ставки ждут подтверждения исполнений: ${d.pending_accounting}; пауза до проверки расчёта, новых ставок нет</span>`);
     else if (d.on && d.stake > 0) p.push(d.today ? 'сегодняшняя ставка уже сделана' : 'ждёт первой лимитки дня');
     el.innerHTML = p.join('<br>') || (d.on ? '—' : 'выключен');
   } catch (e) {}
@@ -56210,16 +56744,12 @@ function syncMirrors() {
       const o = document.getElementById(t.dataset.mirror);
       if (o && !o.disabled) { o.checked = t.checked; o.dispatchEvent(new Event('change', {bubbles: true})); }
     }
-    setTimeout(syncMirrors, 0); setTimeout(syncMirrors, 600);   // the original may be put back when the save fails
+    syncMirrors();
   });
   body.addEventListener('click', e => {   // a row's explanation: two lines, a tap opens the rest
     const sub = e.target.closest && e.target.closest('.settingRow .sub');
     if (sub && !e.target.closest('a, button, input, select')) sub.classList.toggle('open');
   });
-  if (typeof loadSettings === 'function') {
-    const _ls = loadSettings;
-    loadSettings = async function() { const r = await _ls.apply(this, arguments); syncMirrors(); return r; };
-  }
 })();
 
 document.getElementById('settingsBtn').onclick = async () => {
@@ -56234,53 +56764,17 @@ document.getElementById('settingsBtn').onclick = async () => {
 };
 document.getElementById('settingsCloseBtn').onclick = () => settingsModal.classList.remove('open');
 
-for (const key in setInputs) {
-  setInputs[key].onchange = async (e) => {
-    const input = e.target;
-    input.disabled = true;
-    try {
-      const res = await (await fetch('/api/settings', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({[key]: input.checked}),
-      })).json();
-      if (res.ok) {
-        applySettingsToInputs(res.settings);
-        updateHeaderButtonVisibility(res.settings);
-      } else {
-        alert('Не удалось сохранить настройку');
-        await loadSettings();
-      }
-    } catch (err) {
-      alert('Не удалось сохранить настройку: ' + err);
-      await loadSettings();
-    }
-    input.disabled = false;
-  };
+async function _settingsOnChange(input, key, value) {
+  input.disabled = true;
+  syncMirrors();
+  try { await _settingsWrite({[key]: value}); }
+  finally { input.disabled = false; syncMirrors(); }
 }
-
+for (const key in setInputs) {
+  setInputs[key].onchange = e => _settingsOnChange(e.target, key, e.target.checked);
+}
 for (const key in setValueInputs) {
-  setValueInputs[key].onchange = async (e) => {
-    const input = e.target;
-    input.disabled = true;
-    try {
-      const res = await (await fetch('/api/settings', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({[key]: input.value}),
-      })).json();
-      if (res.ok) {
-        applySettingsToInputs(res.settings);
-      } else {
-        alert('Не удалось сохранить настройку');
-        await loadSettings();
-      }
-    } catch (err) {
-      alert('Не удалось сохранить настройку: ' + err);
-      await loadSettings();
-    }
-    input.disabled = false;
-  };
+  setValueInputs[key].onchange = e => _settingsOnChange(e.target, key, e.target.value);
 }
 
 document.getElementById('saveGateApiBtn').onclick = async () => {
@@ -57125,7 +57619,25 @@ function drawFt5Chart(data) {
 // rather than force-reusing drawSessionChart to avoid any risk to a
 // function already working for two other modules.
 const vgiModal = document.getElementById('vgiModal');
-document.getElementById('vgiCloseBtn').onclick = () => vgiModal.classList.remove('open');
+let _vgiRequest = null;
+function _vgiCancel() {
+  if (_vgiRequest) _vgiRequest.abort();
+  _vgiRequest = null;
+  window._emwRedraw = null; window._vgiLast = null;
+}
+function _vgiBegin() {
+  _vgiCancel();
+  const canvas = document.getElementById('vgiChartCanvas');
+  if (canvas) canvas.width = canvas.width;   // clear a prior trade before new data arrives
+  return _vgiRequest = new AbortController();
+}
+function _vgiCurrent(ctx) { return _vgiRequest === ctx && vgiModal.classList.contains('open'); }
+async function _vgiRead(url, ctx) {
+  const {status, data} = await _uiReadJson(url, ctx);
+  if (status < 200 || status >= 300 || !data) throw new Error(data?.error || 'нет связи');
+  return data;
+}
+document.getElementById('vgiCloseBtn').onclick = () => { _vgiCancel(); vgiModal.classList.remove('open'); };
 
 async function openVgiChart(symbol, sigTime, endpoint, extraQuery = '') {
   // v0.99.83, per direct user request ("удалить все что связано с
@@ -57142,11 +57654,13 @@ async function openVgiChart(symbol, sigTime, endpoint, extraQuery = '') {
   // riskier touch than this removal pass needs; the underlying DOM/
   // canvas machinery works exactly the same regardless of what it's
   // called.
+  const ctx = _vgiBegin();
   document.getElementById('vgiModalTitle').textContent = symbol;
   document.getElementById('vgiModalParams').textContent = 'загрузка...';
   vgiModal.classList.add('open');
   try {
-    const data = await (await fetch(`${endpoint}/${symbol}?time=${sigTime}${extraQuery}`)).json();
+    const data = await _vgiRead(`${endpoint}/${symbol}?time=${sigTime}${extraQuery}`, ctx);
+    if (!_vgiCurrent(ctx)) return;
     if (data.error) { document.getElementById('vgiModalParams').textContent = data.error; return; }
     const resTxt = data.result ? ` · ${data.result}${data.exit_price !== null && data.exit_price !== undefined ? ' @ '+fmtNum(data.exit_price) : ''}` : ' · OPEN';
     // v0.99.103 — pattern name, MIRROR-only field (harmlessly absent
@@ -57167,7 +57681,7 @@ async function openVgiChart(symbol, sigTime, endpoint, extraQuery = '') {
       `${fmtDateTime(sigTime)}${data.tf ? ' \u00b7 \u0422\u0424 ' + data.tf : ''} \u00b7 ${data.direction} \u00b7 entry ${fmtNum(data.entry)} \u00b7 SL ${fmtNum(data.sl)} \u00b7 TP ${fmtNum(data.tp)} \u00b7 RR ${data.rr != null ? data.rr : (data.entry && data.sl && data.tp && data.entry !== data.sl ? Math.round(Math.abs(data.tp - data.entry) / Math.abs(data.entry - data.sl) * 100) / 100 : '—')}${patternTxt}${sourceTxt}${resTxt}`;
     drawVgiChart(data);
   } catch (e) {
-    document.getElementById('vgiModalParams').textContent = `ошибка загрузки: ${e}`;
+    if (_vgiCurrent(ctx)) document.getElementById('vgiModalParams').textContent = `ошибка загрузки: ${e}`;
   }
 }
 
@@ -57348,15 +57862,21 @@ function _ssTick() {
 
 // v0.99.346 — green = a REAL position is open on the exchange (main account or
 // any module sub-account), not merely an OPEN signal; re-checked every 3 min.
-let _ssPosTimer = null;
+let _ssPosTimer = null, _ssPosSeq = 0;
 async function _ssCheckOpenPositions() {
+  const seq = ++_ssPosSeq;
+  const clock = document.getElementById('screensaverClock');
   try {
-    const d = await (await fetch('/api/positions/summary')).json();
-    if (!d.ok) return;   // exchange unreachable: keep the last known colour
-    const clock = document.getElementById('screensaverClock');
-    clock.style.color = d.open > 0 ? '#00ff88' : '#ffffff';
-    clock.title = d.open > 0 ? `открытых позиций: ${d.open}` : 'открытых позиций нет';
-  } catch (e) {}
+    const {status, data:d} = await _uiReadJson('/api/positions/summary', new AbortController());
+    if (seq !== _ssPosSeq || !_ssActive) return;
+    if (status < 200 || status >= 300 || !d.ok || !Number.isFinite(d.open)) throw new Error('positions unavailable');
+    const complete = d.complete === true;
+    clock.style.color = d.open > 0 ? '#00ff88' : complete ? '#ffffff' : '#ffca68';
+    clock.title = d.open > 0 ? `подтверждено открытых позиций: ${d.open}${complete ? '' : ' (часть счетов не проверена)'}` :
+      complete ? 'открытых позиций нет' : 'не все счета проверены, наличие позиций неизвестно';
+  } catch (e) {
+    if (seq === _ssPosSeq && _ssActive) { clock.style.color = '#ffca68'; clock.title = 'позиции не проверены'; }
+  }
 }
 
 // v0.99.406 — per user: red outline around the clock while the phone is NOT

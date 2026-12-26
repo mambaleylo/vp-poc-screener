@@ -1,7 +1,7 @@
 """Offline W01/W02 regression, AST-loaded real code, fake exchange only."""
 import ast, math, pathlib, re, sys, threading, time, unittest
 P=pathlib.Path(sys.argv.pop(1)) if len(sys.argv)>1 else pathlib.Path(__file__).parents[2]/"vp_poc_screener.py"
-names={"_boost_st","_msk_day","dlm_boost_open","dlm_boost_settle","dlm_boost_status","_dlm_numeric_id","_dlm_fill_remember",
+names={"_boost_st","_boost_blocked","_msk_day","dlm_boost_open","dlm_boost_settle","dlm_boost_status","_dlm_numeric_id","_dlm_fill_remember",
        "_dlm_remember_close_reply","_dlm_verified_r","_dlm_fill_attribution","_dlm_bn_fills","_watch_number"}
 tree=ast.parse(P.read_text())
 nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
@@ -13,7 +13,7 @@ class Test(unittest.TestCase):
   self.t=dict(status="CLOSED",side=1,symbol="SYNTH_USDT",entry=100,sl=90,exit=110,t_in=800,t_out=950,real=self.r)
   self.rows={"101":[self.fill(1,101,"BUY","LONG",1,100)],"102":[self.fill(2,102,"SELL","LONG",1,110)]}
   self.calls=[]; self.notes=[]
-  self.ns=dict(math=math,re=re,time=time,MSK=10800,_DLM={"trades":[self.t],"orders":[]},
+  self.ns=dict(math=math,re=re,time=time,MSK=10800,_DLM={"trades":[self.t],"orders":[],"loaded":True},
        _dlm_lock=threading.Lock(),DLM_BOOST=True,DLM_BOOST_USD=10,DLM_BOOST_CAP=4,
        _DLM_FILL_RETRY_SEC=180,_DLM_FILL_MAX_ORDERS=16,bnf_req=self.get,bnf_order_by_cid=lambda *a:None,send_telegram=lambda x,**k:self.notes.append(x),
        log_error=lambda x:None,dlm_save=lambda:True,save_settings=lambda:True)

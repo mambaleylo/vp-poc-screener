@@ -7,8 +7,8 @@ from unittest.mock import patch
 warnings.simplefilter("ignore",SyntaxWarning)
 ap=argparse.ArgumentParser();ap.add_argument("source",nargs="?",default=str(Path(__file__).resolve().parents[2]/"vp_poc_screener.py"));ap.add_argument("--baseline",action="store_true");a=ap.parse_args()
 tree=ast.parse(Path(a.source).read_text());base=a.baseline
-names={"boot_clear","_state_lock","state_saver","state_write","state_read","bno_load","bno_save","_bno_reserved","_zm_bn_reserved","zones_save","zones_load","zones_auto_on","_zones_outbox_save","zones_outbox_load","save_everything_before_exit","exchange_op","exchange_guarded","exchange_quiesce","_exchange_resume","_boot_read","_boot_write","_file_version","boot_guard","self_update_download","self_restart","_autostart_handover","_zm_bn_serialized"}
-assign={"EXCH_QUIET_SEC","_XOP","_SELF_RESTART_LOCK","_SELF_RESTART_SCHEDULE","_STATE_IO","_zones_ready","_zones_save_seq","_zones_save_lock","_zones_lock","_zones_outbox","_zones_outbox_lock","_zones_outbox_io","_zones_outbox_loaded","ZONES","_UPDATE_INSTALL_LOCK","BOOT_OK_SEC","BOOT_FAILS","BOOT_UPD_SEC","BOOT_LOOP_SEC"}
+names={"boot_clear","_state_lock","state_saver","state_write","state_read","bno_load","bno_save","_bno_reserved","_zm_bn_reserved","zones_save","zones_load","zones_auto_on","_zones_outbox_save","zones_outbox_load","_outbox_note","_outbox_valid","save_everything_before_exit","exchange_op","exchange_guarded","exchange_quiesce","_exchange_resume","_boot_read","_boot_write","_file_version","boot_guard","self_update_download","self_restart","_autostart_handover","_zm_bn_serialized"}
+assign={"EXCH_QUIET_SEC","_XOP","_SELF_RESTART_LOCK","_SELF_RESTART_SCHEDULE","_STATE_IO","_zones_ready","_zones_save_seq","_zones_save_lock","_zones_lock","_zones_outbox","_zones_outbox_lock","_zones_outbox_io","_zones_outbox_loaded","_zones_outbox_diag","ZONES","_UPDATE_INSTALL_LOCK","BOOT_OK_SEC","BOOT_FAILS","BOOT_UPD_SEC","BOOT_LOOP_SEC"}
 nodes=[]
 for n in tree.body:
  if getattr(n,"name",None) in names or isinstance(n,ast.Assign) and any(getattr(x,"id",None) in assign for x in n.targets):nodes.append(n)
@@ -45,12 +45,15 @@ try:
   g=fixture(testdir("first"));g["zones_load"]();ck("real first install remains writable",g["zones_save"]() is True and Path(g["ZONES_FILE"]).exists())
   e=next(n for n in tree.body if isinstance(n,ast.If) and n.lineno>55000 and '"__main__"' in ast.unparse(n.test).replace("'","\""))
   src=ast.unparse(e);ck("loads and initial saves precede SIGTERM and first worker",all(src.index(n)<src.index("_signal.signal(")<src.index("target=_telegram_sender_worker") for n in ("zones_load()","zones_outbox_load()","load_state()","load_neuro_state()","load_nq_state()","zones_fix_dup_pids()","restart_note_on_start()")))
-  out=Path(g["ZONES_OUTBOX_FILE"]);out.write_text('[{"t":1,"text":"pending"}]')
+  legacy=Path(g["ZONES_OUTBOX_FILE"]);out=Path(str(legacy)+".v2")
+  item={"t":1,"text":"pending","target":"9001:17"}
+  out.write_text(json.dumps({"version":2,"items":[item]}))
   g2=fixture(out.parent)
-  ck("unloaded outbox refuses empty flush",g2["_zones_outbox_save"]() is False and json.loads(out.read_text())[0]["text"]=="pending")
-  g2["zones_outbox_load"]();ck("queued notification preserved",g2["_zones_outbox"][0]["text"]=="pending" and g2["_zones_outbox_save"]())
+  ck("unloaded outbox loads before flush, preserves pending",g2["_zones_outbox_save"]() is True and json.loads(out.read_text())["items"]==[item])
+  g2["zones_outbox_load"]();ck("queued notification preserved without duplication",g2["_zones_outbox"]==[item] and g2["_zones_outbox_save"]())
   out.write_text("damaged");g2=fixture(out.parent);g2["zones_outbox_load"]()
-  ck("damaged outbox preserved",g2["_zones_outbox_save"]() is False and out.read_text()=="damaged")
+  ck("damaged outbox preserved outside active queue",g2["_zones_outbox_save"]() is True and any(q.read_text()=="damaged" for q in out.parent.glob(out.name+".invalid-*")))
+
  good={"pos":{"STX_USDT":{"mode":"cas","bsym":"STXUSDT","pending":"test"}}}
  g=fixture(testdir("bno"));p=Path(g["BNO_FILE"]);b=Path(str(p)+".bak");p.write_text('{"pos":"broken"}');b.write_text(json.dumps(good))
  g["bno_load"]();ck("malformed BNO vs healthy backup",g["_BNO"]["pos"]==({} if base else good["pos"]))

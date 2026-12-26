@@ -45,6 +45,7 @@ ZONES={"posts":[{"id":"p1","post_time":1,"own":{"samples":[([1],1),([2],0)],"zon
        "learned":{"risk":0.5,"res":{"n":10,"avg_r":0.4},"risk_tab":{"best":0.5,"rows":[{"risk":0.5}]},"diag":{"n":10}},
        "stats":{"finished":4},"approach":{"posts":5},"monitor_ok":time.time()}
 ZONES_ACT={}
+_ZMON={"idle_t":0.0}
 _OWN_MODEL_CACHE={"key":None,"model":None}
 AUTOTRADE_ENABLED_ZONES=AUTOTRADE_ENABLED_ZONES_APPROACH=AUTOTRADE_ENABLED_ZONES_OWN=False
 ZONES_MARGIN_USE=.9;TELEGRAM_BOT_TOKEN=TELEGRAM_CHAT_ID="";ZONES_MAX_DAYS=14;ZONES_TP_PCT=None;ZONES_LEARN_MIN=15;ZONES_OWN_SCAN=True
@@ -83,6 +84,11 @@ exec(section("# v0.99.806 — Serialize", '@app.route("/api/zones/train_mode"'))
 status,core=get("/api/zones/status?view=core")
 assert status==200 and not core["field_errors"] and core["zones"][0]["symbol"]=="TEST_USDT"
 assert not called and not any(k in core for k in ("own","oc","pb","stats","approach"))
+assert core["act"]["monitor_idle"] is False
+_ZMON["idle_t"]=time.time()
+status,idle=get("/api/zones/status?view=core")
+assert status==200 and idle["act"]["monitor_idle"] is True
+_ZMON["idle_t"]=0.0
 assert "samples" not in core["posts"][0]["own"] and "diag" not in core["learned"]
 assert core["learned"]["risk_tab"]=={"best":.5}
 status,old=get("/api/zones/status")
