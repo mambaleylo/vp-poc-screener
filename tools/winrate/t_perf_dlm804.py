@@ -5,6 +5,7 @@ import bisect
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import threading
@@ -53,7 +54,7 @@ def chart(sym, st, n, t):
              "volume": 10., "bn": 1} for i in reversed(range(count))]
 def state():
     return {"orders": [], "trades": [], "loaded": True, "scan": None, "model": model}
-g = dict(hashlib=hashlib, bisect=bisect, json=json, threading=threading, time=time,
+g = dict(math=math,hashlib=hashlib, bisect=bisect, json=json, threading=threading, time=time,
          _DLM=state(), _dlm_lock=threading.Lock(), _dlm_scan_active=set(),
          _BNC={}, _bnc_lock=threading.Lock(), DLM_MODEL_VER=3, DLM_BINANCE=True, DLM_STATE_FILE="mock", DLM_RESCAN_SEC=(1, 2, 4),
          dlm_model=lambda: model, dlm_coins=lambda: list(universe),
@@ -187,5 +188,9 @@ def hour(t): return {"time":t,"low":.8,"high":1.1,"open":1.}
 g["bn_closed"] = lambda *a: [hour(bar+3600)]  # first closed hour missing
 assert g["_dlm_hit"](o, bar+7200, require_complete=True) is None
 g["bn_closed"] = lambda *a: [hour(bar),hour(bar+3600)]
-assert g["_dlm_hit"](o, bar+7200, require_complete=True) is False
+# Complete closed history is insufficient while the current hour is forming.
+g["binance_klines"]=lambda *a:[]
+assert g["_dlm_hit"](o,bar+7200,require_complete=True) is None
+g["binance_klines"]=lambda *a:[hour(bar+7200)]
+assert g["_dlm_hit"](o,bar+7200,require_complete=True) is False
 print("PASS: partial replay only missing coins; durable/fingerprint invalidation; no stale BTC certification; save failure; nonblocking same-bar scan single-flight; persistent retry; 12 catch-up jobs -> 0 expensive scans on restart; old waiting order guard.")
