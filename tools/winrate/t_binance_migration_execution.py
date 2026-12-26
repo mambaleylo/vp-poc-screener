@@ -4,6 +4,12 @@ class Flask:
  def route(self,*a,**k): return lambda f:f
  def __getattr__(self,k): return lambda f:f
 m=types.ModuleType('flask');m.Flask=Flask;m.jsonify=lambda *a,**k:a;m.request=types.SimpleNamespace();m.Response=object;sys.modules['flask']=m
+try:
+ import requests
+except ImportError:
+ r=types.ModuleType("requests")
+ r.exceptions=types.SimpleNamespace(ConnectionError=type("ConnectionError",(Exception,),{}),Timeout=type("Timeout",(Exception,),{}),ChunkedEncodingError=type("ChunkedEncodingError",(Exception,),{}),HTTPError=type("HTTPError",(Exception,),{}))
+ sys.modules["requests"]=r
 socket.socket.connect=lambda *a,**k:(_ for _ in ()).throw(AssertionError('real network'))
 with tempfile.TemporaryDirectory() as tmp:
  os.chdir(tmp)
@@ -61,7 +67,9 @@ with tempfile.TemporaryDirectory() as tmp:
  assert v._zm_bn_step(tr,ctx)
  assert real['sl_id']=='STOP_MARKET' and real['tp_id']=='TAKE_PROFIT_MARKET' and tr['autotrade_fired']
  assert ('COND','STOP_MARKET','90') in calls and ('COND','TAKE_PROFIT_MARKET','140') in calls
- assert v._zm_bn_close(tr,'test') and real['done'] and not state['positions']
+ assert not v._zm_bn_close(tr,'test') and not real['done'] and not state['positions']
+ real['missing_pos_t']=time.time()-6
+ assert v._zm_bn_close(tr,'test') and real['done']
  # failed intent save must not create another entry order.
  old=sum(x[:2]==('POST','/fapi/v1/order') for x in calls)
  v.zones_save=lambda:False
@@ -73,6 +81,8 @@ with tempfile.TemporaryDirectory() as tmp:
  res=v._bno_migrated_open('neuro','X_USDT','LONG',100,90,130,1,v.bnf_symbols()['XUSDT'],v.bnf_tiers(),20,.005,v.bnf_account(),False,.5)
  assert res['status']=='OPENED' and res['ex']=='binance'
  r=v._BNO['pos']['X_USDT']; assert r['qty']*(100-90+190*.0006)<=5
+ assert not v._bno_safe_close('neuro','X_USDT','LONG')['ok']
+ r['close_missing_t']=time.time()-6
  assert v._bno_safe_close('neuro','X_USDT','LONG')['ok']
  assert not state['positions']
  print('PASS: mocked Binance limit entry, fill, SL/TP, reduce-only confirmed close, failed durable save blocks entry; market route same risk cap and close. Zero external requests.')

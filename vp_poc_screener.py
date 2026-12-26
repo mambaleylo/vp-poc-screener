@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.802"
+APP_VERSION = "0.99.803"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -5421,7 +5421,8 @@ def execute_autotrade(mode, symbol, direction, entry, sl, tp, extra=None, risk_p
             return {"status": "SKIPPED", "ex": "binance", "detail": "Binance: нет ключей, Gate не используется"}
         with live_http():
             res = bno_open(mode, symbol, direction, entry, sl, tp, kx=float((extra or {}).get("kx") or 1.0),
-                           risk_pct_override=risk_pct_override if mode in BN_MIGRATED_MODES else None)
+                           risk_pct_override=risk_pct_override if mode in BN_MIGRATED_MODES else None,
+                           trade_id=(extra or {}).get("trade_id"))
             return dict(res or {}, ex="binance")
     with using_account(mode), live_http():   # v0.99.598 — a trade being opened never waits for the backtests
         return _execute_autotrade_impl(mode, symbol, direction, entry, sl, tp, extra=extra,
@@ -15266,19 +15267,14 @@ def close_position_for_mode(mode, symbol, direction, trade=None):
     """v0.99.398 — max-holding-time exit: close the REAL position of this
     module's account on `symbol`, only if it is open in the signal's own
     direction (never touches anything else)."""
-    if mode in BN_MIGRATED_MODES:
-        venue = trade_exchange(mode, trade) if trade is not None else "binance"
-        if venue == "binance":
-            with live_http():
-                return _bno_safe_close(mode, symbol, direction)
-        # Explicit/persisted legacy Gate trade only: preserve its venue.
-    elif symbol in _BNO["pos"]:   # v0.99.698 — this bot's Binance position (P/R, SMC, EMA)
+    venue=trade_exchange(mode,trade) if trade is not None else ("binance" if bn_routed(mode) or symbol in _BNO["pos"] else "gate")
+    if venue=="binance":
         try:
             with live_http():
-                return bno_close(mode, symbol, direction)
+                return _bno_safe_close(mode,symbol,direction,trade=trade)
         except Exception as e:
             log_error(f"close_position_for_mode binance {mode} {symbol}: {e}")
-            return {"ok": False, "reason": str(e)}
+            return {"ok":False,"reason":str(e)}
     try:
         with using_account(mode):
             pos = next((p for p in (get_open_positions() or []) if p.get("contract") == symbol), None)
@@ -27333,13 +27329,13 @@ def _zm_bn_place(tr, pos_map, now):
         return _zm_bn_note(tr, "SKIPPED", f"{bsym} не торгуется на Binance")
     # Re-read under the same lock as other Binance openers. No foreign
     # position, pending entry, or existing closing trigger may be inherited.
-    if _zm_bn_reserved(bsym) or bnf_positions().get(bsym):
+    if _zm_bn_reserved(bsym) or _bno_reserved(bsym) or _bno_dlm_reserved(bsym,tr["symbol"]) or bnf_positions().get(bsym):
         return _zm_bn_note(tr, "WAIT", f"Binance: {bsym} уже занят другой сделкой")
-    orders = bnf_req("GET", "/fapi/v1/openOrders", {"symbol": bsym}) or []
-    algos = bnf_req("GET", "/fapi/v1/openAlgoOrders", {"symbol": bsym}) or []
+    orders = bnf_req("GET", "/fapi/v1/openOrders", {"symbol": bsym})
+    algos = bnf_req("GET", "/fapi/v1/openAlgoOrders", {"symbol": bsym})
     if isinstance(algos, dict):
-        algos = algos.get("orders") or algos.get("rows") or []
-    if orders or algos:
+        algos = algos.get("orders") if "orders" in algos else algos.get("rows")
+    if not isinstance(orders,list) or not isinstance(algos,list) or orders or algos:
         return _zm_bn_note(tr, "WAIT", f"Binance: по {bsym} уже стоят другие ордера")
     s = 1 if tr["direction"] == "LONG" else -1
     e = float(bn_fmt(leg["lim"] * scl, info["tick"], up=s < 0))
@@ -27442,6 +27438,8 @@ def _zm_bn_own_position(tr, positions):
     p = matching[0]
     if len(rows) != 1 or filled <= 0 or abs(p["amt"]) > filled + 1e-9:
         return None, True
+    if r.get("avg_px") and p.get("entry") and abs(float(p["entry"])-float(r["avg_px"])) > max(2*float(r.get("tick") or 0), abs(float(r["avg_px"]))*1e-6):
+        return None,True
     return p, False
 
 def _zm_bn_cleanup(tr):
@@ -27467,14 +27465,30 @@ def _zm_bn_close(tr, why):
         if foreign:
             return _zm_bn_note(tr, "ERROR", "Binance: позиция не принадлежит этой зоне; не закрываю")
         if p:
+            r.pop("missing_pos_t",None)
             if AUTOTRADE_DRY_RUN:
+                return False
+            cid=r.get("close_cid")
+            if cid:
+                q=bnf_order_by_cid(r["bsym"],cid)
+                if not q or q.get("status") not in ("CANCELED","EXPIRED","REJECTED","EXPIRED_IN_MATCH"):
+                    return False
+            cid="vpzmcls"+str(int(time.time()*1e6))
+            r["close_cid"]=cid
+            if not zones_save():
                 return False
             s = 1 if tr["direction"] == "LONG" else -1
             bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(s, True, r["dual"]), symbol=r["bsym"],
-                                                  type="MARKET", quantity=bn_fmt(abs(p["amt"]), r["step"])))
-            # A MARKET response alone is not proof the position is closed.
+                                                   type="MARKET", quantity=bn_fmt(abs(p["amt"]), r["step"]),
+                                                   newClientOrderId=cid,newOrderRespType="RESULT"))
             p, foreign = _zm_bn_own_position(tr, bnf_positions())
             if p or foreign:
+                return False
+        if any(float(l.get("filled") or 0)>0 for l in r["legs"]) or r.get("seen"):
+            tick=time.time()
+            if not r.get("missing_pos_t"):
+                r["missing_pos_t"]=tick;zones_save();return False
+            if tick-r["missing_pos_t"]<5:
                 return False
         if not _zm_bn_cleanup(tr):
             return False
@@ -27507,10 +27521,11 @@ def _zm_bn_step(tr, pos_map):
             _zm_bn_note(tr, "WAIT", "Binance: чужая позиция на монете, не трогаю")
             return True
         if p:
+            r.pop("missing_pos_t",None)
             r["seen"] = True
             tr["autotrade_fired"] = True
             s = 1 if tr["direction"] == "LONG" else -1
-            if tr.get("status") in ("CLOSED", "EXPIRED"):
+            if tr.get("status") in ("CLOSED", "EXPIRED") or r.get("close_cid"):
                 return _zm_bn_close(tr, "зона завершена") or True
             avg = p["entry"] / r["scl"]
             stop = (tr.get("hard") or tr["sl"])
@@ -27522,17 +27537,32 @@ def _zm_bn_step(tr, pos_map):
             for k, kind, px in (("sl", "STOP_MARKET", stop), ("tp", "TAKE_PROFIT_MARKET", tp)):
                 oid, okind = r.get(k + "_id"), r.get(k + "_kind")
                 target = bn_fmt(px * r["scl"], r["tick"], up=s < 0 if k == "sl" else s > 0)
-                if oid and time.time() - r.get(k + "_t", 0) > 30 and (str(oid), okind) not in known:
-                    did_fire = bnf_cond_done(r["bsym"], okind, oid)
-                    if did_fire is None or did_fire:  # exchange reconciliation first
+                if oid and time.time()-r.get(k+"_t",0)>30 and (str(oid),okind) not in known:
+                    existing=_bno_active_condition(dict(r,side=s),kind)
+                    if existing:
+                        if existing[0]!="multiple":
+                            r[k+"_kind"],r[k+"_id"]=existing
+                            r.pop(k+"_missing_t",None)
                         continue
-                    if bnf_cancel(r["bsym"], okind, oid):
-                        r[k + "_id"] = None
+                    tick=time.time()
+                    r.setdefault(k+"_missing_t",tick)
+                    if tick-r[k+"_missing_t"]<60:continue
+                    r[k+"_id"]=None
+                    zones_save()
+                else:
+                    r.pop(k+"_missing_t",None)
                 if k == "tp" and r.get(k + "_id") and r.get("tp_target") and r["tp_target"] != target:
                     if bnf_cancel(r["bsym"], r["tp_kind"], r["tp_id"]):
                         r["tp_id"] = None
                 if not r.get(k + "_id"):
                     try:
+                        existing=_bno_active_condition(dict(r,side=s),kind)
+                        if existing:
+                            if existing[0]!="multiple":
+                                r[k+"_kind"],r[k+"_id"]=existing
+                                r[k+"_t"]=time.time()
+                                zones_save()
+                            continue
                         if AUTOTRADE_DRY_RUN:
                             return False
                         r[k + "_kind"], r[k + "_id"] = bnf_place_cond(r["bsym"], s, kind, target, r["dual"])
@@ -27542,16 +27572,20 @@ def _zm_bn_step(tr, pos_map):
                     except Exception as e:
                         log_error(f"strong zones Binance {k} {tr['symbol']}: {e}")
                         if k == "sl":
-                            _zm_bn_note(tr, "ERROR", f"Binance: стоп не выставлен ({str(e)[:100]}); закрываю только свою позицию")
-                            _zm_bn_close(tr, "ошибка установки стопа")
+                            _zm_bn_note(tr, "WAIT", "Binance: защитный стоп пока не подтверждён; проверяю, не закрываю из-за таймаута")
+                            if isinstance(e,BinanceError) and not bnf_transient(e) and _bn_would_trigger(e):
+                                _zm_bn_close(tr,"биржа подтвердила, что цена уже за стопом")
                             return True
             if r.get("sl_id") and r.get("tp_id"):
                 _zm_bn_note(tr, "OPENED", f"Binance: позиция подтверждена, SL/TP {stop:.6g}/{tp:.6g}", r["lev"])
             else:
                 _zm_bn_note(tr, "ERROR", "Binance: позиция есть, но SL/TP не подтверждены", r["lev"])
         elif leg["done"]:
-            if leg["filled"] and not r.get("seen") and time.time() - r.get("fill_seen_at", time.time()) < 60:
-                return True
+            if leg["filled"] or r.get("seen"):
+                tick=time.time()
+                if not r.get("missing_pos_t"):
+                    r["missing_pos_t"]=tick;zones_save();return True
+                if tick-r["missing_pos_t"]<5:return True
             if _zm_bn_cleanup(tr):
                 r["done"] = True
         zones_save()
@@ -32446,13 +32480,15 @@ def emx_load():
 @state_saver("EMX_STATE_FILE")
 def emx_save():
     if not _EMX.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _emx_lock:
             data = json.dumps({"trades": _EMX["trades"][-600:], "armed": _EMX["armed"], "armed_at": _EMX["armed_at"]})
         state_write(EMX_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"ema state save: {e}")
+        return False
 
 
 def _emx_coin(sym, now):
@@ -32608,6 +32644,59 @@ def _emx_can_open(sym, side):
     return sum(1 for t in opn if t["side"] == side) < int(m.get("side_cap") or 12)
 
 
+def _strategy_entry_ready(mode, t, save):
+    """Resolve a previously persisted intent using only its exact BNO identity."""
+    if not t.get("entry_pending"):
+        return True
+    if bno_trade_pending(mode, t):
+        return False
+    t.pop("entry_pending", None)
+    if not save():
+        t["entry_pending"] = True
+        return False
+    return True
+
+
+def _strategy_close_confirmed(mode, t, reason, save):
+    if not _strategy_entry_ready(mode, t, save):
+        return False
+    if not t.get("real"):
+        return True
+    try:
+        r = close_position_for_mode(mode, t["symbol"], t["direction"], trade=t)
+        ok = isinstance(r, dict) and r.get("ok") is True
+    except Exception as e:
+        r, ok = str(e), False
+    if not ok:
+        t["close_pending"] = reason
+        save()
+        log_error(f"{mode} {reason} {t['symbol']}: закрытие не подтверждено — {r}")
+        return False
+    t.pop("close_pending", None)
+    return True
+
+
+def _strategy_trade_candles(mode, t, start, end):
+    if trade_exchange(mode, t) == "binance":
+        return [c for c in (binance_klines(t["symbol"], "1h", start, end) or []) if not c.get("forming")]
+    return get_candles_range(t["symbol"], "1h", start, end) or []
+
+
+def _strategy_live_prices(mode, venue):
+    if venue == "binance":
+        out = {}
+        for bsym, px in (bnf_prices() or {}).items():
+            if bsym.endswith("USDT") and px:
+                sym, scl = _bn_gate_sym(bsym)
+                out[sym] = px / scl
+        return out
+    return {tk["contract"]: float(tk.get("last") or 0) for tk in (get_tickers() or [])}
+
+
+def _strategy_partial_ok(result):
+    return result.get("ok") is True if isinstance(result, dict) else bool(result and result != "no position")
+
+
 def emx_fire(a, t_touch, live_px=None, how=None):
     """a touch of an armed level: the signal (and the real order when the switch is on)"""
     if not _emx_can_open(a["symbol"], a["side"]):
@@ -32627,26 +32716,38 @@ def emx_fire(a, t_touch, live_px=None, how=None):
     ch, hx = _close_stop_rule(m)   # v0.99.700 — the stop at a 4h close, the exchange's at the emergency one
     if ch:
         tr.update({"ch": ch, "hs": a["lv"] - a["side"] * hx * abs(a["lv"] - a["sl"])})
-    if AUTOTRADE_ENABLED_EMW and live_px and tr["sel"] and not tr.get("late"):
+    eligible = bool(AUTOTRADE_ENABLED_EMW and live_px and tr["sel"] and not tr.get("late"))
+    tr["ex"] = "binance" if bn_routed("emw") else "gate"
+    if eligible and tr["ex"] == "binance":
+        tr["entry_pending"] = True
+    with _emx_lock:
+        if any(t["id"] == tr["id"] for t in _EMX["trades"]):
+            return 
+        _EMX["trades"].append(tr)
+    if not emx_save():
+        with _emx_lock:
+            _EMX["trades"].remove(tr)
+        return 
+    if eligible:
         try:
             risk = (MODULE_RISK_PCT.get("emw") or EMX_RISK_DEFAULT) * hx   # the loss at the stop = the risk %
-            res = execute_autotrade("emw", a["symbol"], direction, live_px, tr.get("hs", a["sl"]), a["tp"], extra={"ema": f"{a['tf']} {a['n']}", "kx": hx},
+            res = execute_autotrade("emw", a["symbol"], direction, live_px, tr.get("hs", a["sl"]), a["tp"], extra={"trade_id": tr["id"], "ema": f"{a['tf']} {a['n']}", "kx": hx},
                                     risk_pct_override=risk)
             tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
+            if tr["real"]:
+                tr["ex"] = (res or {}).get("ex") or tr["ex"]
             tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
         except Exception as e:
             log_error(f"ema autotrade {a['symbol']}: {e}")
-    with _emx_lock:
-        if any(t["id"] == tr["id"] for t in _EMX["trades"]):
-            return
-        _EMX["trades"].append(tr)
+    if tr.get("entry_pending") and (tr.get("real") or (tr.get("autotrade") or {}).get("status") in ("SKIPPED", "DRY_RUN")):
+        tr.pop("entry_pending", None)
     emx_save()
     if TELEGRAM_ALERTS_EMW and tr["sel"]:
         pct = lambda p: (p - a["lv"]) / a["lv"] * 100
         send_telegram(f"{'🟢' if a['side'] > 0 else '🔴'} {a['symbol'].replace('_USDT', '')} {direction} · EMA {a['n']} ({EMX_TF_NAME[a['tf']]}) — " + (f"лимитка за EMA ({a['ema']:.6g})" if a.get("ema") and a["ema"] != a["lv"] else "касание") + "\n"
                       f"вход {a['lv']:.6g} · стоп {a['sl']:.6g} ({pct(a['sl']):+.1f}%) · тейк {a['tp']:.6g} ({pct(a['tp']):+.1f}%) · держать до {int(m.get('rule', {}).get('hold_h', 24))} ч\n"
                       + (f"на {a['lv'] + a['side'] * tr['part_r'] * abs(a['lv'] - a['sl']):.6g} закрыть {round(tr['part_f'] * 100)}% и стоп в безубыток\n" if tr["part_r"] else "") +
-                      f"оценка модели {a['score']} · " + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R от лимитки" if tr.get("late") else "без сделки (только сигнал)"))
+                      f"оценка модели {a['score']} · " + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R от лимитки" if tr.get("late") else ("⏳ вход Binance не подтверждён, проверяется" if tr.get("entry_pending") else "без сделки (только сигнал)")))
                       + (" · касание по Binance" if how == "binance" else ""), category="emw")
 
 
@@ -32659,7 +32760,7 @@ def emx_watch_tick():
     now = time.time()
     if not armed or hour is None or now >= hour + 3600:
         return
-    px = mod_px_map("emw")   # v0.99.729 — Binance's when the trades are there
+    px = _strategy_live_prices("emw", "binance" if bn_routed("emw") else "gate")
     for a in armed:
         p = px.get(a["symbol"])
         how = limit_touched(a["symbol"], a["side"], a["lv"], p, hour)
@@ -32690,7 +32791,23 @@ def emx_settle(now=None):
     changed = False
     for t in opn:
         try:
-            cs = [c for c in mod_candles("emw", t["symbol"], "1h", t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            if not _strategy_entry_ready("emw", t, emx_save):
+                continue
+            try:
+                cs = [c for c in _strategy_trade_candles("emw", t, t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            except Exception:
+                cs = []
+            for i, c in enumerate(cs):
+                if c["time"] != t["hour"] + i * 3600:
+                    cs = cs[:i]
+                    break
+            if t.get("real") and ((not cs and t.get("close_pending")) or (len(cs) < int(t.get("hold") or 24) and now >= t["hour"] + int(t.get("hold") or 24) * 3600)):
+                if not _strategy_close_confirmed("emw", t, "no-data time exit", emx_save):
+                    continue
+                with _emx_lock:
+                    t.update({"status": "CLOSED", "result": "NO_DATA", "r": None, "t_out": int(now)})
+                changed = True
+                continue
             if not cs:
                 continue
             s, fill, sl, tp = t["side"], t["entry"], t["sl"], t["tp"]
@@ -32703,14 +32820,10 @@ def emx_settle(now=None):
             if not res:
                 continue
             kind, ex, k, took = res
-            if kind == "LOSS" and ch and ex != t.get("hs") and t.get("real") and AUTOTRADE_ENABLED_EMW:   # the close stop: out at the market
-                log_error(f"ema close stop {t['symbol']}: {close_position_for_mode('emw', t['symbol'], t['direction'])}")
             rest = s * (ex - fill) / risk
             r = ((pf * pr + (1 - pf) * rest) if took else rest) - (EMX_FEE + EMX_FUND * (k + 1) / 24) * fill / risk
-            if kind == "TIME_EXIT" and t.get("real") and AUTOTRADE_ENABLED_EMW:
-                log_error(f"ema time exit {t['symbol']}: {close_position_for_mode('emw', t['symbol'], t['direction'])}")
-            elif t.get("real") and AUTOTRADE_ENABLED_EMW:   # v0.99.729
-                bno_settle_close("emw", t, kind)
+            if t.get("real") and not _strategy_close_confirmed("emw", t, kind, emx_save):
+                continue
             with _emx_lock:
                 t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(cs[k]["time"] + 3600), "r": round(r, 3), "part": took})
             changed = True
@@ -32729,20 +32842,26 @@ def emx_part_tick():
     price reached +part_r R from the level — the share off at market, the stop to the entry"""
     now = time.time()
     with _emx_lock:
-        todo = [t for t in _EMX["trades"] if t["status"] == "OPEN" and t.get("real") and t.get("part_r") and not t.get("part_done")
+        todo = [t for t in _EMX["trades"] if t["status"] == "OPEN" and t.get("real") and t.get("part_r") and not t.get("part_done") and not t.get("close_pending")
                 and now >= t["hour"] + 3600]
     if not todo:
         return
-    px = mod_px_map("emw")   # v0.99.729 — the +1R by the position's exchange
+    prices = {}
     for t in todo:
-        p = px.get(t["symbol"])
+        venue = trade_exchange("emw", t)
+        if venue not in prices:
+            prices[venue] = _strategy_live_prices("emw", venue)
+        p = prices[venue].get(t["symbol"])
         s, lvl = t["side"], t["entry"] + t["side"] * float(t["part_r"]) * abs(t["entry"] - t["sl"])
         if not p or not ((p >= lvl) if s > 0 else (p <= lvl)):
             continue
         try:
             note = part_take_on_exchange("emw", t, float(t["part_f"]))
+            if not _strategy_partial_ok(note):
+                continue
             with _emx_lock:
                 t["part_done"] = True
+            emx_save()
             log_error(f"ema partial {t['symbol']}: {note} (at ~{p})")
             if TELEGRAM_ALERTS_EMW and note != "no position":
                 send_telegram(f"📐 {t['symbol'].replace('_USDT', '')}: +{t['part_r']:g}R — {round(t['part_f'] * 100)}% закрыто, стоп в безубытке", category="emw")
@@ -32762,17 +32881,25 @@ def emx_loop():
     while True:
         heartbeat("emx_loop")
         try:
-            if EMW_ENABLED:
-                now = time.time()
-                h = int(now // 3600 * 3600)
-                if h != last_hour and now - h >= 20:   # a new hour: settle the past one, arm this one
-                    emx_settle(now)
+            now = time.time()
+            h = int(now // 3600 * 3600)
+            with _emx_lock:
+                opn = [t for t in _EMX["trades"] if t["status"] == "OPEN"]
+            for t in opn:
+                if t.get("entry_pending"):
+                    _strategy_entry_ready("emw", t, emx_save)
+            retry = any(t.get("close_pending") for t in opn)
+            if (h != last_hour and now - h >= 20) or retry:
+                emx_settle(now)
+            if h != last_hour and now - h >= 20:
+                if EMW_ENABLED:
                     emx_arm()
-                    last_hour = h
+                last_hour = h
+            if EMW_ENABLED:
                 with live_http():
                     emx_watch_tick()
-                    if AUTOTRADE_ENABLED_EMW:
-                        emx_part_tick()
+            with live_http():
+                emx_part_tick()
         except Exception as e:
             log_error(f"emx_loop: {e}")
             with _emx_lock:
@@ -33265,9 +33392,8 @@ def nx_model():
 
 def nx_load():
     try:
-        if os.path.exists(NX_STATE_FILE):
-            with open(NX_STATE_FILE) as f:
-                d = json.load(f)
+        d = state_read(NX_STATE_FILE, "Нейро")
+        if d is not None:
             with _nx_lock:
                 _NX["trades"] = d.get("trades") or []
                 _NX["scan"] = d.get("scan")
@@ -33277,16 +33403,18 @@ def nx_load():
     _NX["loaded"] = True
 
 
+@state_saver("NX_STATE_FILE")
 def nx_save():
+    if not _NX.get("loaded"):
+        return False
     try:
         with _nx_lock:
             data = json.dumps({"trades": _NX["trades"][-800:], "scan": _NX["scan"], "last": _NX["last"]})
-        tmp = NX_STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(data)
-        os.replace(tmp, NX_STATE_FILE)
+        state_write(NX_STATE_FILE, data)
+        return True
     except Exception as e:
         log_error(f"neuro state save: {e}")
+        return False
 
 
 def _nx_funding(sym, now):
@@ -33358,19 +33486,30 @@ def _nx_trade_candles(t, now):
 
 def _nx_real_outcome(t, res):
     res = res or {}
-    t["real"] = res.get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-    if t["real"]:
-        t["ex"] = res.get("ex")
-    t["autotrade"] = {"status": res.get("status"), "detail": str(res.get("detail") or "")[:200]}
+    t["real"] = bool(t.get("real")) or res.get("status") in ("OPENED","OPENED_TP_SL_FAILED")
+    if res.get("ex") in ("binance","gate"):
+        t["ex"]=res["ex"]
+    if t.get("real") or res.get("status") not in (None,"PENDING","UNKNOWN","ERROR"):
+        t.pop("entry_pending",None)
+    elif t.get("ex")=="binance":
+        t["entry_pending"]=True
+    if not t.get("real") or res.get("status") in ("OPENED","OPENED_TP_SL_FAILED"):
+        t["autotrade"] = {"status": res.get("status"), "detail": str(res.get("detail") or "")[:200]}
 
 
 def _nx_finish(t, record):
     """Persist terminal intent and retry until the owning venue confirms the close."""
+    if (t.get("ex")=="binance" or t.get("entry_pending")) and (bno_trade_pending("neuro",t) or (not t.get("real") and bno_has_trade("neuro",t))):
+        with _nx_lock:
+            t["_nx_close_pending"]=record
+        nx_save()
+        return True
     kind = record["result"]
     if t.get("real") and (trade_exchange("neuro", t) == "binance" or kind in ("NO_FILL", "NO_DATA", "TIME_EXIT")):
         with _nx_lock:
             t["_nx_close_pending"] = record
-        nx_save()
+        if not nx_save():
+            return True
         try:
             res = close_position_for_mode("neuro", t["symbol"], t["direction"], trade=t) or {}
         except Exception as e:
@@ -33382,6 +33521,7 @@ def _nx_finish(t, record):
     with _nx_lock:
         t.update(record)
         t.pop("_nx_close_pending", None)
+        t.pop("entry_pending",None)
     if record.get("r") is not None:
         notify_trade_result("neuro", t["symbol"], t["direction"], t["entry"], t["exit"], kind, t["r"], real=bool(t.get("real")), note="Нейро")
     return True
@@ -33471,7 +33611,18 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
           "status": "OPEN", "result": None, "r": None, "exit": None, "t_out": None, "real": False, "atr": c["atr"]}
     lim = float(rule.get("entry_lim_atr") or 0)
     if lim:   # v0.99.663 — the entry by a limit lim ATR better than the hour's open, waiting entry_wait hours
-        tr.update({"status": "PENDING", "lim_atr": lim, "wait": int(rule.get("entry_wait") or 3), "lv": px - s * lim * c["atr"]})
+        anchor = None
+        if bn_routed("neuro"):
+            try:
+                bar=next((b for b in (binance_klines(sym,"1h",t_hour,t_hour+3599) or []) if int(b["time"])==int(t_hour)),None)
+                anchor=float(bar["open"]) if bar and bar.get("open") else None
+            except Exception as e:
+                log_error(f"Neuro entry bar open {sym}: {e}")
+        else:
+            anchor=px
+        tr.update({"status":"PENDING","lim_atr":lim,"wait":int(rule.get("entry_wait") or 3),"lv":(anchor or px)-s*lim*c["atr"]})
+        if not anchor:
+            tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Binance: нет цены открытия свечи"})
     tr["rv"] = NX_MODEL_VER  # diagnostic cohort stamp
     tr["scan_ex"] = "binance" if bn_routed("neuro") else "gate"
     if lim and tr["scan_ex"] == "binance" and not live_px:
@@ -33482,10 +33633,16 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
         if any(t["id"] == tr["id"] for t in _NX["trades"]):
             return
         _NX["trades"].append(tr)
-    nx_save()
+    if not nx_save():
+        return
     if AUTOTRADE_ENABLED_NEURO and live_px and not lim:
+        if bn_routed("neuro"):
+            with _nx_lock:
+                tr.update(ex="binance",entry_pending=True)
+            if not nx_save():
+                return
         try:
-            res = execute_autotrade("neuro", sym, direction, live_px, sl, tp, extra={"neuro": f"v3 {c['score']}"},
+            res = execute_autotrade("neuro", sym, direction, live_px, sl, tp, extra={"neuro": f"v3 {c['score']}","trade_id":tr["id"]},
                                     risk_pct_override=MODULE_RISK_PCT.get("neuro") or NX_RISK_DEFAULT)
             with _nx_lock:
                 _nx_real_outcome(tr, res)
@@ -33586,11 +33743,14 @@ def nx_watch_tick():
         with _nx_lock:
             t["trig"] = how
             t["rt"] = True
-        nx_save()  # don't retry the same real attempt after restart
+            if bn_routed("neuro"):
+                t.update(ex="binance",entry_pending=True)
+        if not nx_save():
+            continue  # no order without durable module intent
         risk = t["risk"]
         try:
             res = execute_autotrade("neuro", t["symbol"], t["direction"], p, p - s * risk, p + s * float(t["take_r"]) * risk,
-                                    extra={"neuro": f"лимитка {t['score']}"}, risk_pct_override=MODULE_RISK_PCT.get("neuro") or NX_RISK_DEFAULT)
+                                    extra={"neuro": f"лимитка {t['score']}","trade_id":t["id"]}, risk_pct_override=MODULE_RISK_PCT.get("neuro") or NX_RISK_DEFAULT)
             with _nx_lock:
                 _nx_real_outcome(t, res)
             nx_save()
@@ -33613,7 +33773,7 @@ def nx_loop():
             now = time.time()
             h = int(now // 3600 * 3600)
             opn = _nx_open_count()
-            if (NEURO_ENABLED or any(t.get("real") for t in opn)) and h != last_hour and now - h >= 30:
+            if (NEURO_ENABLED or any(t.get("real") or t.get("entry_pending") or t.get("_nx_close_pending") for t in opn)) and h != last_hour and now - h >= 30:
                 nx_settle(now)
                 if NEURO_ENABLED:
                     nx_scan_once(late=now - h >= 20 * 60)
@@ -34784,13 +34944,15 @@ def prx_load():
 @state_saver("PRX_STATE_FILE")
 def prx_save():
     if not _PRX.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _prx_lock:
             data = json.dumps({"trades": _PRX["trades"][-800:], "scan": _PRX["scan"], "last": _PRX["last"]})
         state_write(PRX_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"p/r state save: {e}")
+        return False
 
 
 def prx_coin_events(sym, now, ref, t_hour, tfs=(1, 4)):
@@ -34846,7 +35008,7 @@ def prx_scan_once(late=False):
         except Exception as e:
             log_error(f"p/r scan {sym}: {e}")
     best.sort(reverse=True)
-    live = mod_px_map("prv") if cands else {}   # v0.99.729
+    live = _prx_live_prices() if cands else {}
     opened, cap = 0, int(m.get("side_cap") or 12)
     for c in sorted(cands, key=lambda c: -c["score"]):
         with _prx_lock:
@@ -34861,6 +35023,92 @@ def prx_scan_once(late=False):
     prx_save()
 
 
+def _prx_live_prices():
+    if not bn_routed("prv"):
+        return mod_px_map("prv")
+    out = {}
+    for bsym,v in (bnf_prices() or {}).items():
+        if bsym.endswith("USDT") and v:
+            sym,scl = _bn_gate_sym(bsym)
+            out[sym] = v/scl
+    return out
+
+
+def _prx_scan_venue():
+    return "binance" if bn_routed("prv") else "gate"
+
+
+def _prx_limit_touched(sym, side, lv, px, since):
+    if px and (px <= lv if side > 0 else px >= lv):
+        return _prx_scan_venue()
+    if _prx_scan_venue() == "binance":
+        wick = binance_recent(sym, max(since,time.time()-200))
+        if wick and (wick[0]<=lv if side>0 else wick[1]>=lv):
+            return "binance"
+    # Do not use Binance wick to trigger a Gate entry.
+    return None
+
+
+def _prx_limit_touched_since(sym, side, lv, since):
+    end=int(time.time())
+    cs=(binance_klines(sym,"1h",since,end) if bn_routed("prv") else
+        get_candles_range(sym,"1h",since,end)) or []
+    if not cs or int(cs[0]["time"])!=int(since):
+        return True  # cannot establish that a late signal remains ahead
+    return any(c["low"]<=lv if side>0 else c["high"]>=lv for c in cs if c["time"]>=since)
+
+
+def _prx_trade_candles(t, interval, end):
+    venue = trade_exchange("prv",t) if t.get("real") or t.get("ex") else t.get("scan_ex") or _prx_scan_venue()
+    if venue == "binance":
+        return [c for c in (binance_klines(t["symbol"],interval,t["hour"],end) or []) if not c.get("forming")]
+    return get_candles_range(t["symbol"],interval,t["hour"],end) or []
+
+
+def _prx_real_outcome(t,res):
+    res=res or {}
+    t["real"]=bool(t.get("real")) or res.get("status") in ("OPENED","OPENED_TP_SL_FAILED")
+    if res.get("ex") in ("binance","gate"):
+        t["ex"]=res["ex"]
+    if t.get("real") or res.get("status") not in (None,"PENDING","UNKNOWN","ERROR"):
+        t.pop("entry_pending",None)
+    elif t.get("ex")=="binance":
+        t["entry_pending"]=True
+    if not t.get("real") or res.get("status") in ("OPENED","OPENED_TP_SL_FAILED"):
+        t["autotrade"]={"status":res.get("status"),"detail":str(res.get("detail") or "")[:200]}
+
+
+def _prx_finish(t, record):
+    """No terminal virtual record while exchange close remains unconfirmed."""
+    if (t.get("ex")=="binance" or t.get("entry_pending")) and (bno_trade_pending("prv",t) or (not t.get("real") and bno_has_trade("prv",t))):
+        with _prx_lock:
+            t["_prx_close_pending"]=record
+        prx_save()
+        return True
+    kind=record["result"]
+    if t.get("real") and (trade_exchange("prv",t)=="binance" or kind in ("NO_FILL","NO_DATA","STOP_CLOSE","TIME_EXIT")):
+        with _prx_lock:
+            t["_prx_close_pending"]=record
+        if not prx_save():
+            return True
+        try:
+            res=close_position_for_mode("prv",t["symbol"],t["direction"],trade=t) or {}
+        except Exception as e:
+            log_error(f"p/r {kind.lower()} {t['symbol']}: {e}")
+            return True
+        if not res.get("ok"):
+            log_error(f"p/r {kind.lower()} {t['symbol']}: close not confirmed: {res}")
+            return True
+    with _prx_lock:
+        t.update(record)
+        t.pop("_prx_close_pending",None)
+        t.pop("entry_pending",None)
+    if record.get("r") is not None:
+        notify_trade_result("prv",t["symbol"],t["direction"],t["entry"],record["exit"],kind,record["r"],
+                            real=bool(t.get("real")),note=f"P/R {t['tf']}ч")
+    return True
+
+
 def prx_entry_open(sym, t_hour, px):
     """v0.99.796 — the open of the entry bar (the hour the scan runs in), the price the research's limit is counted from (prx_settle:
     lv = the bar's open - side x lim ATR). The live limit was counted from the price at the scan (~40 s into the hour): ATOM 11.11 —
@@ -34873,7 +35121,7 @@ def prx_entry_open(sym, t_hour, px):
                 return float(k["open"])
     except Exception as e:
         log_error(f"p/r entry bar open {sym}: {e}")
-    return px
+    return None if bn_routed("prv") else px
 
 
 def prx_open(m, c, t_hour, live_px=None, late=False):
@@ -34887,29 +35135,43 @@ def prx_open(m, c, t_hour, live_px=None, late=False):
     tr = {"id": f"prx_{sym}_{s}_{hrs}_{t_hour}", "symbol": sym, "side": s, "tf": hrs, "direction": direction, "hour": t_hour,
           "score": c["score"], "risk": soft, "entry": None, "sl": sl, "tp": tp, "px": px, "hold": hold, "take_r": float(rule["take_r"]),
           "until": t_hour + hold * hrs * 3600, "status": "OPEN", "result": None, "r": None, "exit": None, "t_out": None, "real": False,
-          "rv": PRX_MODEL_VER, "atr": c["atr"]}
+          "rv": PRX_MODEL_VER, "atr": c["atr"], "scan_ex": _prx_scan_venue()}
     lim = float(rule.get("entry_lim_atr") or 0)
-    if lim:   # v0.99.662 — the entry by a limit lim ATR better than the bar's open, waiting entry_wait bars (no fill = no trade)
-        tr.update({"status": "PENDING", "lim_atr": lim, "wait": int(rule.get("entry_wait") or 3), "lv": prx_entry_open(sym, t_hour, px) - s * lim * c["atr"]})
+    if lim:   # exact open for the real limit, fallback only for simulation
+        anchor = prx_entry_open(sym,t_hour,px)
+        tr.update({"status":"PENDING","lim_atr":lim,"wait":int(rule.get("entry_wait") or 3),"lv":(anchor or px)-s*lim*c["atr"]})
+        if not anchor and bn_routed("prv"):
+            tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Binance: нет цены открытия свечи"})
     if rule.get("stop_close") and rule.get("hard_atr"):
         # v0.99.641 — the stop by the CLOSE of the trade's bar (a wick through it no longer stops the trade); the exchange
         # holds only the hard stop further away, and the position is sized on it ("risk" = the hard stop's distance)
         hard = float(rule["hard_atr"]) * c["atr"]
         tr.update({"risk": hard, "soft": soft, "hs": px - s * hard})
-    if AUTOTRADE_ENABLED_PRV and live_px and not lim:
-        try:
-            res = execute_autotrade("prv", sym, direction, live_px, tr.get("hs", sl), tp, extra={"p/r": f"v2 {hrs}ч {c['score']}"},
-                                    risk_pct_override=MODULE_RISK_PCT.get("prv") or PRX_RISK_DEFAULT)
-            tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-            tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
-        except Exception as e:
-            log_error(f"p/r autotrade {sym}: {e}")
-    if late and tr.get("lv") and limit_touched_since(sym, s, tr["lv"], t_hour):   # v0.99.676 — a late scan: the limit is already behind
-        tr.update({"rt": True, "late": True})   # the virtual record only (the research filled it at the limit)
+    if lim and tr["scan_ex"]=="binance" and not live_px:
+        tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Binance: нет цены сигнала"})
+    if late and tr.get("lv") and _prx_limit_touched_since(sym,s,tr["lv"],t_hour):
+        tr.update(rt=True,late=True)
     with _prx_lock:
-        if any(t["id"] == tr["id"] for t in _PRX["trades"]):
+        if any(t["id"]==tr["id"] for t in _PRX["trades"]):
             return
         _PRX["trades"].append(tr)
+    if not prx_save():
+        return
+    if AUTOTRADE_ENABLED_PRV and live_px and not lim:
+        if bn_routed("prv"):
+            with _prx_lock:
+                tr.update(ex="binance",entry_pending=True)
+            if not prx_save():
+                return
+        try:
+            res=execute_autotrade("prv",sym,direction,live_px,tr.get("hs",sl),tp,
+                                  extra={"p/r":f"v2 {hrs}ч {c['score']}","trade_id":tr["id"]},
+                                  risk_pct_override=MODULE_RISK_PCT.get("prv") or PRX_RISK_DEFAULT)
+            with _prx_lock:
+                _prx_real_outcome(tr,res)
+            prx_save()
+        except Exception as e:
+            log_error(f"p/r autotrade {sym}: {e}")
     if TELEGRAM_ALERTS_PRV:
         pct = lambda p: (p - px) / px * 100
         stop_txt = (f"стоп {sl:.6g} ({pct(sl):+.1f}%) по закрытию {hrs}ч свечи, аварийный {tr['hs']:.6g} ({pct(tr['hs']):+.1f}%)" if tr.get("hs") is not None
@@ -34930,14 +35192,15 @@ def prx_settle(now=None):
         opn = [t for t in _PRX["trades"] if t["status"] in ("OPEN", "PENDING")]
     for t in opn:
         try:
+            if t.get("_prx_close_pending"):
+                changed = _prx_finish(t,t["_prx_close_pending"]) or changed
+                continue
             hrs = int(t["tf"]); sec = hrs * 3600
-            cs = [c for c in mod_candles("prv", t["symbol"], "1h" if hrs == 1 else "4h", t["hour"], int(now))
+            cs = [c for c in _prx_trade_candles(t,"1h" if hrs == 1 else "4h",int(now))
                   if c["time"] + sec <= now and c["time"] >= t["hour"]]
             if not cs or cs[0]["time"] != t["hour"]:
                 if now > t["until"] + 6 * 3600:
-                    with _prx_lock:
-                        t.update({"status": "CLOSED", "result": "NO_DATA", "r": None, "t_out": int(now)})
-                    changed = True
+                    changed = _prx_finish(t,{"status":"CLOSED","result":"NO_DATA","r":None,"t_out":int(now)}) or changed
                 continue
             s, risk, hold = t["side"], t["risk"], int(t["hold"])
             soft = t.get("soft")        # v0.99.641: the stop by close (a trade opened before keeps the plain stop)
@@ -34949,11 +35212,8 @@ def prx_settle(now=None):
                     f = next((k for k, c in enumerate(cs[:wait]) if ((c["low"] <= lv) if s > 0 else (c["high"] >= lv))), None)
                     if f is None:
                         if len(cs) >= wait:
-                            with _prx_lock:
-                                t.update({"status": "CLOSED", "result": "NO_FILL", "r": None, "lv": lv, "t_out": int(cs[wait - 1]["time"] + sec)})
-                            changed = True
-                            if t.get("real") and AUTOTRADE_ENABLED_PRV:   # the live touch filled, the candles did not: out
-                                log_error(f"p/r no-fill {t['symbol']}: {close_position_for_mode('prv', t['symbol'], t['direction'])}")
+                            changed = _prx_finish(t,{"status":"CLOSED","result":"NO_FILL","r":None,"lv":lv,
+                                                       "t_out":int(cs[wait-1]["time"]+sec)}) or changed
                         continue
                     e = min(lv, cs[f]["open"]) if s > 0 else max(lv, cs[f]["open"]); k0 = f
                 else:
@@ -34992,14 +35252,8 @@ def prx_settle(now=None):
                 continue
             kind, ex, k = res
             r = (s * (ex - e) - e * PRX_FEE - e * PRX_FUND * (k + 1) * hrs / 24) / risk
-            if kind in ("TIME_EXIT", "STOP_CLOSE") and t.get("real") and AUTOTRADE_ENABLED_PRV:
-                log_error(f"p/r {kind.lower()} {t['symbol']}: {close_position_for_mode('prv', t['symbol'], t['direction'])}")
-            elif t.get("real") and AUTOTRADE_ENABLED_PRV:   # v0.99.729
-                bno_settle_close("prv", t, kind)
-            with _prx_lock:
-                t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(cs[k]["time"] + sec), "r": round(r, 3)})
-            changed = True
-            notify_trade_result("prv", t["symbol"], t["direction"], e, ex, kind, round(r, 3), real=bool(t.get("real")), note=f"P/R {hrs}ч")
+            changed = _prx_finish(t,{"status":"CLOSED","result":kind,"exit":ex,
+                                         "t_out":int(cs[k]["time"]+sec),"r":round(r,3)}) or changed
         except Exception as e_:
             log_error(f"p/r trade {t.get('symbol')}: {e_}")
     if changed:
@@ -35018,23 +35272,31 @@ def prx_watch_tick():
                 and now < t["hour"] + int(t.get("wait") or 3) * 3600]
     if not todo or not rule:
         return
-    px = mod_px_map("prv")   # v0.99.729 — the entry / stop / take by the position's exchange
+    px = _prx_live_prices()   # v0.99.729 — the entry / stop / take by the position's exchange
     for t in todo:
+        if t.get("scan_ex") != _prx_scan_venue():
+            with _prx_lock:
+                t.update(rt=True,autotrade={"status":"SKIPPED","detail":"Сигнал другой или неизвестной биржи; только виртуальный учёт"})
+            continue
         p = px.get(t["symbol"]); s = t["side"]
-        how = limit_touched(t["symbol"], s, t["lv"], p, t["hour"]) if p else None
-        if not how or s * (p - t["lv"]) > float(rule.get("stop_atr") or 3) * float(t.get("atr") or 0):   # v0.99.669: Binance's wick too
+        how = _prx_limit_touched(t["symbol"], s, t["lv"], p, t["hour"]) if p else None
+        if not how or s * (p - t["lv"]) > float(t.get("soft") or t["risk"]):   # v0.99.669: Binance's wick too
             continue
         with _prx_lock:
             t["trig"] = how
             t["rt"] = True
-        a = float(t["atr"]); soft = float(rule["stop_atr"]) * a
-        hs = p - s * (float(rule["hard_atr"]) * a if rule.get("hard_atr") else soft); tp = p + s * float(rule["take_r"]) * soft
+            if bn_routed("prv"):
+                t.update(ex="binance",entry_pending=True)
+        if not prx_save():
+            continue
+        soft = float(t.get("soft") or t["risk"])
+        hs = p - s * float(t["risk"]); tp = p + s * float(t["take_r"]) * soft
         try:
-            res = execute_autotrade("prv", t["symbol"], t["direction"], p, hs, tp, extra={"p/r": f"лимитка {t['tf']}ч {t['score']}"},
+            res = execute_autotrade("prv", t["symbol"], t["direction"], p, hs, tp, extra={"p/r": f"лимитка {t['tf']}ч {t['score']}","trade_id":t["id"]},
                                     risk_pct_override=MODULE_RISK_PCT.get("prv") or PRX_RISK_DEFAULT)
             with _prx_lock:
-                t["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-                t["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
+                _prx_real_outcome(t,res)
+            prx_save()
             if TELEGRAM_ALERTS_PRV and t["real"]:
                 send_telegram(f"🔄 {t['symbol'].replace('_USDT', '')}: лимитка P/R {p:.6g} — сделка на бирже открыта", category="prv")
         except Exception as e:
@@ -35053,15 +35315,19 @@ def prx_loop():
     while True:
         heartbeat("prx_loop")
         try:
-            if PRV_ENABLED:
-                now = time.time()
-                h = int(now // 3600 * 3600)
-                if h != last_hour and now - h >= 40:
-                    prx_settle(now)
-                    prx_scan_once(late=now - h >= 20 * 60)   # v0.99.676 — late (after a restart): scanned, real only while the limit is ahead
-                    last_hour = h
-                if AUTOTRADE_ENABLED_PRV:
-                    prx_watch_tick()
+            now=time.time()
+            h=int(now//3600*3600)
+            with _prx_lock:
+                opn=[t for t in _PRX["trades"] if t["status"] in ("OPEN","PENDING")]
+            if (PRV_ENABLED or any(t.get("real") or t.get("entry_pending") or t.get("_prx_close_pending") for t in opn)) and h!=last_hour and now-h>=40:
+                prx_settle(now)
+                if PRV_ENABLED:
+                    prx_scan_once(late=now-h>=20*60)
+                last_hour=h
+            elif any(t.get("_prx_close_pending") for t in opn):
+                prx_settle(now)
+            if PRV_ENABLED and AUTOTRADE_ENABLED_PRV:
+                prx_watch_tick()
         except Exception as e:
             log_error(f"prx_loop: {e}")
             with _prx_lock:
@@ -35210,9 +35476,8 @@ def cas_model():
 
 def cas_load():
     try:
-        if os.path.exists(CAS_STATE_FILE):
-            with open(CAS_STATE_FILE) as f:
-                d = json.load(f)
+        d = state_read(CAS_STATE_FILE, "🌊 Каскад")
+        if d is not None:
             with _cas_lock:
                 _CAS["trades"] = d.get("trades") or []
                 _CAS["scan"] = d.get("scan")
@@ -35222,16 +35487,18 @@ def cas_load():
     _CAS["loaded"] = True
 
 
+@state_saver("CAS_STATE_FILE")
 def cas_save():
+    if not _CAS.get("loaded"):
+        return False
     try:
         with _cas_lock:
             data = json.dumps({"trades": _CAS["trades"][-800:], "scan": _CAS["scan"], "last": _CAS["last"]})
-        tmp = CAS_STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(data)
-        os.replace(tmp, CAS_STATE_FILE)
+        state_write(CAS_STATE_FILE, data)
+        return True
     except Exception as e:
         log_error(f"cascade state save: {e}")
+        return False
 
 
 def _cas_closed(sym, tf, sec, n, now):
@@ -35350,9 +35617,21 @@ def cas_open(m, c, t_hour, live_px=None):
           "part_r": pr, "part_f": pf, "part_done": False, "part": False,
           "until": t_hour + hold * 3600, "status": "OPEN", "result": None, "r": None, "exit": None, "t_out": None, "real": False,
           "rv": CAS_MODEL_VER, "ex": "binance" if bn_routed("cas") else "gate"}
-    if AUTOTRADE_ENABLED_CAS and live_px:
+    eligible = bool(AUTOTRADE_ENABLED_CAS and live_px)
+    tr["ex"] = "binance" if bn_routed("cas") else "gate"
+    if eligible and tr["ex"] == "binance":
+        tr["entry_pending"] = True
+    with _cas_lock:
+        if any(t["id"] == tr["id"] for t in _CAS["trades"]):
+            return False
+        _CAS["trades"].append(tr)
+    if not cas_save():
+        with _cas_lock:
+            _CAS["trades"].remove(tr)
+        return False
+    if eligible:
         try:
-            res = execute_autotrade("cas", sym, direction, live_px, sl, tp, extra={"каскад": f"оценка {c['score']}"},
+            res = execute_autotrade("cas", sym, direction, live_px, sl, tp, extra={"trade_id": tr["id"], "каскад": f"оценка {c['score']}"},
                                     risk_pct_override=MODULE_RISK_PCT.get("cas") or CAS_RISK_DEFAULT)
             tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
             if tr["real"]:
@@ -35360,17 +35639,15 @@ def cas_open(m, c, t_hour, live_px=None):
             tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
         except Exception as e:
             log_error(f"cascade autotrade {sym}: {e}")
-    with _cas_lock:
-        if any(t["id"] == tr["id"] for t in _CAS["trades"]):
-            return False
-        _CAS["trades"].append(tr)
+    if tr.get("entry_pending") and (tr.get("real") or (tr.get("autotrade") or {}).get("status") in ("SKIPPED", "DRY_RUN")):
+        tr.pop("entry_pending", None)
     cas_save()
     if TELEGRAM_ALERTS_CAS:
         pct = lambda p: (p - px) / px * 100
         send_telegram(f"{'🟢' if s > 0 else '🔴'} {sym.replace('_USDT', '')} {direction} · 🌊 Каскад EMA (1ч)\n"
                       f"вход по рынку ~{px:.6g} · стоп {sl:.6g} ({pct(sl):+.1f}%) · тейк {tp:.6g} ({pct(tp):+.1f}%) · держать до {hold} ч\n"
                       + (f"на {px + s * pr * risk:.6g} ({pct(px + s * pr * risk):+.1f}%) закрыть {round(pf * 100)}% и стоп в безубыток\n" if pr else "") +
-                      f"оценка модели {c['score']} · " + (("💰 сделка на Binance" if tr["ex"] == "binance" else "💰 сделка на Gate") if tr["real"] else "без сделки (только сигнал)"), category="cas")
+                      f"оценка модели {c['score']} · " + (("💰 сделка на Binance" if tr["ex"] == "binance" else "💰 сделка на Gate") if tr["real"] else ("⏳ вход Binance не подтверждён, проверяется" if tr.get("entry_pending") else "без сделки (только сигнал)")), category="cas")
     return True
 
 
@@ -35384,8 +35661,13 @@ def cas_settle(now=None):
         opn = [t for t in _CAS["trades"] if t["status"] == "OPEN"]
     for t in opn:
         try:
-            cs = [c for c in _cas_trade_candles(t, now)
-                  if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            if not _strategy_entry_ready("cas", t, cas_save):
+                continue
+            try:
+                cs = [c for c in _cas_trade_candles(t, now)
+                      if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            except Exception:
+                cs = []
             # Capped/partial Binance candle responses cannot stand in
             # for a complete uninterrupted hourly series. Never extend a
             # real Binance position past its holding limit due to missing data.
@@ -35397,7 +35679,7 @@ def cas_settle(now=None):
                         break
             no_data = not cs or cs[0]["time"] != t["hour"]
             if no_data:
-                if now > t["until"] + 6 * 3600 or (is_bn and t.get("real") and now >= t["until"]):
+                if t.get("close_pending") or now > t["until"] + 6 * 3600 or (is_bn and t.get("real") and now >= t["until"]):
                     if not _cas_close_confirmed(t, "no-data time exit"):
                         continue
                     with _cas_lock:
@@ -35511,20 +35793,24 @@ def cas_loop():
     while True:
         heartbeat("cas_loop")
         try:
+            now = time.time()
+            h = int(now // 3600 * 3600)
+            with _cas_lock:
+                opn = [t for t in _CAS["trades"] if t["status"] == "OPEN"]
+            for t in opn:
+                if t.get("entry_pending"):
+                    _strategy_entry_ready("cas", t, cas_save)
+            retry = any(t.get("close_pending") for t in opn)
+            if (h != last_hour and now - h >= 40) or retry:
+                cas_settle(now)
+            if h != last_hour and now - h >= 40:
+                if CAS_ENABLED:
+                    cas_scan_once(late=now - h >= 20 * 60)
+                last_hour = h
             if CAS_ENABLED:
-                now = time.time()
-                h = int(now // 3600 * 3600)
-                if h != last_hour and now - h >= 40:
-                    cas_settle(now)
-                    cas_scan_once(late=now - h >= 20 * 60)   # v0.99.676 — late: the virtual record only
-                    last_hour = h
-                # A failed confirmed close remains OPEN and is retried
-                # before attempting a partial, without waiting another hour.
-                with _cas_lock:
-                    pending_exit = any(t["status"] == "OPEN" and t.get("close_pending") for t in _CAS["trades"])
-                if pending_exit:
-                    cas_settle(now)
-                cas_part_tick()   # manage pre-existing real positions even if new entries are disabled
+                pass
+            with live_http():
+                cas_part_tick()
         except Exception as e:
             log_error(f"cas_loop: {e}")
             with _cas_lock:
@@ -35949,13 +36235,15 @@ def smc_load():
 @state_saver("SMC_STATE_FILE")
 def smc_save():
     if not _SMC.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _smc_lock:
             data = json.dumps({"trades": _SMC["trades"][-600:], "armed": _SMC["armed"], "armed_at": _SMC["armed_at"], "scan": _SMC["scan"]})
         state_write(SMC_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"smc state save: {e}")
+        return False
 
 
 def smc_score(m, f):
@@ -36039,24 +36327,36 @@ def smc_fire(a, t_touch, live_px=None, how=None):
     ch, hx = _close_stop_rule(m)   # v0.99.700 — the stop at a 4h close, the exchange's at the emergency one
     if ch:
         tr.update({"ch": ch, "hs": a["lv"] - a["side"] * hx * abs(a["lv"] - a["sl"])})
-    if AUTOTRADE_ENABLED_SMC and live_px and not tr.get("late"):
+    eligible = bool(AUTOTRADE_ENABLED_SMC and live_px and not tr.get("late"))
+    tr["ex"] = "binance" if bn_routed("smc") else "gate"
+    if eligible and tr["ex"] == "binance":
+        tr["entry_pending"] = True
+    with _smc_lock:
+        if any(t["id"] == tr["id"] for t in _SMC["trades"]):
+            return 
+        _SMC["trades"].append(tr)
+    if not smc_save():
+        with _smc_lock:
+            _SMC["trades"].remove(tr)
+        return 
+    if eligible:
         try:
-            res = execute_autotrade("smc", a["symbol"], direction, live_px, tr.get("hs", a["sl"]), a["tp"], extra={"smc": SMC_NAME.get(a["fam"], a["fam"]), "kx": hx},
+            res = execute_autotrade("smc", a["symbol"], direction, live_px, tr.get("hs", a["sl"]), a["tp"], extra={"trade_id": tr["id"], "smc": SMC_NAME.get(a["fam"], a["fam"]), "kx": hx},
                                     risk_pct_override=(MODULE_RISK_PCT.get("smc") or SMC_RISK_DEFAULT) * hx)
             tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
+            if tr["real"]:
+                tr["ex"] = (res or {}).get("ex") or tr["ex"]
             tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
         except Exception as e:
             log_error(f"smc autotrade {a['symbol']}: {e}")
-    with _smc_lock:
-        if any(t["id"] == tr["id"] for t in _SMC["trades"]):
-            return
-        _SMC["trades"].append(tr)
+    if tr.get("entry_pending") and (tr.get("real") or (tr.get("autotrade") or {}).get("status") in ("SKIPPED", "DRY_RUN")):
+        tr.pop("entry_pending", None)
     smc_save()
     if TELEGRAM_ALERTS_SMC:
         pct = lambda p: (p - a["lv"]) / a["lv"] * 100
         send_telegram(f"🧱 {a['symbol'].replace('_USDT', '')} {direction} · SMC: {SMC_NAME.get(a['fam'], a['fam'])} — лимитка на уровне\n"
                       f"вход {a['lv']:.6g} · стоп {a['sl']:.6g} ({pct(a['sl']):+.1f}%) · тейк {a['tp']:.6g} ({pct(a['tp']):+.1f}%) · держать до {hold} ч\n"
-                      f"оценка модели {a['score']} · " + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R от лимитки" if tr.get("late") else "без сделки (только сигнал)"))
+                      f"оценка модели {a['score']} · " + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R от лимитки" if tr.get("late") else ("⏳ вход Binance не подтверждён, проверяется" if tr.get("entry_pending") else "без сделки (только сигнал)")))
                       + (" · касание по минутной свече Binance" if how == "binance" else ""), category="smc")
 
 
@@ -36068,7 +36368,7 @@ def smc_watch_tick():
     now = time.time()
     if not armed or hour is None or now >= hour + 3600:
         return
-    px = mod_px_map("smc")   # v0.99.729 — Binance's when the trades are there
+    px = _strategy_live_prices("smc", "binance" if bn_routed("smc") else "gate")
     for a in armed:
         p = px.get(a["symbol"])
         how = limit_touched(a["symbol"], a["side"], a["lv"], p, hour)
@@ -36099,7 +36399,23 @@ def smc_settle(now=None):
     changed = False
     for t in opn:
         try:
-            cs = [c for c in mod_candles("smc", t["symbol"], "1h", t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            if not _strategy_entry_ready("smc", t, smc_save):
+                continue
+            try:
+                cs = [c for c in _strategy_trade_candles("smc", t, t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            except Exception:
+                cs = []
+            for i, c in enumerate(cs):
+                if c["time"] != t["hour"] + i * 3600:
+                    cs = cs[:i]
+                    break
+            if t.get("real") and ((not cs and t.get("close_pending")) or (len(cs) < int(t.get("hold") or 72) and now >= t["hour"] + int(t.get("hold") or 72) * 3600)):
+                if not _strategy_close_confirmed("smc", t, "no-data time exit", smc_save):
+                    continue
+                with _smc_lock:
+                    t.update({"status": "CLOSED", "result": "NO_DATA", "r": None, "t_out": int(now)})
+                changed = True
+                continue
             if not cs:
                 continue
             s, fill, sl, tp = t["side"], t["entry"], t["sl"], t["tp"]
@@ -36111,13 +36427,9 @@ def smc_settle(now=None):
             if not res:
                 continue
             kind, ex, k, _took = res
-            if kind == "LOSS" and ch and ex != t.get("hs") and t.get("real") and AUTOTRADE_ENABLED_SMC:   # the close stop: out at the market
-                log_error(f"smc close stop {t['symbol']}: {close_position_for_mode('smc', t['symbol'], t['direction'])}")
             r = s * (ex - fill) / risk - (SMC_FEE + SMC_FUND * (k + 1) / 24) * fill / risk
-            if kind == "TIME_EXIT" and t.get("real") and AUTOTRADE_ENABLED_SMC:
-                log_error(f"smc time exit {t['symbol']}: {close_position_for_mode('smc', t['symbol'], t['direction'])}")
-            elif t.get("real") and AUTOTRADE_ENABLED_SMC:   # v0.99.729
-                bno_settle_close("smc", t, kind)
+            if t.get("real") and not _strategy_close_confirmed("smc", t, kind, smc_save):
+                continue
             with _smc_lock:
                 t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(cs[k]["time"] + 3600), "r": round(r, 3)})
             changed = True
@@ -36137,24 +36449,28 @@ def smc_be_tick():
     is none from then"""
     now = time.time()
     with _smc_lock:
-        todo = [t for t in _SMC["trades"] if t["status"] == "OPEN" and t.get("real") and not t.get("be_done") and now >= t["hour"] + 7200
+        todo = [t for t in _SMC["trades"] if t["status"] == "OPEN" and t.get("real") and not t.get("be_done") and not t.get("close_pending") and now >= t["hour"] + 7200
                 and t.get("rv", 0) >= 4]
     changed = False
     h_now = int(now // 3600 * 3600)
     for t in todo:
         if t.get("be_chk") == h_now:   # once an hour a trade: a new closed candle comes only then
             continue
-        t["be_chk"] = h_now
         try:
             s, lvl = t["side"], t["entry"] + t["side"] * SMC_BE_R * abs(t["entry"] - t["sl"])
-            cs = [c for c in mod_candles("smc", t["symbol"], "1h", t["hour"] + 3600, int(now))
+            cs = [c for c in _strategy_trade_candles("smc", t, t["hour"] + 3600, int(now))
                   if c["time"] >= t["hour"] + 3600 and c["time"] + 3600 <= now]
             hit = next((c for c in cs if ((c["high"] >= lvl) if s > 0 else (c["low"] <= lvl))), None)
             if not hit:
+                if cs and cs[-1]["time"] == h_now - 3600:
+                    t["be_chk"] = h_now
                 continue
             note = part_take_on_exchange("smc", t, 0.0)
+            if not _strategy_partial_ok(note):
+                continue
             with _smc_lock:
                 t["be_done"] = True
+            smc_save()
             changed = True
             log_error(f"smc break-even {t['symbol']}: {note} (+{SMC_BE_R:g}R in the hour {hit['time']})")
             if TELEGRAM_ALERTS_SMC and note != "no position":
@@ -36176,18 +36492,25 @@ def smc_loop():
     while True:
         heartbeat("smc_loop")
         try:
+            now = time.time()
+            h = int(now // 3600 * 3600)
+            with _smc_lock:
+                opn = [t for t in _SMC["trades"] if t["status"] == "OPEN"]
+            for t in opn:
+                if t.get("entry_pending"):
+                    _strategy_entry_ready("smc", t, smc_save)
+            retry = any(t.get("close_pending") for t in opn)
+            if (h != last_hour and now - h >= 20) or retry:
+                smc_settle(now)
+            if h != last_hour and now - h >= 20:
+                if SMC_ENABLED:
+                    smc_arm(late=now - h >= 20 * 60)
+                last_hour = h
             if SMC_ENABLED:
-                now = time.time()
-                h = int(now // 3600 * 3600)
-                if h != last_hour and now - h >= 20:   # a new hour: settle the past one, arm this one
-                    smc_settle(now)
-                    smc_arm(late=now - h >= 20 * 60)   # a restart late in the hour: scanned at once, reached levels left out
-                    last_hour = h
                 with live_http():
                     smc_watch_tick()
-                if AUTOTRADE_ENABLED_SMC:   # v0.99.719
-                    with live_http():
-                        smc_be_tick()
+            with live_http():
+                smc_be_tick()
         except Exception as e:
             log_error(f"smc_loop: {e}")
             with _smc_lock:
@@ -36315,13 +36638,15 @@ def htf_load():
 @state_saver("HTF_STATE_FILE")
 def htf_save():
     if not _HTF.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _htf_lock:
             data = json.dumps({"trades": _HTF["trades"][-600:], "armed": _HTF["armed"], "armed_at": _HTF["armed_at"], "scan": _HTF["scan"]})
         state_write(HTF_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"htf state save: {e}")
+        return False
 
 
 def htf_scores(m, f):
@@ -36416,25 +36741,37 @@ def htf_fire(a, t_touch, live_px=None, how=None):
     ch, hx = _close_stop_rule(m)
     if ch:
         tr.update({"ch": ch, "hs": a["lv"] - hx * risk_plan})
-    if AUTOTRADE_ENABLED_HTF and live_px and not tr.get("late"):
+    eligible = bool(AUTOTRADE_ENABLED_HTF and live_px and not tr.get("late"))
+    tr["ex"] = "binance" if bn_routed("htf") else "gate"
+    if eligible and tr["ex"] == "binance":
+        tr["entry_pending"] = True
+    with _htf_lock:
+        if any(t["id"] == tr["id"] for t in _HTF["trades"]):
+            return 
+        _HTF["trades"].append(tr)
+    if not htf_save():
+        with _htf_lock:
+            _HTF["trades"].remove(tr)
+        return 
+    if eligible:
         try:
-            res = execute_autotrade("htf", a["symbol"], "LONG", live_px, tr.get("hs", a["sl"]), a["tp"], extra={"htf": HTF_NAME.get(a["fam"], a["fam"]), "kx": hx},
+            res = execute_autotrade("htf", a["symbol"], "LONG", live_px, tr.get("hs", a["sl"]), a["tp"], extra={"trade_id": tr["id"], "htf": HTF_NAME.get(a["fam"], a["fam"]), "kx": hx},
                                     risk_pct_override=(MODULE_RISK_PCT.get("htf") or HTF_RISK_DEFAULT) * hx)
             tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
+            if tr["real"]:
+                tr["ex"] = (res or {}).get("ex") or tr["ex"]
             tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
         except Exception as e:
             log_error(f"htf autotrade {a['symbol']}: {e}")
-    with _htf_lock:
-        if any(t["id"] == tr["id"] for t in _HTF["trades"]):
-            return
-        _HTF["trades"].append(tr)
+    if tr.get("entry_pending") and (tr.get("real") or (tr.get("autotrade") or {}).get("status") in ("SKIPPED", "DRY_RUN")):
+        tr.pop("entry_pending", None)
     htf_save()
     if TELEGRAM_ALERTS_HTF:
         pct = lambda p: (p - a["lv"]) / a["lv"] * 100
         send_telegram(f"📏 {a['symbol'].replace('_USDT', '')} LONG · HTF: {HTF_NAME.get(a['fam'], a['fam'])} — цена прошла уровень на 0.1%\n"
                       f"вход {a['lv']:.6g} · стоп по закрытию {'дня' if ch >= 24 else f'{ch}ч'} {a['sl']:.6g} ({pct(a['sl']):+.1f}%) · аварийный {tr.get('hs', a['sl']):.6g} ({pct(tr.get('hs', a['sl'])):+.1f}%)"
                       f" · тейк {a['tp']:.6g} ({pct(a['tp']):+.1f}%) · держать до {hold} ч\n"
-                      + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R выше уровня" if tr.get("late") else "без сделки (только сигнал)")),
+                      + ("💰 сделка на бирже" if tr["real"] else (f"без сделки: цена уже на {tr['late']}R выше уровня" if tr.get("late") else ("⏳ вход Binance не подтверждён, проверяется" if tr.get("entry_pending") else "без сделки (только сигнал)"))),
                       category="htf")
 
 
@@ -36456,7 +36793,7 @@ def htf_watch_tick():
     now = time.time()
     if not armed or hour is None or now >= hour + 3600:
         return
-    px = mod_px_map("htf")
+    px = _strategy_live_prices("htf", "binance" if bn_routed("htf") else "gate")
     for a in armed:
         p = px.get(a["symbol"])
         how = htf_touched(a["symbol"], a["trig"], p, hour)
@@ -36487,7 +36824,23 @@ def htf_settle(now=None):
     changed = False
     for t in opn:
         try:
-            cs = [c for c in mod_candles("htf", t["symbol"], "1h", t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            if not _strategy_entry_ready("htf", t, htf_save):
+                continue
+            try:
+                cs = [c for c in _strategy_trade_candles("htf", t, t["hour"], int(now)) if c["time"] + 3600 <= now and c["time"] >= t["hour"]]
+            except Exception:
+                cs = []
+            for i, c in enumerate(cs):
+                if c["time"] != t["hour"] + i * 3600:
+                    cs = cs[:i]
+                    break
+            if t.get("real") and ((not cs and t.get("close_pending")) or (len(cs) < int(t.get("hold") or 96) and now >= t["hour"] + int(t.get("hold") or 96) * 3600)):
+                if not _strategy_close_confirmed("htf", t, "no-data time exit", htf_save):
+                    continue
+                with _htf_lock:
+                    t.update({"status": "CLOSED", "result": "NO_DATA", "r": None, "t_out": int(now)})
+                changed = True
+                continue
             if not cs:
                 continue
             fill, sl, tp = t["entry"], t["sl"], t["tp"]
@@ -36499,13 +36852,9 @@ def htf_settle(now=None):
             if not res:
                 continue
             kind, ex, k, _took = res
-            if kind == "LOSS" and ch and ex != t.get("hs") and t.get("real") and AUTOTRADE_ENABLED_HTF:   # the close stop: out at the market
-                log_error(f"htf close stop {t['symbol']}: {close_position_for_mode('htf', t['symbol'], t['direction'])}")
             r = (ex - fill) / risk - (SMC_FEE + SMC_FUND * (k + 1) / 24) * fill / risk
-            if kind == "TIME_EXIT" and t.get("real") and AUTOTRADE_ENABLED_HTF:
-                log_error(f"htf time exit {t['symbol']}: {close_position_for_mode('htf', t['symbol'], t['direction'])}")
-            elif t.get("real") and AUTOTRADE_ENABLED_HTF:
-                bno_settle_close("htf", t, kind)
+            if t.get("real") and not _strategy_close_confirmed("htf", t, kind, htf_save):
+                continue
             with _htf_lock:
                 t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(cs[k]["time"] + 3600), "r": round(r, 3)})
             changed = True
@@ -36528,13 +36877,21 @@ def htf_loop():
     while True:
         heartbeat("htf_loop")
         try:
-            if HTF_ENABLED:
-                now = time.time()
-                h = int(now // 3600 * 3600)
-                if h != last_hour and now - h >= 25:   # a new hour: settle the past one, arm this one
-                    htf_settle(now)
+            now = time.time()
+            h = int(now // 3600 * 3600)
+            with _htf_lock:
+                opn = [t for t in _HTF["trades"] if t["status"] == "OPEN"]
+            for t in opn:
+                if t.get("entry_pending"):
+                    _strategy_entry_ready("htf", t, htf_save)
+            retry = any(t.get("close_pending") for t in opn)
+            if (h != last_hour and now - h >= 25) or retry:
+                htf_settle(now)
+            if h != last_hour and now - h >= 25:
+                if HTF_ENABLED:
                     htf_arm(late=now - h >= 20 * 60)
-                    last_hour = h
+                last_hour = h
+            if HTF_ENABLED:
                 with live_http():
                     htf_watch_tick()
         except Exception as e:
@@ -36672,14 +37029,16 @@ def cfl_load():
 @state_saver("CFL_STATE_FILE")
 def cfl_save():
     if not _CFL.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _cfl_lock:
             data = json.dumps({k: _CFL[k] for k in ("trades", "days", "cool", "first", "scan", "last_bar")} | {"trades": _CFL["trades"][-600:]},
                               separators=(",", ":"))
         state_write(CFL_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"cfl state save: {e}")
+        return False
 
 
 # ---- the research's indicators (ev3_engine / lv_engine), pure Python ----
@@ -37185,24 +37544,31 @@ def cfl_open(c, t_close, m):
         tr["late"] = round(abs(live - tr["entry"]) / abs(tr["entry"] - tr["sl"]), 2)
     if time.time() - t_close > 15 * 60:   # the scan of an old close (the bot was off): the record only
         tr["rt"] = True
-    if AUTOTRADE_ENABLED_CFL and live and tr.get("entry") and not tr.get("late") and not tr.get("rt"):   # v0.99.740 — the real trade at the market
+    tr["ex"]="binance" if bn_routed("cfl") else "gate"
+    want=bool(AUTOTRADE_ENABLED_CFL and live and tr.get("entry") and not tr.get("late") and not tr.get("rt"))
+    if want and tr["ex"]=="binance":tr["entry_pending"]=True
+    with _cfl_lock:
+        if any(t["id"]==tr["id"] for t in _CFL["trades"]):return False
+        _CFL["trades"].append(tr)
+    saved=cfl_save()
+    if want and saved:   # v0.99.740 — the real trade at the market
         try:
             hx = float(tr.get("hx") or 1.0)
-            res = execute_autotrade("cfl", sym, tr["direction"], live, tr.get("hs", tr["sl"]), tr["tp"], extra={"cfl": cfl_fam_ru(c["fam"]), "kx": hx},
+            res = execute_autotrade("cfl", sym, tr["direction"], live, tr.get("hs", tr["sl"]), tr["tp"], extra={"cfl": cfl_fam_ru(c["fam"]), "kx": hx, "trade_id":tr["id"]},
                                     risk_pct_override=(MODULE_RISK_PCT.get("cfl") or CFL_RISK_DEFAULT) * hx)
-            tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-            tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
+            status=(res or {}).get("status")
+            if not tr.get("real") or status in ("OPENED","OPENED_TP_SL_FAILED"):
+                tr["real"]=status in ("OPENED","OPENED_TP_SL_FAILED")
+                tr["autotrade"]={"status":status,"detail":str((res or {}).get("detail") or "")[:200]}
+            if tr.get("real") or status in ("SKIPPED","DRY_RUN"):tr.pop("entry_pending",None)
         except Exception as e:
             log_error(f"cfl autotrade {sym}: {e}")
-    with _cfl_lock:
-        if any(t["id"] == tr["id"] for t in _CFL["trades"]):
-            return False
-        _CFL["trades"].append(tr)
+    if want:cfl_save()
     if TELEGRAM_ALERTS_CFL:
         send_telegram(f"🔄 {sym.replace('_USDT', '')} {tr['direction']} · Классика наоборот: против сигнала «{cfl_fam_ru(c['fam'])}» "
                       f"({'лонг' if c['S'] > 0 else 'шорт'})\n" + (f"вход {tr['entry']:.6g} · стоп {tr['sl']:.6g} · тейк {tr['tp']:.6g} · " if tr.get("entry") else "")
                       + (f"аварийный {tr['hs']:.6g} · стоп по закрытию {'дня' if int(tr.get('ch') or 0) >= 24 else str(int(tr.get('ch') or 0)) + 'ч'} · " if tr.get("hs") else "")
-                      + f"до {tr['hold']} ч\n" + ("💰 сделка на бирже" if tr["real"] else "без сделки (только сигнал)"), category="cfl")
+                      + f"до {tr['hold']} ч\n" + ("💰 сделка на бирже" if tr["real"] else ("Binance: вход ещё проверяется" if tr.get("entry_pending") else "без сделки (только сигнал)")), category="cfl")
     return True
 
 
@@ -37212,6 +37578,19 @@ def cfl_set_fill(tr, fill_bn, r):
     ch, hx = _close_stop_rule({"rule": r})   # v0.99.741 — the stop at the 1d close, the emergency one (hx x the stop) on the exchange; v0.99.777 — at the 4h close (the rule's stop_close_h)
     if ch:
         tr.update({"ch": ch, "hx": hx, "hs": fill - tr["side"] * hx * risk})
+
+
+def _cfl_finish(t,outcome):
+    if t.get("real") or bno_has_trade("cfl",t):
+        with _cfl_lock:t["close_pending"]=dict(outcome)
+        if not cfl_save():return False
+        rc=close_position_for_mode("cfl",t["symbol"],t["direction"],trade=t) or {}
+        if not rc.get("ok"):return False
+    with _cfl_lock:
+        t.update(outcome);t.pop("close_pending",None);t.pop("entry_pending",None)
+    if not cfl_save():return False
+    notify_trade_result("cfl",t["symbol"],t["direction"],t["entry"],outcome["exit"],outcome["result"],outcome["r"],real=bool(t.get("real")),note=f"против: {cfl_fam_ru(t['fam'])}")
+    return True
 
 
 def cfl_settle(now=None):
@@ -37225,6 +37604,10 @@ def cfl_settle(now=None):
     changed = False
     for t in opn:
         try:
+            if (t.get("ex")=="binance" or t.get("entry_pending")) and bno_trade_pending("cfl",t):continue
+            if t.get("close_pending"):
+                if not _cfl_finish(t,t["close_pending"]):continue
+                changed=True;continue
             h = cfl_klines(t["bsym"], "1h", min(1500, int((now - t["t_in"]) // 3600) + 3))
             cs = [(tt, o / t["scl"], hh / t["scl"], ll / t["scl"], cc / t["scl"]) for tt, o, hh, ll, cc in zip(*h[:5]) if tt >= t["t_in"] and tt + 3600 <= now]
             if t.get("entry") is None:
@@ -37240,16 +37623,8 @@ def cfl_settle(now=None):
                 continue
             kind, ex, k, _took = res
             rr = s * (ex - fill) / risk - (SMC_FEE + SMC_FUND * (k + 1) / 24) * fill / risk
-            if kind == "LOSS" and ch and ex != t.get("hs") and t.get("real"):   # the close stop: out at the market
-                log_error(f"cfl close stop {t['symbol']}: {close_position_for_mode('cfl', t['symbol'], t['direction'])}")
-            elif kind == "TIME_EXIT" and t.get("real"):
-                log_error(f"cfl time exit {t['symbol']}: {close_position_for_mode('cfl', t['symbol'], t['direction'])}")
-            elif t.get("real"):
-                bno_settle_close("cfl", t, kind)
-            with _cfl_lock:
-                t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(cs[k][0] + 3600), "r": round(rr, 3)})
-            changed = True
-            notify_trade_result("cfl", t["symbol"], t["direction"], fill, ex, kind, round(rr, 3), real=bool(t.get("real")), note=f"против: {cfl_fam_ru(t['fam'])}")
+            outcome={"status":"CLOSED","result":kind,"exit":ex,"t_out":int(cs[k][0]+3600),"r":round(rr,3)}
+            if _cfl_finish(t,outcome):changed=True
         except Exception as e:
             log_error(f"cfl trade {t.get('symbol')}: {e}")
     if changed:
@@ -37267,14 +37642,17 @@ def cfl_loop():
     while True:
         heartbeat("cfl_loop")
         try:
+            now=time.time()
             if CFL_ENABLED:
-                now = time.time()
-                b = int(now // 14400 * 14400)
-                if b != _CFL.get("last_bar") and now - b >= 60:
-                    cfl_scan(b)
-                h = int(now // 3600 * 3600)
-                if h != last_settle and now - h >= 90:
-                    cfl_settle(now); last_settle = h
+                b=int(now//14400*14400)
+                if b!=_CFL.get("last_bar") and now-b>=60:cfl_scan(b)
+            with _cfl_lock:
+                managing=any(t.get("status")=="OPEN" and (t.get("real") or t.get("entry_pending") or t.get("close_pending")) for t in _CFL["trades"])
+                retry=any(t.get("close_pending") for t in _CFL["trades"])
+            if CFL_ENABLED or managing:
+                h=int(now//3600*3600)
+                if retry or (h!=last_settle and now-h>=90):
+                    cfl_settle(now);last_settle=h
         except Exception as e:
             log_error(f"cfl_loop: {e}")
             with _cfl_lock:
@@ -37823,7 +38201,9 @@ def bnf_order_by_cid(bsym, cid):
     except BinanceError as e:
         if e.code != -2013:
             raise
-    rows = bnf_req("GET", "/fapi/v1/allOrders", {"symbol": bsym, "limit": 50}) or []
+    rows = bnf_req("GET", "/fapi/v1/allOrders", {"symbol": bsym, "limit": 50})
+    if not isinstance(rows,list) or any(not isinstance(r,dict) for r in rows):
+        raise RuntimeError("Binance: неполная история ордеров")
     return next((r for r in rows if str(r.get("clientOrderId")) == str(cid)), None)
 
 
@@ -37898,15 +38278,21 @@ def bnf_account():
 
 
 def bnf_positions():
-    """{bsym: [{"amt", "entry", "mark", "pside"}]} — the open ones"""
-    out = {}
-    for p in bnf_any("GET", ["/fapi/v3/positionRisk", "/fapi/v2/positionRisk"]) or []:
-        amt = float(p.get("positionAmt") or 0)
+    rows=bnf_any("GET",["/fapi/v3/positionRisk","/fapi/v2/positionRisk"])
+    if not isinstance(rows,list):
+        raise RuntimeError("Binance: неполный ответ о позициях")
+    out={}
+    for p in rows:
+        if not isinstance(p,dict) or not p.get("symbol") or "positionAmt" not in p:
+            raise RuntimeError("Binance: неполная позиция")
+        amt=float(p["positionAmt"])
+        if not math.isfinite(amt):raise RuntimeError("Binance: неверный объём")
         if amt:
-            out.setdefault(p["symbol"], []).append({"amt": amt, "entry": float(p.get("entryPrice") or 0), "mark": float(p.get("markPrice") or 0),
-                                                    "pside": p.get("positionSide") or "BOTH"})
+            side=p.get("positionSide") or "BOTH"
+            if side not in ("BOTH","LONG" if amt>0 else "SHORT"):
+                raise RuntimeError("Binance: неверная сторона")
+            out.setdefault(p["symbol"],[]).append({"amt":amt,"entry":float(p.get("entryPrice") or 0),"mark":float(p.get("markPrice") or 0),"pside":side})
     return out
-
 
 def bnf_dual():
     """the account's position mode; a hedge-mode account is switched to one-way when it has nothing open (else the orders
@@ -38449,19 +38835,23 @@ def dlm_load():
 @state_saver("DLM_STATE_FILE")
 def dlm_save():
     if not _DLM.get("loaded"):   # v0.99.791 — never the empty state over the file before it is read
-        return
+        return False
     try:
         with _dlm_lock:
             # v0.99.786 — every OPEN order and every one with a real limit on the exchange kept (was: the last 400 only — an
             # older armed limit fell out of the file, and after a restart the bot no longer knew its own limit on Binance)
-            keep = [o for o in _DLM["orders"] if o["status"] == "OPEN" or (o.get("real") or {}).get("id")]
-            rest = [o for o in _DLM["orders"] if not (o["status"] == "OPEN" or (o.get("real") or {}).get("id"))][-400:]
+            keep = [o for o in _DLM["orders"] if o["status"] == "OPEN" or o.get("cid") or (o.get("real") or {}).get("id")]
+            rest = [o for o in _DLM["orders"] if not (o["status"] == "OPEN" or o.get("cid") or (o.get("real") or {}).get("id"))][-400:]
             ids = {id(o) for o in keep + rest}
-            data = json.dumps({"orders": [o for o in _DLM["orders"] if id(o) in ids], "trades": _DLM["trades"][-3000:], "scan": _DLM["scan"], "bar_done": _DLM.get("bar_done"),
+            trades = _DLM["trades"]
+            ids_t = {id(t) for t in trades[-3000:]} | {id(t) for t in trades if t.get("status") == "OPEN" or (t.get("real") or {}).get("close_pending")}
+            data = json.dumps({"orders": [o for o in _DLM["orders"] if id(o) in ids], "trades": [t for t in trades if id(t) in ids_t], "scan": _DLM["scan"], "bar_done": _DLM.get("bar_done"),
                                "boost": _DLM.get("boost")})
         state_write(DLM_STATE_FILE, data)   # v0.99.791
+        return True
     except Exception as e:
         log_error(f"dlm state save: {e}")
+        return False
 
 
 def _dlm_closed(sym, tf, sec, n, now):
@@ -38573,6 +38963,8 @@ def mod_why_virtual(t, auto):
     if t.get("real"):
         return None
     at = t.get("autotrade") or {}
+    if t.get("entry_pending") or at.get("status")=="PENDING":
+        return "Binance: ответ входа проверяется; не считается отказом"
     if at.get("status") in ("SKIPPED", "ERROR", "FAILED", "BLOCKED", "REJECTED") or (at.get("status") and at.get("detail")):
         return (str(at.get("detail") or at.get("status")))[:200]
     if not auto:
@@ -38906,11 +39298,16 @@ def _dlm_open_trade(o, t_fill_bar, fill, real=None, t1h=None):
                    "t1h": int(t1h if t1h is not None else time.time() // 3600 * 3600),
                    "ch": int(st.get("close_h") or 1)})   # v0.99.694 — the stop checked at the close of a candle of ch hours (the chart's)
     with _dlm_lock:
-        if any(t["id"] == tr["id"] for t in _DLM["trades"]):
-            return None
-        _DLM["trades"].append(tr)
+        existing = next((t for t in _DLM["trades"] if t["id"] == tr["id"]), None)
+        if existing is not None:
+            if not real or real.get("ex") != "binance" or existing.get("real"):
+                return None
+            # A legacy lost-ACK paper record of this exact signal is superseded by its exchange fill.
+            existing.clear(); existing.update(tr); tr = existing
+        else:
+            _DLM["trades"].append(tr)
         for x in _DLM["orders"]:   # the other orders of this coin & side: blocked while the trade is open (a real one: the
-            if x["symbol"] == o["symbol"] and x["side"] == s and x["status"] == "OPEN" and x is not o and not (x.get("real") or {}).get("id"):
+            if x["symbol"] == o["symbol"] and x["side"] == s and x["status"] == "OPEN" and x is not o and not x.get("cid") and not (x.get("real") or {}).get("id"):
                 x["status"] = "SKIP"   # exchange tick cancels it — a position is on the coin now)
         o["status"] = "FILLED"
     return tr
@@ -39037,7 +39434,7 @@ def dlm_settle(now):
     """after each bar: the virtual orders filled by it (the candle reached the limit), the expired ones out, and the
     virtual trades walked on the candles of their chart — the stop first, no take in the fill bar, out after `hold` bars"""
     with _dlm_lock:
-        orders = [o for o in _DLM["orders"] if o["status"] == "OPEN" and not (o.get("real") or {}).get("id")]
+        orders = [o for o in _DLM["orders"] if o["status"] == "OPEN" and not o.get("cid") and not (o.get("real") or {}).get("id")]
     hits = []
     for o in orders:
         try:
@@ -39080,7 +39477,7 @@ def dlm_settle(now):
         except Exception as e:
             log_error(f"dlm trade {t.get('symbol')}: {e}")
     with _dlm_lock:   # the order book of the module: only the live ones and a short history
-        _DLM["orders"] = [o for o in _DLM["orders"] if o["status"] == "OPEN" or now - o["t0"] < max(6 * 3600, 6 * int(o.get("bs") or 900))]
+        _DLM["orders"] = [o for o in _DLM["orders"] if o["status"] == "OPEN" or o.get("cid") or ((o.get("real") or {}).get("id") and o["status"] == "OPEN") or now - o["t0"] < max(6 * 3600, 6 * int(o.get("bs") or 900))]
     dlm_save()
 
 
@@ -39173,6 +39570,8 @@ def _dlm_prices(syms):
 def _dlm_cancel_back(o):
     """an armed real limit off the exchange, the order back to waiting -> True; filled meanwhile -> False (the tick takes it)"""
     r = o["real"]
+    if r.get("entry_confirmed_fill"):
+        return False
     if r.get("ex") == "binance":
         if not bnf_cancel(r["bsym"], "order", r["id"]):
             return False
@@ -39293,7 +39692,7 @@ def _dlm_arm(now):
     away again comes off; the price through a waiting order's level: placed now if there is room (it fills at once, at
     the price or better), else no trade — the coin was busy / the side full when the price came, as in the research."""
     with _dlm_lock:
-        wait = [o for o in _DLM["orders"] if o["status"] == "OPEN" and o.get("real") is None and int(o.get("bs") or 900) != 900 and now < o["until"]
+        wait = [o for o in _DLM["orders"] if o["status"] == "OPEN" and not o.get("cid") and o.get("real") is None and int(o.get("bs") or 900) != 900 and now < o["until"]
                 and not o.get("cu")]   # v0.99.715 — a catch-up order waits for the loop's settle
         armed = [o for o in _DLM["orders"] if o["status"] == "OPEN" and (o.get("real") or {}).get("id") and int(o.get("bs") or 900) != 900]
     if not wait and not armed:
@@ -39331,6 +39730,9 @@ def _dlm_arm(now):
                 armed.remove(a)
             dlm_real_place(o)
         except Exception as e:
+            if o.get("cid"):
+                log_error(f"dlm entry awaiting confirmation {o['symbol']}: {e}")
+                continue
             if (o.get("real") or {}).get("id"):   # v0.99.792 — the limit stands (the error came after it): never dropped
                 log_error(f"dlm place {o['symbol']} after the limit: {e}")
                 armed.append(o)
@@ -39636,7 +40038,7 @@ def trade_exchange(mode, t):
         rec = _BNO["pos"].get(t.get("symbol"))
         if rec and rec.get("mode") == mode and ("LONG" if rec["side"] > 0 else "SHORT") == t.get("direction"):
             return "binance"
-    return "gate" if t.get("real") else ("binance" if bn_routed(mode) else "gate")
+    return "binance" if bn_routed(mode) else "gate"
 
 
 def bn_map_any(sym):
@@ -39666,16 +40068,284 @@ def _bnf_lev_cap_learn(ex):
 
 # Shared Binance-only execution for the three migrated market-entry modules.
 # A persisted pending client id blocks duplicate submission across restarts.
-def _bno_owned(rec, positions):
-    rows = positions.get(rec["bsym"]) or []
-    if not rows:
-        return None, False
-    matching = [p for p in rows if (p["amt"] > 0) == (rec["side"] > 0)]
-    if len(rows) != 1 or len(matching) != 1 or abs(matching[0]["amt"]) > float(rec.get("qty") or 0) + 1e-9:
-        return None, True
-    return matching[0], False
+# v0.99.803: preserve confirmed exchange fills and ownership across lost ACK.
+_BNO_TRADE_STORES = {"prv":("_PRX","_prx_lock","prx_save"),"smc":("_SMC","_smc_lock","smc_save"),
+    "emw":("_EMX","_emx_lock","emx_save"),"htf":("_HTF","_htf_lock","htf_save"),"cfl":("_CFL","_cfl_lock","cfl_save"),
+    "neuro":("_NX","_nx_lock","nx_save"),"cas":("_CAS","_cas_lock","cas_save"),"rbx":("_RBX","_rbx_lock","rbx_save")}
 
-def _bno_migrated_open(mode, symbol, direction, e, slp, tpp, scl, info, tiers, cap, mmr, acct, dual, risk):
+
+def _bno_match_trade(rec, mode, t):
+    if not rec or rec.get("mode")!=mode:
+        return False
+    direction="LONG" if rec.get("side",0)>0 else "SHORT"
+    if t.get("direction") and t["direction"]!=direction:
+        return False
+    if rec.get("trade_id"):
+        return t.get("id")==rec["trade_id"]
+    return bool(t.get("real") and t.get("ex")!="gate")
+
+
+def bno_has_trade(mode,t):
+    with _bno_lock:
+        return _bno_match_trade(_BNO["pos"].get(t.get("symbol")),mode,t)
+
+
+def bno_trade_pending(mode,t):
+    with _bno_lock:
+        if not _BNO.get("loaded"):
+            return True
+        rr=_BNO["pos"].get(t.get("symbol"))
+        return bool(_bno_match_trade(rr,mode,t) and (rr.get("pending") or rr.get("entry_link_pending") or not t.get("real")))
+
+
+def _bno_reserved(bsym):
+    with _bno_lock:
+        return any(r.get("bsym")==bsym for r in _BNO["pos"].values())
+
+
+def _bno_dlm_reserved(bsym,sym):
+    with _dlm_lock:
+        for o in _DLM["orders"]:
+            r=o.get("real") or {}
+            if o.get("status")=="OPEN" and ((r.get("ex")=="binance" and r.get("bsym")==bsym and r.get("id"))
+                    or (o.get("cid") and (o.get("symbol")==sym or r.get("bsym")==bsym or (o.get("cid_ctx") or {}).get("bsym")==bsym))):
+                return True
+    return False
+
+
+def _bno_adopt(symbol,rec):
+    """Link proved entry to the exact durable strategy trade. No market
+    exit just because the original acknowledgement was lost."""
+    mode=rec["mode"]; ident=rec.get("trade_id"); cfg=_BNO_TRADE_STORES.get(mode)
+    if not cfg or not ident:
+        return False
+    st,lk,save=(globals()[k] for k in cfg)
+    if not st.get("loaded"):
+        return False
+    with lk:
+        t=next((x for x in st.get("trades",[]) if x.get("id")==ident and x.get("symbol")==symbol and
+                x.get("status") in ("OPEN","PENDING") and _bno_match_trade(rec,mode,x)),None)
+        if t is None:
+            return False
+        t.update(real=True, ex="binance",entry_pending=bool(rec.get("pending")),
+                 entry_real=rec["entry"]/float(rec.get("scl") or 1),entry_real_t=rec.get("entry_t") or rec["t"],
+                 entry_order_id=rec.get("entry_id"),
+                 autotrade={"status":"OPENED" if rec.get("sl_id") and rec.get("tp_id") else "OPENED_TP_SL_FAILED",
+                            "detail":"Binance: исполнение подтверждено по client ID; запись сделки связана"})
+    if save() is False:
+        return False
+    if not rec.get("pending"):
+        rec.pop("entry_link_pending",None)
+        rec.pop("lost_ack",None)
+        bno_save()
+    return True
+
+
+def _bno_record_unfilled(symbol,rec,detail):
+    cfg=_BNO_TRADE_STORES.get(rec.get("mode"))
+    if cfg and rec.get("trade_id"):
+        st,lk,save=(globals()[k] for k in cfg)
+        if st.get("loaded"):
+            with lk:
+                t=next((x for x in st.get("trades",[]) if x.get("id")==rec["trade_id"] and x.get("symbol")==symbol),None)
+                if t is not None and not t.get("real"):
+                    t.update(entry_pending=False,autotrade={"status":"SKIPPED","detail":detail})
+            save()
+    with _bno_lock:
+        if _BNO["pos"].get(symbol) is rec:
+            _BNO["pos"].pop(symbol,None)
+    bno_save()
+
+
+def _bno_owned(rec, positions):
+    rows=positions.get(rec["bsym"]) or []
+    if not rows:
+        return None,False
+    matching=[p for p in rows if (p["amt"]>0)==(rec["side"]>0)]
+    if len(rows)!=1 or len(matching)!=1 or abs(matching[0]["amt"])>float(rec.get("qty") or 0)+1e-9:
+        return None,True
+    p=matching[0]
+    if rec.get("entry_px_verified") and p.get("entry") and rec.get("entry"):
+        if abs(float(p["entry"])-float(rec["entry"]))>max(2*float(rec.get("tick") or 0),abs(float(rec["entry"]))*1e-6):
+            return None,True
+    return p,False
+
+
+def _bno_order_reply(symbol,rec,x):
+    if not isinstance(x,dict):
+        return False
+    if x.get("clientOrderId") and x["clientOrderId"]!=rec.get("pending"):
+        raise ValueError("Binance: wrong client order ID")
+    if x.get("symbol") and x["symbol"]!=rec["bsym"]:
+        raise ValueError("Binance: wrong order symbol")
+    qty=float(x.get("executedQty") or 0)
+    if not math.isfinite(qty) or qty<=0:
+        return False
+    avg=float(x.get("avgPrice") or 0)
+    if avg>0 and math.isfinite(avg):
+        rec["entry"]=avg;rec["entry_px_verified"]=True
+    rec["qty"]=qty
+    rec["entry_id"]=str(x.get("orderId") or "")
+    tt=int(float(x.get("updateTime") or x.get("time") or time.time()*1000)/1000)
+    rec.setdefault("entry_t",tt)
+    rec["entry_link_pending"]=True
+    if x.get("status") in ("FILLED","CANCELED","EXPIRED","REJECTED","EXPIRED_IN_MATCH"):
+        rec.pop("pending",None)
+    bno_save()
+    return True
+
+
+def _bno_active_condition(rec,kind):
+    """Observe protective orders, including a lost creation reply."""
+    bs=rec["bsym"]
+    op=bnf_req("GET","/fapi/v1/openOrders",{"symbol":bs})
+    al=bnf_req("GET","/fapi/v1/openAlgoOrders",{"symbol":bs})
+    if isinstance(al,dict):
+        al=al.get("orders") if "orders" in al else al.get("rows")
+    op=_tg_order_rows(op)
+    al=_tg_order_rows(al,algo=True)
+    side="SELL" if rec["side"]>0 else "BUY"
+    ps=("LONG" if rec["side"]>0 else "SHORT") if rec.get("dual") else "BOTH"
+    found=[]
+    for k,rs in (("order",op),("algo",al)):
+        for x in rs:
+            if x.get("symbol")!=bs or x.get("side")!=side or x.get("positionSide","BOTH")!=ps:
+                continue
+            typ=x.get("orderType") or x.get("type") or x.get("origType")
+            if typ!=kind or not _tg_bool(x.get("closePosition")):
+                continue
+            st=x.get("algoStatus") if k=="algo" else x.get("status")
+            if st not in ("NEW","PARTIALLY_FILLED"):
+                if st not in ("CANCELED","EXPIRED","REJECTED","FILLED","FINISHED"):
+                    raise RuntimeError("Binance: protection trigger in transition")
+                continue
+            oid=x.get("algoId") if k=="algo" else x.get("orderId")
+            if oid:
+                found.append((k,str(oid)))
+    return found[0] if len(found)==1 else (None if not found else ("multiple",None))
+
+
+def _bno_check_protection(symbol,rec,p):
+    """Recover lost protection ACK. Only a confirmed owned position is
+    protected; network failure doesn't cause a market exit."""
+    if not p or AUTOTRADE_DRY_RUN:
+        return
+    s=rec["side"];now=int(time.time())
+    for k,kind in (("sl","STOP_MARKET"),("tp","TAKE_PROFIT_MARKET")):
+        if not rec.get(k+"_px"):
+            continue
+        try:
+            found=_bno_active_condition(rec,kind)
+            if found:
+                if found[0]!="multiple":
+                    rec[k+"_kind"],rec[k+"_id"]=found
+                    rec.pop(k+"_missing_t",None)
+                continue
+            if rec.get(k+"_id"):
+                rec.setdefault(k+"_missing_t",now)
+                if now-rec[k+"_missing_t"]<60:
+                    continue
+                rec[k+"_id"]=None
+            target=bn_fmt(rec[k+"_px"],rec["tick"],up=(s<0 if k=="sl" else s>0))
+            knd,oid=bnf_place_cond(rec["bsym"],s,kind,target,rec.get("dual"))
+            if not oid or str(oid)=="None":
+                continue
+            rec[k+"_kind"],rec[k+"_id"]=knd,str(oid)
+            rec.pop(k+"_missing_t",None)
+            bno_save()
+        except BinanceError as ex:
+            log_error(f"Binance {rec['mode']} {kind} {rec['bsym']}: {ex}")
+            if k=="sl" and not bnf_transient(ex) and _bn_would_trigger(ex):
+                # Explicit immediate trigger: intended stop was actually passed.
+                rec["close_requested"]=True; rec["close_reason"]="stop_trigger_refused"; bno_save()
+        except Exception as ex:
+            log_error(f"Binance {rec['mode']} protection check {rec['bsym']}: {type(ex).__name__}")
+    bno_save()
+
+
+def _bno_market_submit(symbol,rec):
+    """Durable intent before MARKET, exact client-ID reconciliation; no blind retry."""
+    with _bno_lock:
+        if symbol in _BNO["pos"] or any(r.get("bsym")==rec["bsym"] for r in _BNO["pos"].values()):
+            return {"status":"SKIPPED","detail":"Binance: уже есть подтверждаемая заявка/позиция"}
+        _BNO["pos"][symbol]=rec
+    if not bno_save():
+        with _bno_lock:
+            if _BNO["pos"].get(symbol) is rec:_BNO["pos"].pop(symbol,None)
+        return {"status":"ERROR","detail":"Binance: не сохранено намерение; ордер не отправлен"}
+    cid=rec["pending"]
+    try:
+        x=bnf_req("POST","/fapi/v1/order",dict(_bnf_side_params(rec["side"],False,rec["dual"]),
+                   symbol=rec["bsym"],type="MARKET",quantity=bn_fmt(rec["qty"],rec["step"]),
+                   newClientOrderId=cid,newOrderRespType="RESULT"))
+    except Exception:
+        try:x=bnf_order_by_cid(rec["bsym"],cid)
+        except Exception:x=None
+    if not _bno_order_reply(symbol,rec,x):
+        if isinstance(x,dict) and x.get("status") in ("CANCELED","REJECTED","EXPIRED","EXPIRED_IN_MATCH") and not float(x.get("executedQty") or 0):
+            _bno_record_unfilled(symbol,rec,"Binance: терминальный ответ, исполнения нет")
+            return {"status":"SKIPPED","ex":"binance","detail":"Binance: биржа подтвердила отсутствие исполнения"}
+        return {"status":"PENDING","ex":"binance","detail":"Binance: ответ входа не подтверждён, сверяю тот же client ID"}
+    try:
+        p,foreign=_bno_owned(rec,bnf_positions())
+        if p and not foreign:
+            if not rec.get("entry_px_verified") and p.get("entry"):
+                rec.update(entry=float(p["entry"]),entry_px_verified=True);bno_save()
+            _bno_check_protection(symbol,rec,p)
+    except Exception:
+        pass
+    _bno_adopt(symbol,rec)
+    return {"status":"OPENED" if rec.get("sl_id") and rec.get("tp_id") else "OPENED_TP_SL_FAILED",
+            "ex":"binance","entry":rec["entry"]/rec["scl"],"entry_real_t":rec.get("entry_t"),"entry_order_id":rec.get("entry_id"),
+            "detail":"Binance: вход подтверждён" + ("" if rec.get("sl_id") and rec.get("tp_id") else "; защита проверяется")}
+
+
+def _bno_migrated_reconcile(symbol,rec):
+    """Despite historical name, all BNO modes use this recovery."""
+    if rec.get("pending"):
+        x=bnf_order_by_cid(rec["bsym"],rec["pending"])
+        if x is None:
+            if bnf_positions().get(rec["bsym"]):
+                rec.pop("pending_missing_t",None)
+                return
+            rec.setdefault("pending_missing_t",int(time.time()))
+            if time.time()-max(rec.get("t",0),rec["pending_missing_t"])>=600:
+                _bno_record_unfilled(symbol,rec,"Binance: ордер не найден в истории, позиции нет после повторных проверок")
+            else:bno_save()
+            return
+        rec.pop("pending_missing_t",None)
+        if not _bno_order_reply(symbol,rec,x):
+            if x.get("status") in ("CANCELED","EXPIRED","REJECTED","EXPIRED_IN_MATCH"):
+                _bno_record_unfilled(symbol,rec,"Binance: подтверждён терминальный неисполненный вход")
+            return
+    p,foreign=_bno_owned(rec,bnf_positions())
+    if p and not foreign:
+        if not rec.get("entry_px_verified") and p.get("entry"):
+            rec.update(entry=float(p["entry"]),entry_px_verified=True);bno_save()
+        rec.pop("link_missing_t",None)
+        if rec.get("lost_ack") and rec.get("close_cid") and not rec.get("close_reason"):
+            old_close=bnf_order_by_cid(rec["bsym"],rec["close_cid"])
+            if old_close and old_close.get("status") in ("CANCELED","EXPIRED","REJECTED","EXPIRED_IN_MATCH"):
+                rec.pop("close_cid",None);rec.pop("close_requested",None);bno_save()
+        _bno_check_protection(symbol,rec,p)
+    elif not p and not foreign and not rec.get("pending") and rec.get("entry_id"):
+        now=time.time()
+        rec.setdefault("link_missing_t",now)
+        if now-float(rec["link_missing_t"])>=60 and _bno_safe_cancel(rec):
+            with _bno_lock:
+                if _BNO["pos"].get(symbol) is rec:_BNO["pos"].pop(symbol,None)
+            bno_save()
+            return
+        bno_save()
+    if rec.get("entry_link_pending") or rec.get("lost_ack") or rec.get("pending"):
+        adopted=_bno_adopt(symbol,rec)
+        if p and not foreign and not adopted and not rec.get("orphan_notified"):
+            rec["orphan_notified"]=True;bno_save()
+            tg_outbox_push(f"⚠️ Binance {symbol}: исполнение входа подтверждено, исходная карточка не связана. Стопы проверяются; бот не закрывает позицию только из-за потерянного ответа.",plain=True)
+    # No market close merely because acknowledgement was lost.
+
+
+def _bno_migrated_open(mode, symbol, direction, e, slp, tpp, scl, info, tiers, cap, mmr, acct, dual, risk, trade_id=None):
     s = 1 if direction == "LONG" else -1
     bsym = bn_map_any(symbol)[0]
     wallet, equity, free = (float(acct.get(k) or 0) for k in ("wallet", "equity", "free"))
@@ -39696,45 +40366,29 @@ def _bno_migrated_open(mode, symbol, direction, e, slp, tpp, scl, info, tiers, c
         return {"status": "SKIPPED", "detail": "Binance: режим маржи не подтверждён"}
     bnf_req("POST", "/fapi/v1/leverage", {"symbol": bsym, "leverage": int(lev)})
     cid = "vp" + mode + str(int(time.time()*1e6))
-    rec = {"mode": mode, "bsym": bsym, "scl": scl, "side": s, "qty": q, "entry": e, "lev": int(lev),
-           "risk": risk, "dual": dual, "tick": info["tick"], "step": info["step"], "min_qty": info["min_qty"],
-           "t": int(time.time()), "sl_px": slp, "tp_px": tpp, "margin": mt, "pending": cid}
-    with _bno_lock:
-        _BNO["pos"][symbol] = rec
-    if not bno_save():
-        with _bno_lock:
-            _BNO["pos"].pop(symbol, None)
-        return {"status": "ERROR", "detail": "Binance: не сохранилось намерение входа; не отправляю ордер"}
+    rec = {"mode":mode,"bsym":bsym,"scl":scl,"side":s,"qty":q,"entry":e,"lev":int(lev),"risk":risk,
+           "dual":dual,"tick":info["tick"],"step":info["step"],"min_qty":info["min_qty"],"t":int(time.time()),
+           "sl_px":slp,"tp_px":tpp,"margin":mt,"pending":cid,"trade_id":trade_id}
+    return _bno_market_submit(symbol,rec)
+
+
+def _bno_verify_stop_target(rec):
     try:
-        x = bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(s, False, dual), symbol=bsym, type="MARKET",
-                                                   quantity=bn_fmt(q, info["step"]), newClientOrderId=cid, newOrderRespType="RESULT"))
+        oid=rec.get("sl_id")
+        if not oid:return False
+        if rec.get("sl_kind")=="algo":
+            x=bnf_req("GET","/fapi/v1/algoOrder",{"algoId":oid})
+            status=x.get("algoStatus");trigger=x.get("triggerPrice")
+        else:
+            x=bnf_order(rec["bsym"],oid)
+            status=x.get("status");trigger=x.get("stopPrice")
+        if status not in ("NEW","PARTIALLY_FILLED") or trigger is None:
+            return False
+        target=float(bn_fmt(rec["sl_px"],rec["tick"],up=rec["side"]<0))
+        return abs(float(trigger)-target)<=max(1e-12,float(rec["tick"])*0.01)
     except Exception:
-        try:
-            x = bnf_order_by_cid(bsym, cid)
-        except Exception:
-            x = None
-    if not x or float(x.get("executedQty") or 0) <= 0:
-        return {"status": "ERROR", "detail": "Binance: вход не подтверждён; проверяется по client ID, повторный ордер запрещён"}
-    rec["qty"] = float(x["executedQty"])
-    rec["entry"] = float(x.get("avgPrice") or 0) or e
-    rec["entry_id"] = str(x.get("orderId"))
-    rec.pop("pending", None)
-    if not bno_save():
-        # Reconciliation still has the durable pending ID; never re-submit.
-        log_error(f"{mode} {symbol}: state save after fill failed")
-    status = "OPENED"
-    for k, kind, value, up in (("sl", "STOP_MARKET", slp, s < 0), ("tp", "TAKE_PROFIT_MARKET", tpp, s > 0)):
-        if not value:
-            continue
-        try:
-            rec[k + "_kind"], rec[k + "_id"] = bnf_place_cond(bsym, s, kind, bn_fmt(value, info["tick"], up=up), dual)
-        except Exception as ex:
-            log_error(f"Binance {mode} {kind} {bsym}: {ex}")
-            status = "OPENED_TP_SL_FAILED"
-    bno_save()
-    return {"status": status, "entry": rec["entry"] / scl, "ex": "binance",
-            "detail": f"Binance {bsym}: {rec['qty']:g} по {rec['entry']/scl:.6g}, {lev}x, риск не более {risk:g}%" +
-                      ("" if status == "OPENED" else " · защита не подтверждена, проверяется")}
+        return False
+
 
 def _bno_safe_cancel(rec, keys=("sl", "tp")):
     ok = True
@@ -39748,21 +40402,35 @@ def _bno_safe_cancel(rec, keys=("sl", "tp")):
 
 @_zm_bn_serialized
 @exchange_guarded
-def _bno_safe_close(mode, symbol, direction):
+def _bno_safe_close(mode, symbol, direction, trade=None):
     try:
         with _bno_lock:
             rec = _BNO["pos"].get(symbol)
         if rec is None:
             mp = bn_map_any(symbol)
             if not mp or bnf_positions().get(mp[0]):
+                if trade is not None:trade.pop("bn_absent_t",None)
                 return {"ok": False, "reason": "Binance: нет подтверждённой записи владельца позиции"}
+            if trade is not None:
+                tt=time.time()
+                if not trade.get("bn_absent_t"):
+                    trade["bn_absent_t"]=tt
+                    return {"ok":False,"reason":"Binance: повторно проверяю отсутствие позиции"}
+                if tt-float(trade["bn_absent_t"])<5:
+                    return {"ok":False,"reason":"Binance: жду вторую проверку"}
             return {"ok": True, "reason": "Binance: позиция отсутствует"}
+        if trade is not None and not _bno_match_trade(rec,mode,trade):
+            return {"ok":False,"reason":"Binance: другой идентификатор сделки"}
         if rec.get("mode") != mode or ("LONG" if rec["side"] > 0 else "SHORT") != direction or rec.get("pending"):
             return {"ok": False, "reason": "Binance: позиция принадлежит другому модулю или вход не подтверждён"}
         p, foreign = _bno_owned(rec, bnf_positions())
         if foreign:
             return {"ok": False, "reason": "Binance: объём позиции не принадлежит этому модулю"}
+        rec["close_requested"]=True
+        if not bno_save():
+            return {"ok":False,"reason":"не сохранено намерение закрытия"}
         if p:
+            if rec.pop("close_missing_t",None) is not None:bno_save()
             if AUTOTRADE_DRY_RUN:
                 return {"ok": False, "reason": "dry-run"}
             # Retry close only by checking the same persisted client ID;
@@ -39784,6 +40452,14 @@ def _bno_safe_close(mode, symbol, direction):
             p, foreign = _bno_owned(rec, bnf_positions())
             if p or foreign:
                 return {"ok": False, "reason": "Binance: закрытие ещё не подтверждено"}
+        # The first empty result never cancels the stop. Keep the durable
+        # record until another successful absent snapshot ≥5 seconds later.
+        tick=time.time()
+        if not rec.get("close_missing_t"):
+            rec["close_missing_t"]=tick;bno_save()
+            return {"ok":False,"reason":"Binance: отсутствие позиции проверяется повторно"}
+        if tick-rec["close_missing_t"]<5:
+            return {"ok":False,"reason":"Binance: жду второе подтверждение"}
         if not _bno_safe_cancel(rec):
             return {"ok": False, "reason": "Binance: снятие защитных ордеров не подтверждено"}
         with _bno_lock:
@@ -39799,7 +40475,7 @@ def _bno_safe_part(mode, t, frac):
     try:
         with _bno_lock:
             rec = _BNO["pos"].get(t["symbol"])
-        if not rec or rec.get("mode") != mode or rec.get("pending") or AUTOTRADE_DRY_RUN:
+        if not _bno_match_trade(rec,mode,t) or rec.get("pending") or AUTOTRADE_DRY_RUN:
             return {"ok": False, "note": "no position"}
         p, foreign = _bno_owned(rec, bnf_positions())
         if foreign:
@@ -39840,6 +40516,10 @@ def _bno_safe_part(mode, t, frac):
             _bno_ensure_sl(t["symbol"], rec, abs(p["amt"]))
         if not rec.get("sl_id"):
             return {"ok": False, "note": "Binance: стоп в безубыток не подтверждён"}
+        if not _bno_verify_stop_target(rec):
+            _bno_check_protection(t["symbol"],rec,p)
+            if not _bno_verify_stop_target(rec):
+                return {"ok": False, "note": "Binance: фактическая цена стопа в безубыток не подтверждена"}
         rec["qty"] = abs(p["amt"])
         rec["part_complete"] = True
         if not bno_save():
@@ -39848,34 +40528,9 @@ def _bno_safe_part(mode, t, frac):
     except Exception as e:
         return {"ok": False, "note": str(e)[:150]}
 
-def _bno_migrated_reconcile(symbol, rec):
-    """Never retry an ambiguous entry; if a lost acknowledgement did fill,
-    close only that confirmed order's owned quantity after reconciliation."""
-    if not rec.get("pending"):
-        return
-    x = bnf_order_by_cid(rec["bsym"], rec["pending"])
-    if not x:
-        return  # intent stays durable; no automatic duplicate
-    qty = float(x.get("executedQty") or 0)
-    if qty <= 0:
-        if x.get("status") in ("CANCELED", "EXPIRED", "REJECTED"):
-            with _bno_lock:
-                _BNO["pos"].pop(symbol, None)
-            bno_save()
-        return
-    rec["qty"] = qty
-    rec["entry"] = float(x.get("avgPrice") or 0) or rec["entry"]
-    rec["entry_id"] = str(x.get("orderId"))
-    rec.pop("pending", None)
-    rec["lost_ack"] = True
-    bno_save()
-    # Source module may not have a confirmed trade record, so do not keep it.
-    _bno_safe_close(rec["mode"], symbol, "LONG" if rec["side"] > 0 else "SHORT")
-
-
 @_zm_bn_serialized
 @exchange_guarded   # v0.99.791 — a restart waits for it
-def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=None):
+def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=None, trade_id=None):
     """the real trade of P/R / SMC / EMA on Binance -> {"status": OPENED | OPENED_TP_SL_FAILED | SKIPPED | DRY_RUN, "detail"}"""
     if AUTOTRADE_DRY_RUN:
         return {"status": "DRY_RUN", "detail": "dry-run: на Binance не отправлено"}
@@ -39887,20 +40542,15 @@ def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=N
     info = bnf_symbols().get(bsym)
     if not info or not info["ok"]:
         return {"status": "SKIPPED", "detail": f"{bsym} сейчас не торгуется на Binance"}
-    if mode in BN_MIGRATED_MODES and not _BNO.get("loaded"):
+    if not _BNO.get("loaded"):
         return {"status": "SKIPPED", "detail": "Binance: состояние ордеров ещё загружается"}
-    if _zm_bn_reserved(bsym):
-        return {"status": "SKIPPED", "detail": "по монете уже есть сильная зона на Binance"}
-    if mode in BN_MIGRATED_MODES:
-        with _bno_lock:
-            if symbol in _BNO["pos"]:
-                return {"status": "SKIPPED", "detail": "Binance: уже есть запись позиции/неподтверждённого ордера"}
-        opn = bnf_req("GET", "/fapi/v1/openOrders", {"symbol": bsym}) or []
-        algos = bnf_req("GET", "/fapi/v1/openAlgoOrders", {"symbol": bsym}) or []
-        if isinstance(algos, dict):
-            algos = algos.get("orders") or algos.get("rows") or []
-        if opn or algos:
-            return {"status": "SKIPPED", "detail": "Binance: по монете уже стоят ордера"}
+    if _zm_bn_reserved(bsym) or _bno_reserved(bsym) or _bno_dlm_reserved(bsym,symbol):
+        return {"status":"SKIPPED","detail":"Binance: есть другая подтверждаемая заявка или позиция"}
+    opn=bnf_req("GET","/fapi/v1/openOrders",{"symbol":bsym})
+    algos=bnf_req("GET","/fapi/v1/openAlgoOrders",{"symbol":bsym})
+    if isinstance(algos,dict):algos=algos.get("orders") if "orders" in algos else algos.get("rows")
+    if not isinstance(opn,list) or not isinstance(algos,list) or opn or algos:
+        return {"status":"SKIPPED","detail":"Binance: по монете есть ордера или их состояние не подтверждено"}
     if bnf_positions().get(bsym):
         return {"status": "SKIPPED", "detail": "по монете уже есть позиция на Binance"}
     with _dlm_lock:
@@ -39908,7 +40558,7 @@ def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=N
                     for o in _DLM["orders"])
     if armed:
         return {"status": "SKIPPED", "detail": "по монете на Binance стоит лимитка ⚡"}
-    dual = bool(bnf_req("GET", "/fapi/v1/positionSide/dual").get("dualSidePosition")) if mode in BN_MIGRATED_MODES else bnf_dual()
+    dual = bool(bnf_req("GET", "/fapi/v1/positionSide/dual").get("dualSidePosition"))
     e, slp, tpp = entry * scl, sl * scl, tp * scl
     tiers = bnf_tiers(bsym)
     cap = max((t_[2] for t_ in tiers), default=20)
@@ -39919,7 +40569,7 @@ def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=N
     acct = bnf_account()
     if mode in BN_MIGRATED_MODES:
         return _bno_migrated_open(mode, symbol, direction, e, slp, tpp, scl, info, tiers, cap, mmr, acct, dual,
-                                  float(risk_pct_override or MODULE_RISK_PCT.get(mode) or 0.5) * kx)
+                                  float(risk_pct_override or MODULE_RISK_PCT.get(mode) or 0.5) * kx,trade_id=trade_id)
     risk = float(MODULE_RISK_PCT.get(mode) or BN_OTHERS_RISK.get(mode, 1.0)) * kx   # v0.99.700: kx — the stop sl is the emergency one
     mt = bn_margin_mode(bsym)   # v0.99.717 — cross (the open risk capped; v0.99.744: the coin's highest leverage) or isolated (the leverage by the stop)
     if mt == "CROSSED":
@@ -39950,28 +40600,15 @@ def bno_open(mode, symbol, direction, entry, sl, tp, kx=1.0, risk_pct_override=N
         if _bnf_lev_cap_learn(ex) and not _BNF.get("lev_retry"):
             _BNF["lev_retry"] = True
             try:
-                return bno_open(mode, symbol, direction, entry, sl, tp, kx)
+                return bno_open(mode, symbol, direction, entry, sl, tp, kx, risk_pct_override=risk_pct_override, trade_id=trade_id)
             finally:
                 _BNF["lev_retry"] = False
         raise
-    r = bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(s, False, dual), symbol=bsym, type="MARKET", quantity=qty,
-                                               newClientOrderId=f"vp{mode}{int(time.time() * 1000)}"))
-    filled = float(r.get("executedQty") or 0) or q
-    avg = float(r.get("avgPrice") or 0) or e
-    rec = {"mode": mode, "bsym": bsym, "scl": scl, "side": s, "qty": filled, "entry": avg, "lev": int(lev), "risk": round(risk / kx, 4), "dual": dual,
-           "tick": info["tick"], "step": info["step"], "min_qty": info["min_qty"], "t": int(time.time()), "sl_px": slp, "tp_px": tpp, "margin": mt}   # v0.99.717; v0.99.728 — tp_px: a refused take put again
-    status = "OPENED"
-    for kind, px, up, kk in (("STOP_MARKET", slp, s < 0, "sl"), ("TAKE_PROFIT_MARKET", tpp, s > 0, "tp")):
-        try:
-            rec[kk + "_kind"], rec[kk + "_id"] = bnf_place_cond(bsym, s, kind, bn_fmt(px, info["tick"], up=up), dual)
-        except BinanceError as ex:
-            log_error(f"binance {mode} {kind} {bsym}: {ex}")
-            status = "OPENED_TP_SL_FAILED"
-    with _bno_lock:
-        _BNO["pos"][symbol] = rec
-    bno_save()
-    return {"status": status, "detail": f"Binance {bsym}: {filled:g} по ~{avg / scl:.6g}, плечо {int(lev)}x {'кросс' if mt == 'CROSSED' else 'изолир.'}, риск {risk:g}%"
-                                        + ("" if status == "OPENED" else " · стоп / тейк не поставились — проверьте позицию")}
+    rec = {"mode":mode,"bsym":bsym,"scl":scl,"side":s,"qty":q,"entry":e,"lev":int(lev),
+           "risk":round(risk/kx,4),"dual":dual,"tick":info["tick"],"step":info["step"],"min_qty":info["min_qty"],
+           "t":int(time.time()),"sl_px":slp,"tp_px":tpp,"margin":mt,
+           "pending":"vp"+mode+str(int(time.time()*1e6)),"trade_id":trade_id}
+    return _bno_market_submit(symbol,rec)
 
 
 def _bno_cancel(rec, which=("sl", "tp")):
@@ -39982,155 +40619,63 @@ def _bno_cancel(rec, which=("sl", "tp")):
 
 
 @exchange_guarded   # v0.99.791 — a restart waits for it
-def bno_close(mode, symbol, direction):
-    """the time exit / a close stop of a P/R / SMC / EMA position on Binance: its stop and take off, the rest at the market"""
-    with _bno_lock:
-        rec = _BNO["pos"].get(symbol)
-    if not rec or rec.get("mode") != mode or ("LONG" if rec["side"] > 0 else "SHORT") != direction:
-        return {"ok": False, "reason": "no Binance position of this module in this direction"}
-    _bno_cancel(rec)
-    amt = sum(x["amt"] for x in bnf_positions().get(rec["bsym"]) or [])
-    if amt and (amt > 0) == (rec["side"] > 0):
-        bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(rec["side"], True, rec.get("dual")), symbol=rec["bsym"], type="MARKET",
-                                               quantity=bn_fmt(abs(amt), rec["step"])))
-    with _bno_lock:
-        _BNO["pos"].pop(symbol, None)
-    bno_save()
-    return {"ok": True, "ex": "binance"}
-
+def bno_close(mode,symbol,direction,trade=None):
+    return _bno_safe_close(mode,symbol,direction,trade=trade)
 
 @exchange_guarded   # v0.99.791 — a restart waits for it
-def bno_settle_close(mode, t, kind):
-    """v0.99.729 — a real P/R / SMC / EMA trade's record closed by its walk (the take / the emergency stop / the
-    break-even): its Binance position, if still there (the exchange's trigger not hit — a tick away, the order of the
-    hour's moves), closed at the market too — the bot would no longer run it (no time exit / close stop / break-even)"""
-    with _bno_lock:
-        rec = _BNO["pos"].get(t["symbol"])
-    if not rec or rec.get("mode") != mode:
-        return
-    try:
-        amt = sum(x["amt"] for x in bnf_positions().get(rec["bsym"]) or [])
-        if amt and (amt > 0) == (rec["side"] > 0):
-            log_error(f"{mode} {kind.lower()} {t['symbol']}: the record closed, the Binance position still open -> "
-                      f"{close_position_for_mode(mode, t['symbol'], t['direction'])}")
-    except Exception as e:
-        log_error(f"{mode} settle close {t['symbol']}: {e}")
-
+def bno_settle_close(mode,t,kind):
+    return close_position_for_mode(mode,t["symbol"],t["direction"],trade=t)
 
 @exchange_guarded   # v0.99.791 — a restart waits for it
-def bno_part(mode, t, frac):
-    """EMA's partial take on Binance: `frac` of the position off reduce-only at the market, the stop moved to the entry"""
-    with _bno_lock:
-        rec = _BNO["pos"].get(t["symbol"])
-    if not rec or rec.get("mode") != mode:
-        return "no position"
-    amt = sum(x["amt"] for x in bnf_positions().get(rec["bsym"]) or [])
-    if not amt or (amt > 0) != (rec["side"] > 0):
-        return "no position"
-    n = bn_fmt(abs(amt) * frac, rec["step"])
-    left = abs(amt)
-    if float(n) >= rec.get("min_qty", 0) and float(n) > 0:
-        bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(rec["side"], True, rec.get("dual")), symbol=rec["bsym"], type="MARKET", quantity=n))
-        left = max(0.0, abs(amt) - float(n))
-    # v0.99.728 — the old stop came off before the new one was in: a refused new stop (the price back through the entry by
-    # the hour SMC's break-even is checked, a network error) left the position with NO stop. Now the wanted stop is kept
-    # first and _bno_ensure_sl puts it — the price already through it: closed at the market (what the stop would do)
-    rec["sl_px"] = float(rec["entry"])   # v0.99.717 — at the entry: the open risk counts it as none
-    _bno_cancel(rec, ("sl",))
-    with _bno_lock:
-        _BNO["pos"][t["symbol"]] = rec
-    note = _bno_ensure_sl(t["symbol"], rec, left) if left > 0 else None
-    bno_save()
-    return f"Binance: {n} of {abs(amt):g} off, the stop at the entry {rec['entry']:g}" + (f" — {note}" if note else "")
-
+def bno_part(mode,t,frac):
+    return _bno_safe_part(mode,t,frac)
 
 def _bn_would_trigger(ex):
     return getattr(ex, "code", None) == -2021 or "immediately trigger" in str(ex).lower()
 
 
-def _bno_ensure_sl(symbol, rec, amt):
-    """v0.99.728 — the position's exchange stop at rec["sl_px"] if it has none; the price already through it -> the rest
-    closed at the market now; refused otherwise for over a minute -> the same (no P/R / SMC / EMA position is left without
-    a stop, as ⚡'s since v0.99.692). -> a note or None"""
-    if rec.get("sl_id") or not rec.get("sl_px"):
-        return None
-    s = rec["side"]
-    try:
-        rec["sl_kind"], rec["sl_id"] = bnf_place_cond(rec["bsym"], s, "STOP_MARKET", bn_fmt(rec["sl_px"], rec["tick"], up=(s < 0)), rec.get("dual"))
-        rec.pop("nostop_t", None)
-        return None
-    except BinanceError as ex:
-        log_error(f"binance {rec.get('mode')} stop {rec['bsym']}: {ex}")
-        rec.setdefault("nostop_t", int(time.time()))
-        through = _bn_would_trigger(ex)
-        if not through and time.time() - rec["nostop_t"] < 60:
-            return "стоп не принят — повтор через минуту"
-    _bno_cancel(rec, ("tp",))
-    bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(s, True, rec.get("dual")), symbol=rec["bsym"], type="MARKET", quantity=bn_fmt(amt, rec["step"])))
-    rec["closed_nostop"] = int(time.time())
-    send_telegram(f"⚠️ {symbol.replace('_USDT', '')}: {'цена уже за стопом' if through else 'Binance минуту не принимает стоп'} — "
-                  f"позиция закрыта по рынку", category=rec.get("mode") or "smc")
-    return "закрыта по рынку: стоп не встал"
-
+def _bno_ensure_sl(symbol,rec,amt):
+    p,foreign=_bno_owned(rec,bnf_positions())
+    if p and not foreign:
+        _bno_check_protection(symbol,rec,p)
+    return None if rec.get("sl_id") else "стоп пока не подтверждён"
 
 @exchange_guarded   # v0.99.791 — a restart waits for it
 def bno_tick():
-    """a position the exchange's stop / take closed: the other trigger off, the record dropped. v0.99.728 — a live one
-    without its stop (refused at the open / at the break-even) gets it again, or is closed at the market"""
-    with _bno_lock:
-        recs = dict(_BNO["pos"])
-    if not recs:
-        return
-    for symbol, rec in list(recs.items()):
-        if rec.get("mode") not in BN_MIGRATED_MODES:
-            continue
-        if rec.get("pending"):
-            _bno_migrated_reconcile(symbol, rec)
-            recs.pop(symbol, None)
-        elif rec.get("lost_ack") or rec.get("close_cid"):
-            _bno_safe_close(rec["mode"], symbol, "LONG" if rec["side"] > 0 else "SHORT")
-            recs.pop(symbol, None)
-        elif rec.get("partial") and not rec.get("part_complete"):
-            _bno_safe_part(rec["mode"], {"symbol":symbol, "direction":"LONG" if rec["side"] > 0 else "SHORT", "ex":"binance"}, 0)
-    if not recs:
-        return
-    pos = bnf_positions()
-    # v0.99.786 — a position dropped as closed only when Binance shows none on two checks in a row (a minute apart): one
-    # empty / partial answer used to take the record AND cancel its stop and take while the position lived on — a bot
-    # position left without a stop and without a record (the user: TURBO, HOME "позиция без стопа ... без записи бота")
-    miss = [k for k, rec in recs.items() if not pos.get(rec["bsym"]) and time.time() - rec.get("t", 0) > 60]
-    gone = [k for k in miss if recs[k].get("miss_t") and time.time() - recs[k]["miss_t"] >= 50]
-    with _bno_lock:
-        for k, rec in _BNO["pos"].items():
-            if k in miss and k not in gone:
-                rec.setdefault("miss_t", int(time.time()))
-            elif k not in miss:
-                rec.pop("miss_t", None)
-    for k in gone:
-        try:
-            _bno_cancel(recs[k])
-        except Exception as e:
-            log_error(f"bn others cleanup {k}: {e}")
+    with _zm_bn_lock:
         with _bno_lock:
-            _BNO["pos"].pop(k, None)
-    fixed = False
-    for k, rec in recs.items():
-        if rec.get("mode") in BN_MIGRATED_MODES:
-            p_, foreign = _bno_owned(rec, pos)
-            if foreign:
-                continue
-        if k in gone or rec.get("sl_id") or rec.get("closed_nostop"):
-            continue
-        amt = sum(x["amt"] for x in pos.get(rec["bsym"]) or [])
-        if not amt or (amt > 0) != (rec["side"] > 0):
-            continue
-        try:
-            _bno_ensure_sl(k, rec, abs(amt)); fixed = True
-        except Exception as e:
-            log_error(f"bn others stop {k}: {e}")
-    if gone or fixed:
+            recs=dict(_BNO["pos"])
+        if not recs or AUTOTRADE_DRY_RUN:return
+        for symbol,rec in list(recs.items()):
+            try:
+                if rec.get("pending") or (rec.get("lost_ack") and not rec.get("close_reason")) or (rec.get("entry_link_pending") and not rec.get("close_requested")):
+                    _bno_migrated_reconcile(symbol,rec)
+                    recs.pop(symbol,None)
+                elif rec.get("close_cid") or rec.get("close_requested"):
+                    _bno_safe_close(rec["mode"],symbol,"LONG" if rec["side"]>0 else "SHORT")
+                    recs.pop(symbol,None)
+                elif rec.get("partial") and not rec.get("part_complete"):
+                    _bno_safe_part(rec["mode"],{"id":rec.get("trade_id"),"symbol":symbol,"direction":"LONG" if rec["side"]>0 else "SHORT","ex":"binance","real":True},0)
+                    recs.pop(symbol,None)
+            except Exception as e:
+                recs.pop(symbol,None);log_error(f"Binance {rec.get('mode')} reconcile {symbol}: {e}")
+        if not recs:return
+        pos=bnf_positions()
+        now=time.time()
+        for k,rec in recs.items():
+            p,foreign=_bno_owned(rec,pos)
+            if foreign:continue
+            if p:
+                rec.pop("miss_t",None)
+                if not rec.get("sl_id") or not rec.get("tp_id") or now-float(rec.get("protect_check",0))>=120:
+                    _bno_check_protection(k,rec,p)
+                    rec["protect_check"]=now
+            elif now-rec.get("t",0)>60:
+                if not rec.get("miss_t"):rec["miss_t"]=now
+                elif now-rec["miss_t"]>=50 and _bno_safe_cancel(rec):
+                    with _bno_lock:
+                        if _BNO["pos"].get(k) is rec:_BNO["pos"].pop(k,None)
         bno_save()
-
 
 def bno_loop():
     time.sleep(60)
@@ -40143,39 +40688,86 @@ def bno_loop():
                     bno_tick()
         except Exception as e:
             log_error(f"bn others loop: {e}")
-        time.sleep(60)
+        with _bno_lock:
+            urgent=any(r.get("pending") or r.get("entry_link_pending") or r.get("close_requested") or not r.get("sl_id") for r in _BNO["pos"].values())
+        time.sleep(15 if urgent else 60)
+
+
+def _dlm_entry_answer(o, x):
+    """Resolve ONLY positive evidence for the exact durable Binance order."""
+    c = o.get("cid_ctx") or {}; cid = o.get("cid")
+    if not cid or not x or not x.get("orderId") or str(x.get("clientOrderId") or "") != cid:
+        return False
+    bsym, scl = c.get("bsym"), c.get("scl")
+    if not bsym or not scl:
+        mp = bn_map(o["symbol"])
+        if not mp:
+            return False
+        bsym, scl = mp
+    if x.get("symbol") != bsym or x.get("side") != ("BUY" if o["side"] > 0 else "SELL"):
+        return False
+    status = x.get("status")
+    if status not in ("NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH") or "executedQty" not in x:
+        return False
+    filled = float(x["executedQty"])
+    prev = dict(o)
+    if status in ("CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH") and filled == 0:
+        o["status"] = "EXPIRED" if time.time() >= o["until"] else "CANCELLED"
+        o["real"] = {"status": status, "ex":"binance", "detail":"Binance подтвердил отсутствие исполнения"}
+    else:
+        info = c if c.get("step") and c.get("tick") else bnf_symbols().get(bsym) or {}
+        if not info.get("tick") or not info.get("step"):
+            return False
+        o["status"] = "OPEN"
+        o["real"] = {"status":"LIMIT", "ex":"binance", "id":str(x["orderId"]), "bsym":bsym, "scl":scl,
+                     "qty":float(x.get("origQty") or c.get("qty") or 0), "price":float(x.get("price") or c.get("price") or 0)/scl,
+                     "lev":c.get("lev"), "risk":c.get("risk"), "osc":c.get("osc"), "load":c.get("load"),
+                     "dual":c["dual"] if "dual" in c else bnf_dual(), "tick":info["tick"], "step":info["step"],
+                     "tif":x.get("timeInForce"), "margin":c.get("margin"), "entry_cid":cid, "found":True, "entry_confirmed_fill":filled>0,
+                     "t_place":int(float(x.get("time") or time.time()*1000)/1000),
+                     **({"boost":c["boost"]} if c.get("boost") else {})}
+    o.pop("cid",None); o.pop("cid_ctx",None)
+    if not dlm_save():
+        o.clear(); o.update(prev)
+        return False
+    return True
+
+
+@_zm_bn_serialized
+def _dlm_entry_recover(o):
+    c = o.get("cid_ctx") or {}
+    bsym = c.get("bsym")
+    if not bsym:
+        mp = bn_map(o["symbol"])
+        if not mp:
+            return False
+        bsym = mp[0]
+    x = bnf_order_by_cid(bsym, o["cid"])
+    # None is NOT proof the request failed. Keep the claim, never transmit another order.
+    return _dlm_entry_answer(o,x)
 
 
 @_zm_bn_serialized
 def dlm_bn_place(o):
     sym, s = o["symbol"], o["side"]
     direction = "LONG" if s > 0 else "SHORT"
+    if o.get("cid"):
+        return _dlm_entry_recover(o)
+    with _dlm_lock:
+        if any(y is not o and y.get("cid") and y["symbol"] == sym for y in _DLM["orders"]):
+            o["hold"] = "не подтверждён исход предыдущей лимитки Binance"
+            return
     mp = bn_map(sym)
     if not mp:
-        o["real"] = {"status": "SKIPPED", "ex": "binance", "detail": "монеты нет на Binance"}
+        o["real"] = {"status":"SKIPPED", "ex":"binance", "detail":"монеты нет на Binance"}
         return
     bsym, scl = mp
     info = bnf_symbols().get(bsym)
     if not info or not info["ok"]:
-        o["real"] = {"status": "SKIPPED", "ex": "binance", "detail": f"{bsym} сейчас не торгуется на Binance"}
+        o["real"] = {"status":"SKIPPED", "ex":"binance", "detail":f"{bsym} сейчас не торгуется на Binance"}
         return
-    # v0.99.792 — the order's own client id is kept over the retries: a request whose answer was lost (a timeout) may have
-    # placed the limit — Binance is asked by this id before anything is sent again (first of all: the lost limit may even
-    # have filled), so a retry never makes a second limit
-    if o.get("cid"):
-        x = bnf_order_by_cid(bsym, o["cid"])   # a connection error -> out: the order waits, again on the next pass
-        if x is not None and x.get("status") in ("NEW", "PARTIALLY_FILLED", "FILLED"):
-            c = o.pop("cid_ctx", None) or {}; o.pop("cid", None)
-            o["real"] = {"status": "LIMIT", "ex": "binance", "id": str(x.get("orderId")), "bsym": bsym, "scl": scl, "qty": float(x.get("origQty") or 0),
-                         "price": float(x.get("price") or 0) / scl, "lev": c.get("lev"), "risk": c.get("risk"), "osc": c.get("osc"), "load": c.get("load"),
-                         "dual": bnf_dual(), "tick": info["tick"], "step": info["step"], "tif": x.get("timeInForce"), "margin": c.get("margin"),
-                         "t_place": int(float(x.get("time") or time.time() * 1000) / 1000), "found": True, **({"boost": c["boost"]} if c.get("boost") else {})}
-            log_error(f"dlm place {sym}: the limit whose answer was lost stands on Binance ({x.get('status')}) — taken")
-            return
-        if x is not None:   # it stood and is gone (cancelled / expired): a new one under a new id
-            o.pop("cid", None); o.pop("cid_ctx", None)
-    if _zm_bn_reserved(bsym):
-        o["hold"] = "по монете уже есть сильная зона на Binance"; o["real"] = None
+    if _zm_bn_reserved(bsym) or _bno_reserved(bsym):
+        o["hold"] = "по монете зарезервирована позиция другого модуля Binance"; o["real"] = None
         return
     if bnf_positions().get(bsym):   # v0.99.715 — waits (the position may close before the price comes), the reason by whose it is
         with _bno_lock:
@@ -40245,28 +40837,33 @@ def dlm_bn_place(o):
     px = bn_fmt(lv, info["tick"], up=(s < 0))
     # v0.99.792 — the order's own client id, kept over the retries: a request whose answer was lost (a timeout) may have
     # placed the limit — asked back by this id before anything is sent again, so a retry never makes a second limit
-    cid = o.get("cid") or f"vpdlm{int(time.time() * 1000)}"
-    o["cid"] = cid; o["cid_ctx"] = {"lev": int(lev), "risk": round(risk / kx, 2), "osc": osc, "load": lm, "margin": mt, **({"boost": bst["stake"]} if bst else {})}
+    cid = f"vpdlm{int(time.time()*1000)}"
+    o["cid"] = cid
+    o["cid_ctx"] = {"bsym":bsym,"scl":scl,"qty":q,"price":float(px),"lev":int(lev),"risk":round(risk/kx,2),
+                    "osc":osc,"load":lm,"margin":mt,"dual":dual,"tick":info["tick"],"step":info["step"],
+                    **({"boost":bst["stake"]} if bst else {})}
+    o["real"] = {"status":"PENDING","ex":"binance","detail":"ожидает подтверждения Binance"}
+    if not dlm_save():
+        o.pop("cid",None); o.pop("cid_ctx",None); o["real"] = None
+        return
     base_p = dict(_bnf_side_params(s, False, dual), symbol=bsym, type="LIMIT", quantity=qty, price=px, newClientOrderId=cid)
-    gtd = int(max(float(o["until"]), time.time() + 700) * 1000)   # v0.99.708 — Binance takes a GTD at least 10 min ahead
+    gtd = int(max(float(o["until"]), time.time()+700)*1000)
     try:
-        r = bnf_req("POST", "/fapi/v1/order", dict(base_p, timeInForce="GTD", goodTillDate=gtd)); tif = "GTD"
+        r = bnf_req("POST","/fapi/v1/order",dict(base_p,timeInForce="GTD",goodTillDate=gtd))
     except BinanceError as e:
-        if bnf_transient(e):
-            raise   # the answer lost: o["cid"] stays — the next pass asks Binance whether the limit stands
-        if e.code == -4116:   # "ClientOrderId is duplicated": the lost request did place it
-            r = bnf_order_by_cid(bsym, cid); tif = (r or {}).get("timeInForce") or "GTD"
-            if r is None:
-                raise
-            q = float(r.get("origQty") or q); px = r.get("price") or px
+        # Explicit rejection of a fresh order submission (not an uncertain or duplicate result).
+        if not bnf_transient(e) and e.code in (-2019,-1111,-1013,-1100,-1102,-4164):
+            old = dict(o)
+            o.pop("cid",None); o.pop("cid_ctx",None)
+            o["real"] = {"status":"SKIPPED","ex":"binance","detail":str(e)[:160]}
+            if not dlm_save():
+                o.clear(); o.update(old)
         else:
-            log_error(f"binance GTD limit {bsym}: {e} — GTC")
-            r = bnf_req("POST", "/fapi/v1/order", dict(base_p, timeInForce="GTC")); tif = "GTC"
-    o.pop("cid", None); o.pop("cid_ctx", None)
-    o["real"] = {"status": "LIMIT", "ex": "binance", "id": str(r.get("orderId")), "bsym": bsym, "scl": scl, "qty": q, "price": float(px) / scl,
-                 "lev": int(lev), "risk": round(risk / kx, 2), "osc": osc, "load": lm, "dual": dual, "tick": info["tick"], "step": info["step"], "tif": tif,
-                 "margin": mt, "t_place": int(time.time()), **({"boost": bst["stake"]} if bst else {})}   # v0.99.717; v0.99.731 — t_place: from when it stood on the exchange
-    _dlm_bn_pre_exits(o, sl)
+            log_error(f"dlm entry {bsym}: awaiting exact CID {cid}: {e}")
+        return
+    if _dlm_entry_answer(o,r) and (o.get("real") or {}).get("id") and float(r.get("executedQty") or 0)==0:
+        _dlm_bn_pre_exits(o,sl)
+        dlm_save()
 
 
 # v0.99.795 — «Режим разгона» (the user: "раз в неделю брать рандомную сделку по лимиткам и заходить в неё на весь депозит" ->
@@ -40468,11 +41065,20 @@ def _dlm_bn_exits(t):
 
 
 def _dlm_bn_cancel_exits(t, keep_tp_limit=False):
+    """Call only once position absence is confirmed; clear IDs only after confirmed cancellation."""
     r = t["real"]
-    if r.get("sl_id"):
-        bnf_cancel(r["bsym"], r.get("sl_kind") or "algo", r["sl_id"])
-    if r.get("tp_id") and not (keep_tp_limit and r.get("tp_kind") == "limit"):
-        bnf_cancel(r["bsym"], "order" if r.get("tp_kind") == "limit" else r.get("tp_kind"), r["tp_id"])
+    ok = True
+    for k in ("sl", "tp"):
+        oid = r.get(k + "_id")
+        if not oid or (k == "tp" and keep_tp_limit and r.get("tp_kind") == "limit"):
+            continue
+        kind = ("order" if r.get("tp_kind") == "limit" else r.get("tp_kind")) if k == "tp" else (r.get("sl_kind") or "algo")
+        if bnf_cancel(r["bsym"], kind, oid):
+            r.setdefault("exit_ids_history", {})[k] = oid
+            r[k + "_id"] = None
+        else:
+            ok = False
+    return ok
 
 
 def _dlm_touch_note(o, r, now):
@@ -40532,6 +41138,96 @@ def _dlm_bn_fills(now=None, most=3):
     return changed
 
 
+def _dlm_bn_close_step(t, p, now, kind, close_stop=False):
+    """Persist a unique close ID, retain SL/TP, and never trust a bare market ACK as a closed position."""
+    r = t["real"]
+    cp = r.get("close_pending")
+    if cp:
+        try:
+            x = bnf_order_by_cid(r["bsym"], cp["cid"])
+        except Exception as e:
+            log_error(f"dlm close lookup {r['bsym']}: {e}")
+            return False
+        if not x:
+            return False  # an uncertain request can have filled; never resubmit an unknown close
+        status = x.get("status")
+        if status not in ("CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH"):
+            if status == "FILLED":
+                cp["ack"] = {"status":status, "executedQty":x.get("executedQty"), "avgPrice":x.get("avgPrice")}
+                dlm_save()
+            return False  # working / filled: wait for an independent position snapshot
+        # A terminal, cancelled/rejected/expired request cannot fill again; close remaining verified size.
+        kind, close_stop = cp["kind"], bool(cp.get("close_stop"))
+    if AUTOTRADE_DRY_RUN:
+        return False
+    amt = abs(float(p["amt"]))
+    if amt <= 0 or amt > float(r.get("filled") or 0) + 1e-9:
+        log_error(f"dlm close blocked {r['bsym']}: position size not confirmed as owned")
+        return False
+    cid = "vpdlmcls" + str(int(time.time() * 1e6))
+    cp = {"cid":cid, "qty":amt, "kind":kind, "close_stop":bool(close_stop),
+          "px":(p.get("mark") or t["entry"] * r["scl"]) / r["scl"], "t":int(now)}
+    previous = r.get("close_pending")
+    r["close_pending"] = cp
+    if not dlm_save():
+        if previous is None:
+            r.pop("close_pending", None)
+        else:
+            r["close_pending"] = previous
+        log_error(f"dlm close blocked {r['bsym']}: could not persist close intent")
+        return False
+    try:
+        x = bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(t["side"], True, r.get("dual")),
+                    symbol=r["bsym"], type="MARKET", quantity=bn_fmt(amt, r["step"]),
+                    newClientOrderId=cid, newOrderRespType="RESULT"))
+        cp["ack"] = {"status":x.get("status"), "executedQty":x.get("executedQty"), "avgPrice":x.get("avgPrice")}
+        if x.get("orderId"):
+            r["close"] = str(x["orderId"])
+        dlm_save()
+    except Exception as e:
+        log_error(f"dlm market close {r['bsym']}: {e}; same client ID will be checked, protection retained")
+    return True
+
+
+def _dlm_bn_finish(t, outcome):
+    """Preserve a decided terminal outcome through failed cleanup/saves. No orphaned exits."""
+    r = t["real"]
+    if not r.get("finish_pending"):
+        r["finish_pending"] = dict(outcome)
+    outcome = r["finish_pending"]
+    if not dlm_save():
+        return False
+    if not _dlm_bn_cancel_exits(t):
+        dlm_save()
+        return False
+    previous = dict(t)
+    closing = r.pop("close_pending", None)
+    if closing:
+        r["close_done"] = closing
+    r["rc"] = 1
+    if outcome.get("manual"):
+        _dlm_to_manual(t, outcome["t_out"], exits=False)
+    else:
+        with _dlm_lock:
+            t.update(outcome)
+    r.pop("finish_pending", None)
+    if not dlm_save():
+        with _dlm_lock:
+            t.clear(); t.update(previous)
+            r["finish_pending"] = outcome
+            if closing:
+                r["close_pending"] = closing
+                r.pop("close_done", None)
+        return False
+    if outcome.get("manual"):
+        send_telegram(f"✋ ⚡ {r['bsym']}: позиции нет на двух проверках, выходы бота не исполнялись — сделка ведётся по свечам", category="dlm")
+    else:
+        kind=outcome["result"]
+        notify_trade_result("dlm", t["symbol"], t["direction"], t["entry"], t["exit"], kind, t["r"], real=True,
+                            note=f"⚡ лимитка {DLM_TF.get(t.get('bs'), '4h')} · Binance" + (" · свеча закрылась за стопом" if t.get("close_stop") else ""))
+    return True
+
+
 def dlm_bn_tick(orders, trades):
     """dlm_real_tick() for the Binance orders and trades -> changed"""
     now = time.time()
@@ -40587,6 +41283,15 @@ def dlm_bn_tick(orders, trades):
             fill = (float(x.get("avgPrice") or 0) / r["scl"]) or r["price"]
             t = _dlm_open_trade(o, _dlm_grid(now, int(o.get("bs") or 900), _dlm_off(o)), fill, real=dict({k: r.get(k) for k in ("ex", "bsym", "scl", "tick", "step", "dual", "risk", "lev", "boost") if k in r or k != "boost"},
                                                                                         filled=filled, order=r["id"]))
+            if t:
+                t["real"]["entry_cid"] = r.get("entry_cid")
+                t_fill = int(float(x.get("updateTime") or now*1000)/1000)
+                t["t_in"] = t_fill
+                t["fbar"] = _dlm_grid(t_fill,int(o.get("bs") or 900),_dlm_off(o))
+                t["until"] = t["fbar"] + int(t["hold"])*int(o.get("bs") or 900)
+                if t.get("smode"):
+                    t["t1h"] = t_fill//3600*3600
+                dlm_save()
             if t and r.get("boost"):   # v0.99.795 — the day's «разгон» is taken
                 dlm_boost_opened(t, now)
             if t:
@@ -40612,15 +41317,24 @@ def dlm_bn_tick(orders, trades):
                 log_error(f"dlm touch note {o['symbol']}: {e}")
     for t in trades:
         r = t["real"]; bsym, s = r["bsym"], t["side"]
-        p = next((x for x in pos.get(bsym) or [] if (x["amt"] > 0) == (s > 0)), None)
+        rows = pos.get(bsym) or []
+        p = next((x for x in rows if (x["amt"] > 0) == (s > 0)), None)
+        if rows and r.pop("absent_t", None) is not None:
+            changed = True
+        if rows and (len(rows) != 1 or not p or abs(float(p["amt"])) > float(r.get("filled") or 0) + 1e-9):
+            log_error(f"dlm {bsym}: position ownership ambiguous; not closing or replacing exits")
+            continue
         if p:
+            if r.get("finish_pending"):
+                log_error(f"dlm {bsym}: position reappeared during terminal confirmation; not removing protection")
+                continue
             r["seen"] = True
             if not r.get("sl_id") or not r.get("tp_id"):
                 try:
                     _dlm_bn_exits(t); changed = True
                 except Exception as e:
                     log_error(f"dlm binance exits {bsym}: {e}")
-            if r.get("tp_id") and _dlm_take_watch(t, (p["mark"] / r["scl"]) if p.get("mark") else None, now):   # v0.99.690 — the take back to 1 ATR
+            if not r.get("close_pending") and r.get("tp_id") and _dlm_take_watch(t, (p["mark"] / r["scl"]) if p.get("mark") else None, now):   # v0.99.690 — the take back to 1 ATR
                 changed = True
                 if bnf_cancel(bsym, "order" if r.get("tp_kind") == "limit" else r.get("tp_kind"), r["tp_id"]):
                     done_ = 0.0
@@ -40640,62 +41354,71 @@ def dlm_bn_tick(orders, trades):
                             log_error(f"dlm binance take 1 ATR {bsym}: {e}")
                 else:
                     t["take"] = "far"   # not cancelled: again next tick
-            nostop = not r.get("sl_id") and now - t["t_in"] > 30   # Binance refused the stop for 30 s: no position left without one
-            if nostop:
-                send_telegram(f"⚠️ ⚡ {bsym}: Binance не принял стоп — позиция закрыта по рынку", category="dlm")
-            cs = None if nostop or now >= t["until"] else _dlm_close_stop(t, now)   # v0.99.692 — a 1h close beyond the stop (v0.99.694: the close of the chart's candle)
-            if now >= t["until"] or nostop or cs is not None:   # the time exit: the take / stop off, the rest at the market
-                _dlm_bn_cancel_exits(t)
-                try:
-                    res = bnf_req("POST", "/fapi/v1/order", dict(_bnf_side_params(s, True, r.get("dual")), symbol=bsym, type="MARKET",
-                                                                 quantity=bn_fmt(abs(p["amt"]), r["step"])))
-                    r["close"] = str(res.get("orderId"))
-                except BinanceError as e:
-                    log_error(f"dlm binance time exit {bsym}: {e}")
-                    send_telegram(f"⚠️ ⚡ {bsym}: выход по времени на Binance не прошёл ({bnf_err_ru(e)}) — закройте позицию вручную", category="dlm")
-                    continue
-                px = (p["mark"] / r["scl"]) or t["entry"]
-                kind = "LOSS" if cs is not None else "TIME_EXIT"
-                with _dlm_lock:
-                    t.update({"status": "CLOSED", "result": kind, "exit": px, "t_out": int(now), "close_stop": cs is not None,
-                              "r": _dlm_r_h(t, px, (now - t["t_in"]) / 3600, kind) if t.get("smode") else _dlm_r(t, px, int(t.get("hold") or 16) - 1, kind)})
-                changed = True
-                notify_trade_result("dlm", t["symbol"], t["direction"], t["entry"], px, kind, t["r"], real=True,
-                                    note=f"⚡ лимитка {DLM_TF.get(t.get('bs'), '4h')} · Binance" + (" · свеча закрылась за стопом" if cs is not None else ""))
+            nostop = not r.get("sl_id") and now - t["t_in"] > 30
+            cp = r.get("close_pending")
+            cs = None if cp or nostop or now >= t["until"] else _dlm_close_stop(t, now)
+            if cp or now >= t["until"] or nostop or cs is not None:
+                kind = cp["kind"] if cp else ("LOSS" if cs is not None else "TIME_EXIT")
+                changed = _dlm_bn_close_step(t, p, now, kind, cs is not None) or changed
             continue
-        # no position: which exit took it (a just-filled position may not show yet — given a minute unless the take filled)
-        win = False
-        if r.get("tp_kind") == "limit" and r.get("tp_id"):
+        # A single empty Binance positions response is not proof of absence.
+        if not r.get("seen") and not r.get("close_pending") and now - t["t_in"] < 60:
+            continue
+        prior = r.get("absent_t")
+        if not prior or now - prior > 120:
+            r["absent_t"] = now
+            changed = True
+            continue
+        if now - prior < 5:
+            continue  # require two independent reads, at least five seconds apart
+        if r.get("finish_pending"):
+            changed = _dlm_bn_finish(t, r["finish_pending"]) or changed
+            continue
+        cp = r.get("close_pending")
+        if cp:
+            ack = cp.get("ack") or {}
             try:
-                x = bnf_order(bsym, r["tp_id"])
-                win = float(x.get("executedQty") or 0) > 0
-                if not win and not r.get("seen") and now - t["t_in"] < 60:
-                    continue
-            except BinanceError as e:
-                log_error(f"dlm binance take status {bsym}: {e}")
+                x = bnf_order_by_cid(bsym, cp["cid"])
+            except Exception as e:
+                log_error(f"dlm close status {bsym}: {e}")
                 continue
-        elif not r.get("seen") and now - t["t_in"] < 60:
+            if x:
+                ack = x
+            if ack.get("status") in ("FILLED", "CANCELED", "EXPIRED", "REJECTED", "EXPIRED_IN_MATCH") and float(ack.get("executedQty") or 0)>0:
+                kind = cp["kind"]
+                px = float(ack.get("avgPrice") or 0) / r["scl"] or cp["px"]
+                out = {"status":"CLOSED", "result":kind, "exit":px, "t_out":int(now), "close_stop":bool(cp.get("close_stop")),
+                       "r":_dlm_r_h(t,px,(now-t["t_in"])/3600,kind) if t.get("smode") else _dlm_r(t,px,int(t.get("hold") or 16)-1,kind)}
+                changed = _dlm_bn_finish(t,out) or changed
+                continue
+        # Exchange protective exit vs manual closure: both order statuses must be known.
+        win = None
+        if r.get("tp_id"):
+            try:
+                if r.get("tp_kind") == "limit":
+                    x = bnf_order(bsym, r["tp_id"])
+                    win = float(x.get("executedQty") or 0) > 0
+                else:
+                    win = bnf_cond_done(bsym, r.get("tp_kind"), r["tp_id"])
+            except Exception as e:
+                log_error(f"dlm take status {bsym}: {e}")
+                continue
+        else:
+            win = False
+        if win is None:
             continue
-        elif r.get("tp_id"):
-            win = bool(bnf_cond_done(bsym, r.get("tp_kind"), r["tp_id"]))
-        # v0.99.798 — neither exit fired: closed by hand -> the trade goes on as a virtual one (the hand work unseen)
-        if not win and not r.get("boost"):
-            sd = bnf_cond_done(bsym, r.get("sl_kind") or "algo", r["sl_id"]) if r.get("sl_id") else False
-            if sd is None:
-                continue
-            if not sd:
-                _dlm_to_manual(t, now)
-                changed = True
-                send_telegram(f"✋ ⚡ {bsym}: позиция закрыта вручную — сделка ведётся дальше по свечам, в статистике будет результат по плану", category="dlm")
-                continue
-        r["rc"] = 1
-        _dlm_bn_cancel_exits(t)
+        sd = bnf_cond_done(bsym, r.get("sl_kind") or "algo", r["sl_id"]) if r.get("sl_id") else False
+        if not win and sd is None:
+            continue
+        if not win and not sd and not r.get("boost"):
+            # No confirmed bot fill. Manual only once absence and exit statuses are verified.
+            changed = _dlm_bn_finish(t, {"manual":True,"t_out":int(now)}) or changed
+            continue
         ex = t["tp"] if win else (t.get("hsl") or t["sl"])
         kind = "WIN" if win else "LOSS"
-        with _dlm_lock:
-            t.update({"status": "CLOSED", "result": kind, "exit": ex, "t_out": int(now), "r": _dlm_r_h(t, ex, (now - t["t_in"]) / 3600, kind) if t.get("smode") else _dlm_r(t, ex, int((now - t["fbar"]) // int(t.get("bs") or 900)), kind)})
-        changed = True
-        notify_trade_result("dlm", t["symbol"], t["direction"], t["entry"], ex, kind, t["r"], real=True, note=f"⚡ лимитка {DLM_TF.get(t.get('bs'), '4h')} · Binance")
+        out = {"status":"CLOSED","result":kind,"exit":ex,"t_out":int(now),
+               "r":_dlm_r_h(t,ex,(now-t["t_in"])/3600,kind) if t.get("smode") else _dlm_r(t,ex,int((now-t["fbar"])//int(t.get("bs") or 900)),kind)}
+        changed = _dlm_bn_finish(t,out) or changed
     try:
         changed = _dlm_bn_fills(now) or changed   # v0.99.751 — the real fills of the closed ones
     except Exception as e:
@@ -40808,10 +41531,15 @@ def dlm_bn_adopt(now=None):
     syms = bnf_symbols()
     with _dlm_lock:
         known_o = {str(o["real"]["id"]) for o in _DLM["orders"] if (o.get("real") or {}).get("id")}
+        pending_cids = {str(o["cid"]) for o in _DLM["orders"] if o.get("cid")}
+        pending_symbols = {(o.get("cid_ctx") or {}).get("bsym") or (bn_map(o["symbol"]) or (None,))[0] for o in _DLM["orders"] if o.get("cid")}
         known_b = {t["real"].get("bsym") for t in _DLM["trades"] if t.get("real") and t["status"] == "OPEN"}
     with _bno_lock:
         known_b |= {r_["bsym"] for r_ in _BNO["pos"].values()}
     known_b |= {t["real"]["bsym"] for _, t in _zm_bn_records()}
+    known_b |= pending_symbols
+    with _dlm_lock:
+        known_b |= {o["real"]["bsym"] for o in _DLM["orders"] if o["status"] == "OPEN" and (o.get("real") or {}).get("bsym")}
     trig = {}   # bsym -> {"STOP_MARKET": (kind, id, price), "TAKE_PROFIT_MARKET": ...} — the closing triggers on the exchange
     for x in algos:
         k = x.get("orderType") or x.get("type")
@@ -40844,7 +41572,7 @@ def dlm_bn_adopt(now=None):
     # (1) the ⚡ limits
     for x in opn:
         cid = str(x.get("clientOrderId") or "")
-        if x.get("type") != "LIMIT" or str(x.get("reduceOnly")).lower() == "true" or not cid.startswith("vpdlm") or str(x.get("orderId")) in known_o:
+        if x.get("type") != "LIMIT" or str(x.get("reduceOnly")).lower() == "true" or not cid.startswith("vpdlm") or cid in pending_cids or str(x.get("orderId")) in known_o:
             continue
         bsym = x["symbol"]; sym, scl = _bn_gate_sym(bsym); s = 1 if x.get("side") == "BUY" else -1
         info = syms.get(bsym) or {}
@@ -41095,7 +41823,15 @@ def dlm_real_tick():
     """every DLM_POLL_SEC: the real limits (filled / expired / a foreign position on the coin) and the real trades
     (the stop / take on the exchange, the time exit, the result)"""
     now = time.time()
-    if DLM_BINANCE and BINANCE_API_KEY and not AUTOTRADE_DRY_RUN and now - _ADOPT["t"] > DLM_ADOPT_SEC:   # v0.99.708
+    if BINANCE_API_KEY and BINANCE_API_SECRET:
+        with _dlm_lock:
+            pending = [o for o in _DLM["orders"] if o.get("cid")]
+        for o in pending:
+            try:
+                _dlm_entry_recover(o)
+            except Exception as e:
+                log_error(f"dlm pending entry {o['symbol']}: {e}")
+    if DLM_ENABLED and AUTOTRADE_ENABLED_DLM and DLM_BINANCE and BINANCE_API_KEY and not AUTOTRADE_DRY_RUN and now - _ADOPT["t"] > DLM_ADOPT_SEC:   # v0.99.708
         _ADOPT["t"] = now
         try:
             _ADOPT["err"] = None
@@ -41107,10 +41843,11 @@ def dlm_real_tick():
         except Exception as e:
             log_error(f"dlm binance adopt: {e}")
             _ADOPT["err"] = str(e)[:200]
-    try:
-        _dlm_arm(now)   # v0.99.691 — the waiting orders go on the exchange as the price comes
-    except Exception as e:
-        log_error(f"dlm arm: {e}")
+    if DLM_ENABLED and AUTOTRADE_ENABLED_DLM:
+        try:
+            _dlm_arm(now)
+        except Exception as e:
+            log_error(f"dlm arm: {e}")
     with _dlm_lock:
         orders = [o for o in _DLM["orders"] if (o.get("real") or {}).get("id") and o["status"] == "OPEN"]
         trades = [t for t in _DLM["trades"] if t.get("real") and t["status"] == "OPEN"]
@@ -41364,9 +42101,11 @@ def dlm_loop():
                     with _dlm_lock:
                         _DLM["bar_done"] = t_bar
                 dlm_rescan_tick(now)   # v0.99.792
-                if AUTOTRADE_ENABLED_DLM:
-                    with live_http():
-                        dlm_real_tick()
+            with _dlm_lock:
+                has_live = any(o.get("cid") or ((o.get("real") or {}).get("id") and o["status"] == "OPEN") for o in _DLM["orders"]) or any(t.get("real") and t["status"] == "OPEN" for t in _DLM["trades"])
+            if (DLM_ENABLED and AUTOTRADE_ENABLED_DLM) or has_live:
+                with live_http():
+                    dlm_real_tick()
         except Exception as e:
             log_error(f"dlm_loop: {e}")
             with _dlm_lock:
@@ -43166,9 +43905,12 @@ def _rbx_execute(t, px, why):
         if t.get("rt") or t.get("real") or t.get("close_pending"):
             return
         t["rt"] = True
+        t["rt_t"] = int(time.time())
         t["trig"] = why
+        t["entry_pending"] = True
     if not rbx_save():
         with _rbx_lock:
+            t["entry_pending"] = False
             t["autotrade"] = {"status": "SKIPPED", "detail": "Не удалось сохранить попытку входа; ордер не отправлен"}
         log_error(f"rbx entry blocked {t['symbol']}: state not saved")
         return
@@ -43176,18 +43918,34 @@ def _rbx_execute(t, px, why):
     sl = px - side * risk
     tp = px + 40 * risk if side > 0 else max(px - 40 * risk, px * 0.05)
     try:
-        res = execute_autotrade("rbx", t["symbol"], t["direction"], px, sl, tp, extra={"пробой": t.get("chart"), "trigger": why},
+        res = execute_autotrade("rbx", t["symbol"], t["direction"], px, sl, tp,
+                                extra={"пробой": t.get("chart"), "trigger": why, "trade_id": t["id"]},
                                 risk_pct_override=MODULE_RISK_PCT.get("rbx") or RBX_RISK_DEFAULT) or {}
+        pending = res.get("status") == "PENDING" or bno_trade_pending("rbx", t)
         with _rbx_lock:
-            t["real"] = res.get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-            if t["real"]:
-                t["ex"] = res.get("ex") or _rbx_venue()   # actual venue, not the current settings after restart
-                t["px"] = float(res.get("entry") or px)
-            t["autotrade"] = {"status": res.get("status"), "detail": str(res.get("detail") or "")[:200]}
+            # Reconciliation may already have adopted the exact order. Never overwrite it with a late response.
+            if res.get("status") in ("OPENED", "OPENED_TP_SL_FAILED"):
+                t["real"] = True
+                t["entry_pending"] = False
+                t["ex"] = res.get("ex") or _rbx_venue()
+                t["entry_real"] = float(res.get("entry") or t.get("entry_real") or px)
+                t["entry_real_t"] = int(res.get("entry_real_t") or t.get("entry_real_t") or time.time())
+                if res.get("entry_order_id") or res.get("order_id"):
+                    t["entry_order_id"] = str(res.get("entry_order_id") or res.get("order_id"))
+                t["rbx_recheck"] = True
+            elif not t.get("real"):
+                t["entry_pending"] = bool(pending)
+            if not t.get("real") or res.get("status") in ("OPENED", "OPENED_TP_SL_FAILED"):
+                t["autotrade"] = {"status": "PENDING" if pending and not t.get("real") else res.get("status"),
+                                  "detail": str(res.get("detail") or "")[:200]}
     except Exception as e:
         log_error(f"rbx autotrade {t['symbol']}: {e}")
+        pending = bno_trade_pending("rbx", t)
         with _rbx_lock:
-            t["autotrade"] = {"status": "ERROR", "detail": str(e)[:200]}
+            if not t.get("real"):
+                # Unknown response: keep the strategy claim until BNO has reconciled it.
+                t["entry_pending"] = pending
+                t["autotrade"] = {"status": "PENDING" if t["entry_pending"] else "ERROR", "detail": str(e)[:200]}
     rbx_save()
 
 
@@ -43255,6 +44013,21 @@ def rbx_walk(cs, k0, t):
 
 
 def _rbx_finish(t, outcome):
+    # A paper outcome cannot settle an unresolved exchange order. After adoption, discard
+    # the stale paper close and recompute from confirmed fill, never retroactively NO_FILL.
+    pending = bno_trade_pending("rbx", t)
+    if pending or t.get("entry_pending"):
+        with _rbx_lock:
+            t["close_pending"] = dict(outcome, _waiting_entry=True)
+        rbx_save()
+        return False
+    if t.get("real") and outcome.get("_waiting_entry"):
+        with _rbx_lock:
+            t.pop("close_pending", None)
+            t["rbx_recheck"] = True
+        rbx_save()
+        return False
+    outcome = {k:v for k,v in outcome.items() if k != "_waiting_entry"}
     with _rbx_lock:
         t["close_pending"] = dict(outcome)
     if t.get("real") and not t.get("close_confirmed"):
@@ -43282,9 +44055,11 @@ def _rbx_finish(t, outcome):
         return False
     kind, rr, ex = outcome["result"], outcome.get("r"), outcome.get("exit")
     if kind != "NO_FILL":
-        notify_trade_result("rbx", t["symbol"], t["direction"], t["entry"], ex,
-                            "WIN" if rr > 0 and kind != "LOSS" else kind, rr,
+        notified_entry = t.get("entry_real") if outcome.get("r_basis") else t.get("entry")
+        notify_trade_result("rbx", t["symbol"], t["direction"], notified_entry, ex,
+                            "WIN" if rr is not None and rr > 0 and kind != "LOSS" else kind, rr,
                             real=bool(t.get("real")), note=f"📈 Пробой {RBX_CHARTS[t.get('chart', '1d')]['name']}"
+                            + (" · оценка по закрытию свечи; фактический PnL сверяется с Binance" if outcome.get("r_basis") else "")
                             + (" · тренд кончился" if kind == "TREND_END" else "")
                             + (" · ложный пробой — вернулась в коридор" if kind == "FAILED" else ""))
     return True
@@ -43297,9 +44072,48 @@ def rbx_retry_exits():
         _rbx_finish(t, outcome)
 
 
+def _rbx_actual_chart_exit(t, cs, now):
+    """For a confirmed Binance fill, only chart-close exits here. Exchange SL/TP are handled by BNO.
+    The first chart's pre-fill wick cannot be interpreted as a stop, partial or +4R move."""
+    e = float(t.get("entry_real") or 0)
+    ft = int(t.get("entry_real_t") or 0)
+    risk = float(t.get("risk") or 0)
+    sec = int(t["hrs"])*3600
+    if min(e, ft, risk) <= 0:
+        return None, False  # legacy trade without verified time: leave its existing protection intact
+    bar = ft//sec*sec
+    if bar+sec > now:
+        return None, True  # first post-fill chart close not due
+    k0 = next((k for k,c in enumerate(cs) if c["time"]==bar),None)
+    if k0 is None or k0<RBX_DC:
+        return None, False
+    s = t["side"]; hold=int(t["hold"]);best=0.
+    for k in range(k0,min(len(cs),k0+hold)):
+        c=cs[k];j=k-k0;ts=c["time"]+sec
+        # Only the close is necessarily after the actual fill within the first candle.
+        favorable = s*(c["close"]-e) if j==0 else ((c["high"]-e) if s>0 else (e-c["low"]))
+        best=max(best,favorable/risk)
+        dc=RBX_TIGHT_DC if RBX_TIGHT_R and best>=RBX_TIGHT_R else RBX_DC
+        lv=min(x["low"] for x in cs[k-dc:k]) if s>0 else max(x["high"] for x in cs[k-dc:k])
+        part_before = bool(t.get("part_done") and (not t.get("part_done_t") or t["part_done_t"]<=ts))
+        kind=None
+        if (c["close"]<lv if s>0 else c["close"]>lv):
+            kind="TREND_END"
+        elif int(t.get("fail_k") or 0)>j and t.get("lvl") is not None and not part_before and (c["close"]<t["lvl"] if s>0 else c["close"]>t["lvl"]):
+            kind="FAILED"
+        elif j+1>=hold:
+            kind="TIME_EXIT"
+        if kind:
+            # Estimated chart exit R only; actual executions retain entry/exit identifiers in BNO.
+            rr=s*(c["close"]-e)/risk-(e*RBX_FEE+e*RBX_FUND*(j+1)*t["hrs"]/24)/risk
+            return {"status":"CLOSED","result":kind,"exit":c["close"],"t_out":ts,"r":round(rr,3),"r_basis":"actual_entry_chart_estimate"},True
+    return None,True
+
+
 def rbx_settle(now=None):
     now = now or time.time()
     changed = False
+    complete = True
     with _rbx_lock:
         opn = [t for t in _RBX["trades"] if t["status"] in ("OPEN", "PENDING")]
     for t in opn:
@@ -43308,11 +44122,40 @@ def rbx_settle(now=None):
             hrs = int(t.get("hrs") or 24); sec = hrs * 3600
             t.setdefault("hrs", hrs); t.setdefault("hold", RBX_CHARTS[chart]["hold"])
             if t.get("close_pending"):
-                continue  # the independent retry loop handles this already decided exit
+                if t.get("close_pending",{}).get("_waiting_entry"):
+                    complete = False
+                continue
+            if t.get("entry_pending") or bno_trade_pending("rbx", t):
+                complete = False
+                continue
             venue = _rbx_venue(t) if t.get("real") else t.get("signal_ex") or "gate"
+            if t["day"] + sec > now:
+                continue  # no complete entry candle yet
             cs = rbx_bars(t["symbol"], chart, now, start=t["day"] - (RBX_DC + 12) * sec, venue=venue)
+            if not cs or cs[-1]["time"]+sec < int(now//sec*sec):
+                complete = False
+                continue  # missing current bar: retry, never acknowledge the boundary as processed
+            if t.get("real") and venue == "binance":
+                if not t.get("entry_real_t") or not t.get("entry_real"):
+                    complete = False
+                    continue  # don't invent a historical fill or close a live trade as NO_FILL
+                if t.get("entry") is None:
+                    with _rbx_lock:
+                        t["entry"] = t["entry_real"]
+                        t["sl"] = t["entry_real"] - t["side"]*t["risk"]
+                        t["kf_t"] = int(t["entry_real_t"])//sec*sec
+                        t["status"] = "OPEN"
+                    changed = True
+                outcome, good = _rbx_actual_chart_exit(t,cs,now)
+                complete = complete and good
+                if good and t.pop("rbx_recheck", None):
+                    changed = True
+                if outcome:
+                    changed = _rbx_finish(t,outcome) or changed
+                continue
             k0 = next((k for k, c in enumerate(cs) if c["time"] == t["day"]), None)
             if k0 is None or k0 < RBX_DC:
+                complete = False
                 continue
             if t.get("entry") is None:
                 lim = float(t.get("lim_atr") or 0)
@@ -43340,21 +44183,20 @@ def rbx_settle(now=None):
             changed = _rbx_finish(t, {"status": "CLOSED", "result": kind, "exit": ex,
                                       "t_out": int(cs[k0 + j]["time"] + sec), "r": round(r, 3)}) or changed
         except Exception as e_:
+            complete = False
             log_error(f"rbx trade {t.get('symbol')}: {e_}")
-    if changed:
-        rbx_save()
+    if changed and not rbx_save():
+        complete = False
+    return complete
 
 
 def part_take_on_exchange(mode, t, frac):
     """v0.99.654 — the partial take of a real trade: `frac` of the position off at market (none when the position is a
     single contract), the stop moved to the entry; the take order, if any, stays for the rest. -> a note for the log"""
     s, e0 = t["side"], t["px"]
-    if mode in BN_MIGRATED_MODES and trade_exchange(mode, t) == "binance":
+    if trade_exchange(mode,t)=="binance":
         with live_http():
-            return _bno_safe_part(mode, t, frac)
-    if mode not in BN_MIGRATED_MODES and t["symbol"] in _BNO["pos"]:   # v0.99.698 — on Binance
-        with live_http():
-            return bno_part(mode, t, frac)
+            return _bno_safe_part(mode,t,frac)
     with using_account(mode), live_http():
         pos = next((q for q in (get_open_positions() or []) if q.get("contract") == t["symbol"]), None)
         size = float((pos or {}).get("size", 0) or 0)
@@ -43390,7 +44232,7 @@ def rbx_half_tick():
         if venue not in prices:
             prices[venue] = _rbx_prices(venue)
         p = prices[venue].get(t["symbol"])
-        s, e0, half = t["side"], t["px"], bool(t.get("half"))
+        s, e0, half = t["side"], float(t.get("entry_real") or t["px"]), bool(t.get("half"))
         lvl_r = RBX_HALF_R if half else float(t.get("part_r") or RBX_PART_R)
         frac = 0.5 if half else float(t.get("part_f") or RBX_PART_F)
         if not p or not ((p >= e0 + s * lvl_r * t["risk"]) if s > 0 else (p <= e0 + s * lvl_r * t["risk"])):
@@ -43405,6 +44247,7 @@ def rbx_half_tick():
                 continue
             with _rbx_lock:
                 t["half_done" if half else "part_done"] = True
+                t["part_done_t"] = int(time.time())
             rbx_save()
             log_error(f"rbx partial {t['symbol']}: {note} (at ~{p})")
             if TELEGRAM_ALERTS_RBX:
@@ -43453,16 +44296,20 @@ def rbx_loop():
     rbx_load()
     last = (_RBX.get("scan") or {}).get("t")
     last_bar = int(last // 43200 * 43200) if last else None
+    settle_bar = None  # never infer settlement completion from scan timestamp on restart
     while True:
         heartbeat("rbx_loop")
         try:
             with _rbx_lock:
-                has_real = any(t.get("real") and t.get("status") in ("OPEN", "PENDING") for t in _RBX["trades"])
+                has_real = any((t.get("real") or t.get("entry_pending")) and t.get("status") in ("OPEN", "PENDING") for t in _RBX["trades"])
+                recheck = any(t.get("rbx_recheck") for t in _RBX["trades"] if t.get("status") in ("OPEN", "PENDING"))
             if RBX_ENABLED or has_real:
                 now = time.time()
                 b = int(now // 43200 * 43200)
+                if (b != settle_bar or recheck) and now - b >= 120:
+                    if rbx_settle(now):
+                        settle_bar = b
                 if b != last_bar and now - b >= 120:
-                    rbx_settle(now)
                     if RBX_ENABLED and now - b < 6 * 3600:
                         if b % 86400 == 0:
                             rbx_scan_once("1d")
@@ -43491,7 +44338,7 @@ def rbx_stats():
             "err": err, "scan": scan, "watch": watch, "open": [t for t in trades if t["status"] in ("OPEN", "PENDING")][-24:], "lim_atr": RBX_LIM_ATR, "lim_wait": RBX_LIM_WAIT,
             "n": len(rs), "avg": round(sum(rs) / len(rs), 2) if rs else None, "wr": round(100 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
             "sum": round(sum(rs), 2) if rs else None,
-            "live_check": live_vs_bt("rbx", [t["r"] for t in fin if t.get("rv") == RBX_RULE_VER and t.get("part")]),
+            "live_check": live_vs_bt("rbx", [t["r"] for t in fin if t.get("rv") == RBX_RULE_VER and t.get("part") and not t.get("r_basis")]),
             "last": [{k: t.get(k) for k in ("symbol", "side", "chart", "day", "r", "result", "real", "entry", "px", "sl", "exit", "t_out", "part", "part_r", "risk")} for t in sorted(fin, key=lambda t: -t["day"])[:30]]}
 
 

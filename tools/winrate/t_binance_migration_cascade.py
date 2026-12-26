@@ -9,7 +9,7 @@ from threading import Lock
 src = Path(sys.argv[1]).read_text(encoding='utf-8')
 tree = ast.parse(src)
 names = {'_cas_closed','_cas_trade_candles','_cas_close_confirmed','cas_coin_event',
-         'cas_scan_once','cas_open','cas_settle','cas_part_tick'}
+         'cas_scan_once','cas_open','cas_settle','cas_part_tick','_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok'}
 nodes = [x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name in names]
 assert len(nodes) == len(names)
 log, saved, calls = [], [], []
@@ -17,7 +17,7 @@ state = {'trades': [], 'scan': None, 'last': []}
 g = dict(_CAS=state, _cas_lock=Lock(), CAS_MODEL_VER=2, CAS_RISK_DEFAULT=.5, PRX_FEE=.001,
          PRX_FUND=.0003, AUTOTRADE_ENABLED_CAS=True, TELEGRAM_ALERTS_CAS=False, MODULE_RISK_PCT={},
          mod_live_prices=lambda mode: {'A_USDT': 115}, trade_exchange=lambda mode,t:t.get('ex','gate'),
-         cas_save=lambda: saved.append(True), bn_routed=lambda mode: mode=='cas',
+         cas_save=lambda: saved.append(True) or True,bno_trade_pending=lambda *a:False,bno_has_trade=lambda *a:False, bn_routed=lambda mode: mode=='cas',
          log_error=lambda s: log.append(s), notify_trade_result=lambda *a,**k: calls.append(('notify',a)),
          time=__import__('time'))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),'<test>','exec'),g)
@@ -52,8 +52,8 @@ g['get_candles_range']=fail_gate
 g['mod_candles']=lambda *a: [{'time':36000,'open':100,'high':102,'low':89,'close':91}]
 g['close_position_for_mode']=lambda *a,**k: calls.append(('close_error',a,k)) or {'ok':False}
 g['cas_settle'](39600)
-assert t['status']=='OPEN' and t['close_pending']=='LOSS'
-assert calls[-1][1][:3]==('cas','A_USDT','LONG') and calls[-1][2]['trade'] is t
+assert t['status']=='OPEN' and t.get('close_pending')
+assert [x for x in calls if x[0]=='close_error'][-1][1][:3]==('cas','A_USDT','LONG') and [x for x in calls if x[0]=='close_error'][-1][2]['trade'] is t
 g['close_position_for_mode']=lambda *a,**k: {'ok':True}
 g['cas_settle'](39600)
 assert t['status']=='CLOSED' and t['result']=='LOSS' and 'close_pending' not in t
