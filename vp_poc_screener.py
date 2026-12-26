@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.806"
+APP_VERSION = "0.99.807"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -29616,13 +29616,18 @@ def api_boot():
     return jsonify({"boot": _PROC_START, "version": APP_VERSION, "expect": dict(EXPECT_YEAR[k], kind=k)})
 
 
-def self_update_download(only_if_newer=False):
+def self_update_download(only_if_newer=False, commit_sha=None):
     """Fresh file from GitHub main, checked (a whole, compiling bot), swapped in
     place of this one (old kept as .bak). Returns the new version; RuntimeError
     with a human message otherwise — the current file then stays.
-    only_if_newer — the same version as running: nothing is written (the retries)."""
+    only_if_newer — the same version as running: nothing is written (the retries).
+    commit_sha — automatic check already resolved main; use that immutable file,
+    never fall back to the moving branch URL or resolve main a second time."""
+    if commit_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+        raise RuntimeError("неверный идентификатор версии GitHub")
     try:
-        r = requests.get(self_update_url(), params={"nocache": int(time.time())}, timeout=60)
+        url = SELF_UPDATE_RAW_AT.format(sha=commit_sha) if commit_sha else self_update_url()
+        r = requests.get(url, params={"nocache": int(time.time())}, timeout=60)
         r.raise_for_status()
         code = r.content
     except Exception as e:
@@ -29710,7 +29715,10 @@ def auto_update_check():
         raise RuntimeError(f"GitHub не ответил ({r.status_code})")
     if sha == _auto_upd["sha"]:
         return None
-    nv = self_update_download(only_if_newer=True)
+    # v0.99.807 — don't resolve main twice: if the second lookup failed,
+    # the old branch-cache file could mark the NEW SHA as already processed.
+    # Failed exact downloads/validation leave the SHA unmarked for retry.
+    nv = self_update_download(only_if_newer=True, commit_sha=sha)
     _auto_upd["sha"] = sha
     if nv == APP_VERSION:
         return None
