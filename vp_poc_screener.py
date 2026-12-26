@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.803"
+APP_VERSION = "0.99.804"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3955,7 +3955,7 @@ def fetch_candles_concurrent(fetch_specs, workers=WORKERS):
         except (TimeoutError, FutureTimeoutError):
             log_error("fetch_candles_concurrent: overall ceiling exceeded waiting on a stuck fetch — returning whatever completed")
     finally:
-        ex.shutdown(wait=False)
+        ex.shutdown(wait=False, cancel_futures=True)
     return results
 
 
@@ -9063,7 +9063,7 @@ def scan_loop():
                 except (TimeoutError, FutureTimeoutError):
                     log_error("main scan cycle: overall ceiling exceeded waiting on a stuck symbol — proceeding with whatever completed")
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=False, cancel_futures=True)
             if VOLUME_PROFILE_ENABLED:
                 update_signal_outcomes()
                 auto_tune_cycle(universe)
@@ -9172,7 +9172,7 @@ def scalp_loop():
                 except (TimeoutError, FutureTimeoutError):
                     log_error("scalp_loop: overall ceiling exceeded waiting on a stuck symbol — proceeding with whatever completed")
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=False, cancel_futures=True)
 
             t1 = time.time()
             with state_lock:
@@ -10579,7 +10579,7 @@ def msnr_live_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("msnr_live_loop: a symbol scan timed out — keeping what was gathered")
                     finally:
-                        ex.shutdown(wait=False)
+                        ex.shutdown(wait=False, cancel_futures=True)
                 update_msnr_signal_outcomes()
         except Exception as e:
             log_error(f"msnr_live_loop: {e}")
@@ -11421,7 +11421,7 @@ def ft5_live_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("ft5_live_loop: overall ceiling exceeded waiting on a stuck symbol — proceeding with whatever completed")
                 finally:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=False, cancel_futures=True)
             update_ft5_signal_outcomes()
         except Exception as e:
             log_error(f"ft5_live_loop: {e}")
@@ -12625,7 +12625,7 @@ def mirror_backtest_loop():
                 except (TimeoutError, FutureTimeoutError):
                     log_error("mirror_backtest_loop: as_completed timed out waiting on a stuck symbol — keeping whatever was gathered")
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=False, cancel_futures=True)
             with state_lock:
                 STATE["mirror_backtest_results"] = results_by_symbol
                 STATE["mirror_backtest_summary"] = summary_by_symbol
@@ -12687,7 +12687,7 @@ def mirror_live_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("mirror_live_loop: as_completed timed out waiting on a stuck symbol — keeping whatever was gathered")
                 finally:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=False, cancel_futures=True)
             update_mirror_signal_outcomes()
         except Exception as e:
             log_error(f"mirror_live_loop: {e}")
@@ -14029,7 +14029,7 @@ def lsw_backtest_loop():
                 _prev_cycle_fut = _cycle_fut
                 try:
                     wait_cycle_future(_cycle_fut, "lsw_backtest_loop", "lsw_backtest_done")   # v0.99.352 — abandon only on a real stall
-                    _cycle_ex.shutdown(wait=False)
+                    _cycle_ex.shutdown(wait=False, cancel_futures=True)
                     _BT_RAN.add("lsw")   # v0.99.385
                     save_state()   # v0.99.385
                     bt_log_end("lsw")   # v0.99.393
@@ -14040,7 +14040,7 @@ def lsw_backtest_loop():
                     with state_lock:
                         STATE["lsw_backtest_running"] = False
                         STATE["lsw_backtest_in_flight"] = []
-                    _cycle_ex.shutdown(wait=False)
+                    _cycle_ex.shutdown(wait=False, cancel_futures=True)
                 except Exception as e:
                     _cycle_failed = True
                     bt_log_end("lsw", ok=False, note=str(e)[:80])   # v0.99.393
@@ -14048,7 +14048,7 @@ def lsw_backtest_loop():
                     with state_lock:
                         STATE["lsw_backtest_running"] = False
                         STATE["lsw_backtest_in_flight"] = []
-                    _cycle_ex.shutdown(wait=False)
+                    _cycle_ex.shutdown(wait=False, cancel_futures=True)
             finally:
                 BACKTEST_CONCURRENCY_SEMAPHORE.release()
         except Exception as e:
@@ -14156,7 +14156,7 @@ def _lsw_run_one_backtest_cycle(t0):
                 # already-good is lost here.
                 log_error("lsw_backtest: as_completed timed out waiting on a stuck symbol — keeping whatever was already written")
         finally:
-            ex.shutdown(wait=False)  # never block on a stuck worker thread
+            ex.shutdown(wait=False, cancel_futures=True)  # never block on a stuck worker thread
         # v0.99.396 — pooled strategy check over the fresh results, then the
         # live set is rebuilt from it (coins above used the previous verdict)
         with state_lock:
@@ -14211,7 +14211,7 @@ def lsw_live_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("lsw_live_loop: as_completed timed out waiting on a stuck symbol — keeping whatever was gathered")
                 finally:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=False, cancel_futures=True)
             update_lsw_signal_outcomes()
         except Exception as e:
             log_error(f"lsw_live_loop: {e}")
@@ -14456,7 +14456,7 @@ def ema_bull_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("ema_bull_loop: as_completed timed out waiting on a stuck symbol — keeping whatever was gathered")
                 finally:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=False, cancel_futures=True)
             results.sort(key=lambda r: r["dist_pct"])
             with _ema_bull_results_lock:
                 _ema_bull_results.clear()
@@ -14789,7 +14789,7 @@ def amd_backtest_loop():
                 except (TimeoutError, FutureTimeoutError):
                     log_error("amd_backtest: as_completed timed out waiting on a stuck symbol — keeping whatever was already gathered")
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=False, cancel_futures=True)
             with _amd_backtest_lock2:
                 _amd_backtest_summary = new_summary
                 _amd_backtest_trades = new_trades
@@ -14837,7 +14837,7 @@ def amd_loop():
                     except (TimeoutError, FutureTimeoutError):
                         log_error("amd_loop: as_completed timed out waiting on a stuck symbol — keeping whatever was gathered")
                 finally:
-                    ex.shutdown(wait=False)
+                    ex.shutdown(wait=False, cancel_futures=True)
             # Sort: LONG first, then by symbol
             results.sort(key=lambda r: (r["direction"] != "LONG", r["symbol"]))
             with _amd_results_lock:
@@ -18811,6 +18811,7 @@ class NeuroCancelled(BaseException):
 
 _neuro_cancelled_threads = set()   # thread idents told to stop
 _neuro_cancel_lock = threading.Lock()
+_neuro_active_boxes = {}   # v0.99.804: ident -> active job's box, never cancel a later job reusing the thread
 
 
 def neuro_check_cancel():
@@ -18824,13 +18825,18 @@ def neuro_check_cancel():
 
 def _neuro_run_cancellable(ident_box, fn, *args):
     ident = threading.get_ident()
-    _neuro_worker_progress[ident] = time.monotonic()
-    ident_box.append(ident)
+    with _neuro_cancel_lock:
+        if ident_box == [None]:   # the caller abandoned this job just as it was starting
+            raise NeuroCancelled()
+        _neuro_worker_progress[ident] = time.monotonic()
+        ident_box.append(ident)
+        _neuro_active_boxes[ident] = ident_box
     try:
         return fn(*args)
     finally:
-        _neuro_worker_progress.pop(ident, None)
         with _neuro_cancel_lock:
+            _neuro_worker_progress.pop(ident, None)
+            _neuro_active_boxes.pop(ident, None)
             _neuro_cancelled_threads.discard(ident)
 
 
@@ -18871,12 +18877,12 @@ def run_pool_with_progress(fn, items, workers, loop_name, on_result, on_stop, st
     reason) for each stopped one."""
     ex = ThreadPoolExecutor(max_workers=max(1, workers))
     boxes, futs, first_seen = {}, {}, {}
-    for it in items:
-        box = []
-        f = ex.submit(_neuro_run_cancellable, box, fn, it)
-        futs[f], boxes[f] = it, box
-    pending = set(futs)
     try:
+        for it in items:
+            box = []
+            f = ex.submit(_neuro_run_cancellable, box, fn, it)
+            futs[f], boxes[f] = it, box
+        pending = set(futs)
         while pending:
             done, pending = futures_wait(pending, timeout=NEURO_WAIT_POLL_SEC, return_when=FIRST_COMPLETED)
             heartbeat(loop_name)
@@ -18903,7 +18909,12 @@ def run_pool_with_progress(fn, items, workers, loop_name, on_result, on_stop, st
             if on_tick and pending:
                 on_tick()   # v0.99.371 — workers still progressing: tell the caller's watchdog
     finally:
-        ex.shutdown(wait=False)
+        # v0.99.804: queued work was discarded when the caller left this pool;
+        # active cooperative backtest jobs must stop at their next checkpoint.
+        ex.shutdown(wait=False, cancel_futures=True)
+        for f, box in boxes.items():
+            if not f.done():
+                neuro_cancel_thread(box)
 
 
 # ============================================================================
@@ -18932,7 +18943,7 @@ _calc_failures = 0         # consecutive worker failures -> fall back to in-proc
 _calc_stats = {"tasks": 0, "fallbacks": 0, "restarts": 0}
 # v0.99.371 — first run / after "Очистить": use more cores, then back to CALC_WORKERS
 CALC_WORKERS_BOOST = int(os.environ.get("VP_CALC_WORKERS_BOOST", min(8, os.cpu_count() or 4)))
-_calc_boost = set()        # modules currently in a first / post-reset run
+_calc_boost = set()        # active first / post-reset scopes, each with its own token
 _calc_busy_by = {}         # v0.99.372 — module -> worker processes it is using right now
 _CALC_FN_MODULE = {"snr_optimize_core": "snr", "prv_optimize_core": "prv",
                    "neuro_backtest_core": "neuro", "neuro_conditions_core": "cond",
@@ -18952,17 +18963,22 @@ class calc_boost:
     (or post-reset) cycle runs, calc_limit() allows CALC_WORKERS_BOOST."""
     def __init__(self, mod, active):
         self.mod, self.active = mod, bool(active)
+        self._token = object()  # overlapping scopes (even for one module) remain independent
 
     def __enter__(self):
         if self.active:
             with _calc_cond:
-                _calc_boost.add(self.mod)
+                _calc_boost.add(self._token)
+                _calc_cond.notify_all()
         return self
 
     def __exit__(self, *exc):
-        with _calc_cond:
-            _calc_boost.discard(self.mod)
-            _calc_cond.notify_all()
+        if self.active:
+            with _calc_cond:
+                _calc_boost.discard(self._token)
+            # v0.99.804: retire idle workers over the restored limit immediately.
+            # Busy ones finish normally; no process kill while holding _calc_cond.
+            calc_apply_limit()
         return False
 
 
@@ -19001,12 +19017,10 @@ def neuro_is_cancelled():
 
 def _calc_spawn():
     import subprocess
-    errlog = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vp_calc_worker.log"), "ab")
-    proc = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--calc-worker"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
-                            cwd=os.path.dirname(os.path.abspath(__file__)))
-    errlog.close()
-    return proc
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vp_calc_worker.log"), "ab") as errlog:
+        return subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "--calc-worker"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errlog,
+                                cwd=os.path.dirname(os.path.abspath(__file__)))
 
 
 def _calc_kill(proc):
@@ -19025,9 +19039,17 @@ def _calc_acquire():
             neuro_check_cancel()   # queued for a worker: alive, and still stoppable
         _calc_busy += 1
         proc = _calc_pool.pop() if _calc_pool else None
-    if proc is None or proc.poll() is not None:
-        proc = _calc_spawn()
-    return proc
+    try:
+        if proc is None or proc.poll() is not None:
+            proc = _calc_spawn()
+        return proc
+    except BaseException:
+        # v0.99.804: failed process creation must return the reserved slot,
+        # including when interrupted. Waiters may proceed immediately.
+        with _calc_cond:
+            _calc_busy -= 1
+            _calc_cond.notify_all()
+        raise
 
 
 def _calc_release(proc, healthy):
@@ -19082,9 +19104,22 @@ def calc_run(fn, kwargs):
     result is the same either way (JSON round trip of plain data)."""
     global _calc_failures
     assert fn in CALC_FUNCS
-    if CALC_WORKERS <= 0 or _calc_failures >= 3:
+    with _calc_cond:
+        run_local = CALC_WORKERS <= 0 or _calc_failures >= 3
+    if run_local:
         return globals()[fn](**kwargs)
-    proc = _calc_acquire()
+    try:
+        proc = _calc_acquire()
+    except NeuroCancelled:
+        raise   # cancellation while queued is not a failed launch
+    except Exception as e:
+        # Process launch errors are worker failures too. As with a dead
+        # worker, preserve the result by computing this pure function locally.
+        with _calc_cond:
+            _calc_failures += 1
+            _calc_stats["fallbacks"] += 1
+        log_error(f"calc worker launch: {e} — computing this one in the main process")
+        return globals()[fn](**kwargs)
     healthy = False
     mod = _CALC_FN_MODULE.get(fn, fn)
     with _calc_cond:
@@ -19092,12 +19127,14 @@ def calc_run(fn, kwargs):
     try:
         res = _calc_exchange(proc, fn, kwargs)
         healthy = True
-        _calc_failures = 0
-        _calc_stats["tasks"] += 1
+        with _calc_cond:
+            _calc_failures = 0
+            _calc_stats["tasks"] += 1
         return res
     except _CalcWorkerDied as e:
-        _calc_failures += 1
-        _calc_stats["fallbacks"] += 1
+        with _calc_cond:
+            _calc_failures += 1
+            _calc_stats["fallbacks"] += 1
         log_error(f"calc worker: {e} — computing this one in the main process")
         return globals()[fn](**kwargs)
     finally:
@@ -19136,8 +19173,10 @@ def calc_worker_main():
 
 
 def neuro_cancel_thread(ident_box):
-    if ident_box:
-        with _neuro_cancel_lock:
+    with _neuro_cancel_lock:
+        if not ident_box:
+            ident_box.append(None)   # cancellation raced with worker startup
+        elif _neuro_active_boxes.get(ident_box[0]) is ident_box:
             _neuro_cancelled_threads.add(ident_box[0])
 NEURO_RR             = float(os.environ.get("VP_NEURO_RR", 2.0))  # fallback/default only — see NEURO_RR_CANDIDATES below for the actual per-symbol auto-tuned value
 NEURO_RR_CANDIDATES  = [1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0]   # v0.99.412 — back to max 3 (user); v0.99.398 had added 3.5/4/5  # v0.99.210 — small step (0.25), modest range, per direct user request ("вариативность RR, но не с гигантским шагом"). Best one picked per-symbol from TRAIN-period trades only (same walk-forward discipline as the condition mining itself), then applied to the reported trade history and live signals.
@@ -22214,7 +22253,7 @@ def neuro_mining_loop():
                             except Exception as e:
                                 log_error(f"neuro_mining_loop {symbol}: {e}")
                         finally:
-                            ex.shutdown(wait=False)  # never block on a stuck worker thread
+                            ex.shutdown(wait=False, cancel_futures=True)  # never block on a stuck worker thread
                         with _neuro_state_lock:
                             _neuro_mining_done += 1
                             _neuro_mining_progress_ts = time.time()
@@ -23047,7 +23086,7 @@ def nq_backtest_loop():
                 except Exception as e:
                     log_error(f"nq_backtest_loop: {e}")
             finally:
-                ex.shutdown(wait=False)
+                ex.shutdown(wait=False, cancel_futures=True)
             with _nq_state_lock:
                 _nq_backtest_running = False
                 _nq_last_backtest_finished = time.time()
@@ -27340,7 +27379,7 @@ def _zm_bn_place(tr, pos_map, now):
     s = 1 if tr["direction"] == "LONG" else -1
     e = float(bn_fmt(leg["lim"] * scl, info["tick"], up=s < 0))
     stop = float(bn_fmt((tr.get("hard") or tr["sl"]) * scl, info["tick"], up=s < 0))
-    px = bnf_prices().get(bsym)
+    px = bnf_prices(fresh=True).get(bsym)
     if not px or s * (px - e) <= 0 or s * (e - stop) <= 0:
         return _zm_bn_note(tr, "WAIT", "Binance: цена уже на уровне/за ним или стоп некорректен")
     acct = bnf_account()
@@ -31944,6 +31983,10 @@ def zm_score(m, x):
 RESEARCH_SOURCE_BINANCE = os.environ.get("VP_RESEARCH_BINANCE", "1") == "1"
 _BNC = {}
 _bnc_lock = threading.Lock()
+# v0.99.804: per-coin/interval single-flight, no network work under the global
+# map lock. Published candle columns are read-only; refreshes build private copies.
+_bnc_key_locks = {}
+_bnc_history = {}   # only exceptional older windows, at most 8 (insertion order)
 _bnc_rate = threading.Lock()
 _bnc_state = {"next": 0.0, "ban": 0.0, "calls": 0, "fails": 0}
 
@@ -31969,79 +32012,184 @@ def _bnc_get(bsym, interval, start, end, limit):
         _bnc_state["ban"] = time.time() + 300   # rate-limited: Gate's candles for 5 min
         return None
     if r.status_code != 200:
-        return False   # no such symbol
-    return r.json()
-
-
-def bn_closed(symbol, interval, sec, n, now):
-    """the last n CLOSED Binance bars before `now` of a Gate contract (1000-coins divided, quote volume), or None"""
-    key = (symbol, interval)
-    with _bnc_lock:
-        c = _BNC.get(key)
-    if c is not None and c.get("miss", 0) > now:
-        return None
-    if c is not None and "cols" not in c:   # v0.99.720 — a "no such coin on Binance" mark expired (EOS, RNDR — off Binance's
-        c = None                           # futures): asked again, not read as candles ('cols' errors every few minutes)
+        try:
+            code = r.json().get("code")
+        except (ValueError, AttributeError):
+            code = None
+        return False if code == -1121 else None
     try:
-        if c is None or (len(c["cols"][0]) < n and not c.get("full")):
-            base = symbol.replace("_USDT", "")
-            cands = ((c["bsym"], c["scl"]),) if c else ((base + "USDT", 1.0), ("1000" + base + "USDT", 1000.0))
-            got = None
-            for bsym, scl in cands:
-                rows, end, full = [], int(now), False
-                while len(rows) < n + 2:
-                    part = _bnc_get(bsym, interval, end - 1500 * sec, end, 1500)
-                    if part is None:
-                        return None   # Binance not answering: Gate this time, retried next time
-                    if not part:
-                        full = bool(rows)
-                        break
-                    rows = part + rows
-                    end = int(part[0][0]) // 1000 - 1
-                    if len(part) < 1500:
-                        full = True
-                        break
+        rows = r.json()
+        return rows if isinstance(rows, list) else None
+    except ValueError:
+        return None
+
+
+def _bnc_miss_active(c, sec, now):
+    clock = time.time()
+    return bool(c and c.get("miss", 0) > clock and abs(clock - now) <= 2 * sec)
+
+
+def _bnc_slice(c, sec, n, now, fresh=True):
+    if not c or "cols" not in c:
+        return None
+    T, O, H, L, C, V = c["cols"]
+    j = bisect.bisect_right(T, int(now) - sec)
+    if not j or (j < n and not c.get("full")) or (fresh and T[j-1] + 2 * sec <= now):
+        return None
+    return [{"time": T[i], "open": O[i], "high": H[i], "low": L[i], "close": C[i],
+             "volume": V[i], "bn": 1} for i in range(max(0, j - n), j)]
+
+
+def _bnc_window(symbol, interval, sec, n, now, known):
+    """Page backwards to the requested closed window, without changing the current cache."""
+    base = symbol.replace("_USDT", "")
+    cands = ((known["bsym"], known["scl"]),) if known else ((base + "USDT", 1.0), ("1000" + base + "USDT", 1000.0))
+    all_unknown = True
+    for bsym, scl in cands:
+        rows, end, full = [], int(now), False
+        while len(rows) < n + 2:
+            part = _bnc_get(bsym, interval, end - 1500 * sec, end, 1500)
+            if part is None:
+                return None    # network failure is not a missing symbol
+            if part is False:
                 if rows:
-                    got = (bsym, scl, rows, full)
-                    break
-            if not got:
-                with _bnc_lock:
-                    _BNC[key] = {"miss": now + 6 * 3600}
-                return None
-            bsym, scl, rows, full = got
-            c = {"bsym": bsym, "scl": scl, "full": full, "cols": [array.array("q"), array.array("d"), array.array("d"), array.array("d"), array.array("d"), array.array("d")]}
-        else:
-            T0 = c["cols"][0]
-            if T0 and T0[-1] + 2 * sec > now:
-                rows = []   # nothing new closed yet
-            else:
-                rows = _bnc_get(c["bsym"], interval, (T0[-1] + sec) if T0 else int(now) - n * sec, int(now), 1500)
-                if rows is None:
                     return None
-                rows = rows or []
-        T, O, H, L, C, V = c["cols"]
-        scl = c["scl"]
-        for k in rows:
-            t = int(k[0]) // 1000
-            if t + sec > now or (T and t <= T[-1]):
-                continue   # the forming bar / kept already
-            T.append(t); O.append(float(k[1]) / scl); H.append(float(k[2]) / scl); L.append(float(k[3]) / scl); C.append(float(k[4]) / scl); V.append(float(k[7]))
-        keep = max(n, c.get("n", 0))
-        c["n"] = keep
-        if len(T) > keep + 300:
-            for col in c["cols"]:
-                del col[:len(col) - keep]
-        with _bnc_lock:
-            _BNC[key] = c
+                break
+            all_unknown = False  # [] also proves nothing about current listing
+            if not part:
+                full = bool(rows)
+                break
+            next_end = int(part[0][0]) // 1000 - 1
+            if next_end >= end:
+                return None
+            rows = part + rows
+            end = next_end
+            if len(part) < 1500:
+                full = True
+                break
+        if rows:
+            c = {"bsym": bsym, "scl": scl, "full": full,
+                 "cols": [array.array("q")] + [array.array("d") for _ in range(5)]}
+            return c, rows
+    return False if all_unknown else None
+
+
+def _bnc_add(c, rows, sec, now, keep):
+    """Build a privately owned snapshot. Parse the entire row before appending
+    so an invalid field cannot leave columns of different lengths."""
+    cols = [array.array(col.typecode, col) for col in c["cols"]]
+    T = cols[0]
+    scl = c["scl"]
+    for k in rows:
+        t = int(k[0]) // 1000
+        if t + sec > now or (T and t <= T[-1]):
+            continue
+        vals = (t, float(k[1]) / scl, float(k[2]) / scl, float(k[3]) / scl, float(k[4]) / scl, float(k[7]))
+        for col, v in zip(cols, vals):
+            col.append(v)
+    full = c["full"]
+    if len(T) > keep + 300:
+        for col in cols:
+            del col[:len(col) - keep]
+        full = False  # a trimmed cache is no longer the full exchange history
+    return dict(c, cols=cols, n=keep, full=full)
+
+
+def _bnc_read(key, symbol, interval, sec, n, now, publish=True):
+    """Called under this key's refresh lock; live-path fallback is private."""
+    hkey = (key, int(now) // sec)
+    with _bnc_lock:
+        old, hist = _BNC.get(key), _bnc_history.get(hkey)
+    if _bnc_miss_active(old, sec, now):
+        return None
+    known = old if old and "cols" in old else None
+    for cached in (known, hist):
+        hit = _bnc_slice(cached, sec, n, now)
+        if hit is not None:
+            if publish and n > cached.get("n", 0):
+                with _bnc_lock:
+                    if cached is known:
+                        _BNC[key] = dict(cached, n=n)
+                    else:
+                        _bnc_history[hkey] = dict(cached, n=n)
+            return hit
+    try:
+        T = known["cols"][0] if known else ()
+        # An older query that falls outside the current cached history must not
+        # evict the recent snapshot. Fetch that historical window separately.
+        historical = bool(T and T[-1] + sec > now)
+        keep = n if historical else max(n, known.get("n", 0) if known else 0)
+        rebuild = (not T or historical or (len(T) < n and not known.get("full")) or
+                   now - T[-1] >= 1500 * sec)
+        if rebuild:
+            got = _bnc_window(symbol, interval, sec, keep, now, known)
+            if got is None:
+                return None
+            if got is False:
+                clock = time.time()
+                if publish and known is None and abs(clock - now) <= 2 * sec:
+                    with _bnc_lock:
+                        _BNC[key] = {"miss": clock + 6 * 3600}
+                return None
+            c, rows = got
+        else:
+            c = known
+            rows = _bnc_get(c["bsym"], interval, T[-1] + sec, int(now), 1500)
+            if rows is None or rows is False:
+                return None
+            if not rows:
+                # Successful but delayed exchange response: keep support for
+                # callers that walk earlier closed candles, not a fresh hit.
+                return _bnc_slice(c, sec, n, now, fresh=False)
+        c = _bnc_add(c, rows, sec, now, keep)
+        result = _bnc_slice(c, sec, n, now, fresh=False)
+        if result is None:
+            return None  # not enough closed history
+        if publish:
+            with _bnc_lock:
+                if historical:
+                    _bnc_history.pop(hkey, None)
+                    _bnc_history[hkey] = c
+                    while len(_bnc_history) > 8:
+                        _bnc_history.pop(next(iter(_bnc_history)))
+                else:
+                    _BNC[key] = c
+        return result
     except Exception as e:
         log_error(f"binance candles {symbol} {interval}: {e}")
         return None
-    T, O, H, L, C, V = c["cols"]
-    j = bisect.bisect_right(T, int(now) - sec)   # the bars closed by `now` (a caller may ask for an earlier moment)
-    i0 = max(0, j - n)
-    if j == 0 or (j - i0 < n and not c.get("full")):
-        return None   # not enough kept for that moment: Gate's candles
-    return [{"time": T[i], "open": O[i], "high": H[i], "low": L[i], "close": C[i], "volume": V[i], "bn": 1} for i in range(i0, j)]
+
+
+def bn_closed(symbol, interval, sec, n, now):
+    """The last n CLOSED Binance bars. Identical overlapping scans share a
+    refresh; a valid immutable cache can be read while a long backfill runs."""
+    key = (symbol, interval)
+    with _bnc_lock:
+        c = _BNC.get(key)
+        hist = _bnc_history.get((key, int(now) // sec))
+        lock = _bnc_key_locks.get(key)
+    if _bnc_miss_active(c, sec, now):
+        return None
+    for cached in (c, hist):
+        if cached and n <= cached.get("n", 0):
+            hit = _bnc_slice(cached, sec, n, now)
+            if hit is not None:
+                return hit
+    if lock is None:
+        with _bnc_lock:
+            lock = _bnc_key_locks.setdefault(key, threading.Lock())
+    # A real-trade tick must not wait behind another module's many-page
+    # history download. Only this exceptional contention gets an independent
+    # private fetch; it never overwrites the shared snapshot.
+    if _http_is_live():
+        if not lock.acquire(timeout=0.1):
+            return _bnc_read(key, symbol, interval, sec, n, now, publish=False)
+    else:
+        lock.acquire()
+    try:
+        return _bnc_read(key, symbol, interval, sec, n, now)
+    finally:
+        lock.release()
 
 
 def _zm_closed(sym, tf, sec, n, now):
@@ -33999,34 +34147,78 @@ def bt_trades(need=None):
 
 
 def _bt_trades_get(need=None):
-    """v0.99.637 — the research's backtest trades shown in the tabs (📈 breakout, P/R): the file next to the bot,
-    fetched from the repo when missing or a day old. v0.99.733: `need` — a module's list missing from the file (a copy
-    fetched before the list was published) refetches it, at most once in 10 min"""
-    miss = (need and _bt_cache["d"] is not None and need not in _bt_cache["d"] and time.time() - _bt_cache.get("miss", 0) >= 600)
+    """Research archive: shared, bounded retry on outages; stale data remains usable.
+    Called only under _bt_dl_lock (one download/parse at a time)."""
+    now = time.time()
+    old = _bt_cache["d"]
+    if now < _bt_cache.get("retry_at", 0):
+        return old
+    miss = bool(need and old is not None and need not in old and now - _bt_cache.get("miss", 0) >= 600)
     if miss:
-        _bt_cache["miss"] = time.time()
-    if _bt_cache["d"] is not None and time.time() - _bt_cache["t"] < 3600 and not miss:
-        return _bt_cache["d"]
-    d = None
+        _bt_cache["miss"] = now
+    if old is not None and now - _bt_cache["t"] < 3600 and not miss and not _bt_cache.get("failures"):
+        return old
+    d, failed, tmp = None, False, None
     try:
-        fresh = (not miss and os.path.exists(BT_TRADES_FILE) and time.time() - os.path.getmtime(BT_TRADES_FILE) < 86400
-                 and os.path.getmtime(BT_TRADES_FILE) >= os.path.getmtime(os.path.abspath(__file__)))   # v0.99.640: a bot update refetches it
+        fresh = (not miss and not _bt_cache.get("failures") and os.path.exists(BT_TRADES_FILE)
+                 and now - os.path.getmtime(BT_TRADES_FILE) < 86400
+                 and os.path.getmtime(BT_TRADES_FILE) >= os.path.getmtime(os.path.abspath(__file__)))
         if not fresh:
-            r = requests.get(BT_TRADES_URL, params={"nocache": int(time.time())}, timeout=60)
+            r = requests.get(BT_TRADES_URL, params={"nocache": int(now)}, timeout=60)
             r.raise_for_status()
             d = r.json()
-            tmp = f"{BT_TRADES_FILE}.{os.getpid()}.{threading.get_ident()}.new"   # v0.99.788 — its own name: two writers never share one
+            if not isinstance(d, dict):
+                d = None
+                raise ValueError("invalid backtest archive")
+            tmp = f"{BT_TRADES_FILE}.{os.getpid()}.{threading.get_ident()}.new"
             with open(tmp, "w") as f:
                 json.dump(d, f, separators=(",", ":"))
             os.replace(tmp, BT_TRADES_FILE)
+            st = os.stat(BT_TRADES_FILE)
+            _bt_cache["disk_stamp"] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     except Exception as e:
+        failed = True
+        if d is not None:
+            _bt_cache.pop("disk_stamp", None)
         log_error(f"bt trades download: {e}")
-    if d is None and os.path.exists(BT_TRADES_FILE):
-        with open(BT_TRADES_FILE) as f:
-            d = json.load(f)
-    _bt_cache.update({"d": d, "t": time.time()})
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    # A failed download never replaces the last valid snapshot with None.
+    # Prefer the existing in-memory snapshot (immutable for readers).
+    if d is None:
+        if old is not None and failed:
+            d = old
+        elif os.path.exists(BT_TRADES_FILE):
+            try:
+                st = os.stat(BT_TRADES_FILE)
+                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                if old is not None and stamp == _bt_cache.get("disk_stamp"):
+                    d = old
+                else:
+                    with open(BT_TRADES_FILE) as f:
+                        disk = json.load(f)
+                    if not isinstance(disk, dict):
+                        raise ValueError("invalid backtest archive on disk")
+                    d = disk
+                    _bt_cache["disk_stamp"] = stamp
+            except Exception as e:
+                failed = True
+                log_error(f"bt trades cache: {e}")
+                d = old
+    if d is None:
+        failed = True
+    if failed:
+        failures = min(5, int(_bt_cache.get("failures", 0)) + 1)
+        _bt_cache.update({"d": d, "failures": failures, "retry_at": time.time() + min(600, 60 * 2 ** (failures - 1))})
+    else:
+        # Identity is retained when the disk snapshot has not changed (cheap
+        # stat stamp instead of comparing a potentially enormous document).
+        _bt_cache.update({"d": d, "t": time.time(), "failures": 0, "retry_at": 0})
     return d
-
 
 @app.route("/api/bt/trades")
 def api_bt_trades():
@@ -34042,21 +34234,43 @@ def api_bt_trades():
 RBX_RULE_VER = 667   # 667 — the crowd filter; 663 — the limit entry; v0.99.648 — the breakout's trading rule (stop 2 ATR, the channel 15 after +4R) for the live check; 654 — the partial take; 655 — strong only + the failed-breakout exit
 
 
-def live_vs_bt(mod, rs):
-    """v0.99.648 — the live closed trades under the current rule vs the backtest's (the same module's list): the live
-    average against the backtest's minus 1.64 standard errors; under 20 trades — too early to judge"""
-    bt = [float(t["r"]) for t in ((bt_trades(need=mod) or {}).get(mod) or []) if t.get("r") is not None]
-    if len(bt) < 30:
+_bt_summary_lock = threading.Lock()
+_bt_summary = {"archive": None, "mods": {}}
+
+
+def _bt_summary_for(mod):
+    """Read immutable archive once per snapshot; invalidate on a replacement."""
+    archive = bt_trades(need=mod)
+    if archive is None:
         return None
-    mu = sum(bt) / len(bt); sd = (sum((x - mu) ** 2 for x in bt) / len(bt)) ** 0.5
-    wr_bt = round(100 * sum(1 for x in bt if x > 0) / len(bt))
+    with _bt_summary_lock:
+        if _bt_summary["archive"] is not archive:
+            _bt_summary.update(archive=archive, mods={})
+        mods = _bt_summary["mods"]
+        if mod not in mods:
+            bt = [float(t["r"]) for t in (archive.get(mod) or []) if t.get("r") is not None]
+            if len(bt) < 30:
+                mods[mod] = None
+            else:
+                mu = sum(bt) / len(bt)
+                sd = (sum((x - mu) ** 2 for x in bt) / len(bt)) ** 0.5
+                wr_bt = round(100 * sum(1 for x in bt if x > 0) / len(bt))
+                mods[mod] = (mu, sd, wr_bt)
+        return mods[mod]
+
+
+def live_vs_bt(mod, rs):
+    """Live closed trades vs immutable backtest archive, same calculation as before."""
+    ref = _bt_summary_for(mod)
+    if ref is None:
+        return None
+    mu, sd, wr_bt = ref
     n = len(rs)
     if not n:
         return {"n": 0, "mu": round(mu, 3), "wr_bt": wr_bt}
     avg = sum(rs) / n; lo = mu - 1.64 * sd / n ** 0.5
     return {"n": n, "avg": round(avg, 3), "mu": round(mu, 3), "lo": round(lo, 3), "wr": round(100 * sum(1 for x in rs if x > 0) / n), "wr_bt": wr_bt,
             "status": "early" if n < 20 else ("ok" if avg >= lo else "below")}
-
 
 def bt_gate_bars(symbol, ch, start, end):
     """Gate's candles of a chart; 12h built from 4h (UTC 00 / 12, like the bot), 2h from 1h (v0.99.689: Gate has no 2h),
@@ -38333,13 +38547,48 @@ def bn_map(sym):
     return None
 
 
-def bnf_prices():
-    """{bsym: last price} (public)"""
+# v0.99.804: short successful-only PUBLIC ticker snapshot. Signed order,
+# balances, position and protection reads still go straight through bnf_req.
+_BNF_PRICE_TTL = 0.5
+_bnf_price_lock = threading.Lock()
+_bnf_price_cache = {"at": 0.0, "data": {}}
+
+
+def _bnf_prices_fetch():
     try:
-        return {x["symbol"]: float(x["price"]) for x in bnf_req("GET", "/fapi/v1/ticker/price", signed=False) or []}
+        out = {x["symbol"]: float(x["price"]) for x in bnf_req("GET", "/fapi/v1/ticker/price", signed=False) or []}
+        return out if all(math.isfinite(v) and v > 0 for v in out.values()) else {}
     except Exception as e:
         log_error(f"binance prices: {e}")
         return {}
+
+
+def bnf_prices(fresh=False):
+    """Public last prices; coalesce only a subsecond successful snapshot.
+    Direct order validation (fresh=True) never uses the cache."""
+    global _bnf_price_cache
+    if fresh:
+        return _bnf_prices_fetch()
+    now = time.monotonic()
+    c = _bnf_price_cache
+    if c["data"] and now - c["at"] <= _BNF_PRICE_TTL:
+        return dict(c["data"])
+    if not _bnf_price_lock.acquire(timeout=0.1 if _http_is_live() else 0.5):
+        return _bnf_prices_fetch()   # don't queue a live check behind a slow request
+    try:
+        now = time.monotonic()
+        c = _bnf_price_cache
+        if c["data"] and now - c["at"] <= _BNF_PRICE_TTL:
+            return dict(c["data"])
+        out = _bnf_prices_fetch()
+        if out:
+            # Age from the request start, not a possibly delayed HTTP response.
+            _bnf_price_cache = {"at": now, "data": dict(out)}
+        else:
+            _bnf_price_cache = {"at": 0.0, "data": {}}
+        return out
+    finally:
+        _bnf_price_lock.release()
 
 
 def _bnf_side_params(s, closing, dual):
@@ -38551,6 +38800,7 @@ DLM_MORE_COINS = os.environ.get("VP_DLM_MORE_COINS", "1") == "1"
 DLM_FEE_IN, DLM_FEE_TAKE, DLM_FEE_OUT, DLM_FUND = 0.0002, 0.0002, 0.0005, 0.0003
 _DLM = {"model": None, "err": None, "orders": [], "trades": [], "scan": None, "bar_done": None, "loaded": False}
 _dlm_lock = threading.Lock()
+_dlm_scan_active = set()   # one scanner per stream/bar, never hold the state lock during requests
 
 
 # The research engine (tools/winrate/s15_engine.py, family deep2) re-done for the LAST closed 15m bar of one coin, in pure
@@ -38824,9 +39074,16 @@ def dlm_load():
         d = state_read(DLM_STATE_FILE, "⚡ Лимитки")   # v0.99.791
         if d is not None:
             with _dlm_lock:
-                for k in ("orders", "trades", "scan", "bar_done", "boost"):   # v0.99.795 — boost: the «разгон» tally
+                for k in ("orders", "trades", "scan", "bar_done", "boost", "scan_coverage", "rescan"):   # v0.99.795 — boost: the «разгон» tally
                     if d.get(k) is not None:
                         _DLM[k] = d[k]
+                # A persisted waiting limit can have been touched while the bot was down.
+                # Coverage refers to scanning its signal bar, not to subsequent price history.
+                for o in _DLM["orders"]:
+                    if o.get("status") == "OPEN" and not o.get("real") and not o.get("cid"):
+                        o["cu"] = True
+                        o.pop("cu_chk", None)
+                        o.pop("cu_retry_t", None)
     except Exception as e:
         log_error(f"dlm state load: {e}")
     _DLM["loaded"] = True
@@ -38846,7 +39103,8 @@ def dlm_save():
             trades = _DLM["trades"]
             ids_t = {id(t) for t in trades[-3000:]} | {id(t) for t in trades if t.get("status") == "OPEN" or (t.get("real") or {}).get("close_pending")}
             data = json.dumps({"orders": [o for o in _DLM["orders"] if id(o) in ids], "trades": [t for t in trades if id(t) in ids_t], "scan": _DLM["scan"], "bar_done": _DLM.get("bar_done"),
-                               "boost": _DLM.get("boost")})
+                               "boost": _DLM.get("boost"), "scan_coverage": _DLM.get("scan_coverage", {}),
+                               "rescan": _DLM.get("rescan", [])})
         state_write(DLM_STATE_FILE, data)   # v0.99.791
         return True
     except Exception as e:
@@ -38919,7 +39177,7 @@ def _dlm_bars(sym, start, now, bs=900):
     return [c for c in (get_candles_range(sym, tf, start, int(now)) or []) if c["time"] >= start and c["time"] + bs <= now]
 
 
-def _dlm_hit(o, now):
+def _dlm_hit(o, now, require_complete=False):
     """v0.99.691 — the touch of a virtual order, found on the 1h candles (not waiting for its 4h / 2h bar to close):
     (the touch's 1h bar, the price's way to the level from that bar's open in ATR, the fill bar = the order chart's bar
     holding the touch, the fill price = the level or that bar's open if it opened through it) or None. The first of a
@@ -38932,6 +39190,13 @@ def _dlm_hit(o, now):
     else:
         b = [c for c in (get_candles_range(o["symbol"], "1h", int(o["t0"]), int(now)) or []) if c["time"] + 3600 <= now]
     b = [c for c in b if o["t0"] <= c["time"] < o["until"]]
+    if require_complete:
+        end = min(int(now // 3600 * 3600), int(o["until"]))
+        if end <= int(o["t0"]):
+            return False   # no past closed hour to replay
+        got = {int(c["time"]) for c in b}
+        if any(t not in got for t in range(int(o["t0"]), end, 3600)):
+            return None
     if not b:
         return None
     s_, lv = o["side"], o["lv"]
@@ -39085,7 +39350,83 @@ def dlm_osc_mult(sym, side, now=None):
     return 1.0
 
 
+def _dlm_scan_signature(m, st, universe):
+    """A changed model/stream, exchange, universe or scanner schema invalidates old coverage."""
+    payload = [1, DLM_MODEL_VER, bool(DLM_BINANCE), bool(globals().get("RESEARCH_SOURCE_BINANCE", True)),
+               sorted(set(universe)), st,
+               m.get("ver"), m.get("trained_to"), m.get("feats"), m.get("rule"), m.get("side_cap")]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _dlm_short_history_complete(sym, st, t_bar):
+    """Distinguish new coins with full exchange history from transient short reads."""
+    bs, off = int(st["bar_sec"]), _dlm_off(st)
+    if not off:
+        sec, tf = bs, st["tf"]
+    elif off % 7200 == 0 and bs % 7200 == 0:
+        sec, tf = 7200, "2h"
+    else:
+        sec, tf = 3600, "1h"
+    key = (sym, tf)
+    with _bnc_lock:
+        recent = _BNC.get(key)
+        older = globals().get("_bnc_history", {}).get((key, int(t_bar) // sec))
+        for c in (recent, older):
+            if c and c.get("full") and c.get("cols"):
+                T = c["cols"][0]
+                j = bisect.bisect_right(T, int(t_bar) - sec) - 1
+                if j >= 0 and T[j] == int(t_bar) - sec:
+                    return True
+    return False
+
+
 def dlm_scan(t_bar, st, cu=False, only=None):
+    """None = already in progress; otherwise all missing coins of this stream/bar.
+
+    Persist coverage WITH the orders. A legacy file has no coverage, and a
+    partial scan cannot certify the coins it did not read. Retry the remaining
+    coins, not the already-computed history; re-scan all on context changes.
+    """
+    key = f"{st['name']}:{int(t_bar)}"
+    with _dlm_lock:
+        if key in _dlm_scan_active:
+            return None   # no wait in the live loop
+        _dlm_scan_active.add(key)
+    try:
+        m = dlm_model()
+        if not m:
+            raise RuntimeError("⚡ model unavailable")
+        # The refresh thread may have replaced the model since this job was queued.
+        current = next((x for x in _dlm_streams(m) if x.get("name") == st.get("name")), None)
+        if not current:
+            return []   # stream was removed, no coverage written
+        st = current
+        if (int(t_bar) - _dlm_off(st)) % int(st["bar_sec"]):
+            return []   # obsolete bar grid, no coverage written
+        universe = list(dict.fromkeys(dlm_coins()))
+        if not universe:
+            raise RuntimeError("⚡ scan universe unavailable")
+        signature = _dlm_scan_signature(m, st, universe)
+        with _dlm_lock:
+            rec = (_DLM.get("scan_coverage") or {}).get(key)
+            if isinstance(rec, dict) and rec.get("sig") == signature and isinstance(rec.get("miss"), list):
+                pending = set(rec["miss"])
+                work = [sym for sym in universe if sym in pending]
+            else:
+                work = universe
+            summary = ((_DLM.get("scan") or {}).get("by") or {}).get(st["name"]) or {}
+            partial = len(work) < len(universe) and int(summary.get("bar") or 0) == int(t_bar)
+        if not work:
+            return []
+        # "only" from an old retry is only a hint: the durable record, keyed by
+        # the actual universe/model, is authoritative about which coins remain.
+        return _dlm_scan_core(t_bar, st, m, work, key, signature, cu, work if partial else None)
+    finally:
+        with _dlm_lock:
+            _dlm_scan_active.discard(key)
+
+
+def _dlm_scan_core(t_bar, st, m, work, key, signature, cu=False, only=None):
     """at the close of a bar of the stream's chart (4h / 2h) that started at t_bar - its bar: the coins' limits of the
     stream scored by its models; the ones above its threshold become orders alive for its next 4 bars — one per coin &
     side a bar; another stream's order of the coin & side may stand too (the first to fill is the trade, the other one
@@ -39094,24 +39435,30 @@ def dlm_scan(t_bar, st, cu=False, only=None):
     trades; the audit's replay of this code over 2026 found 5% of the backtest's trades missing for that).
     v0.99.792 — only: these coins alone (a re-scan); -> the coins whose bar could not be read (no connection, the bar
     not out yet): dlm_rescan_add() scans them again later"""
-    m = dlm_model()
-    if not m:
-        return []
     missed = []
     rule = m.get("rule") or {}
     bs, tf, off = int(st["bar_sec"]), st["tf"], _dlm_off(st)
     nb = 3000 if bs >= 14400 else 4500   # ≥ ~375 days: the daily EMA50 settled (the research's from the coin's whole history)
-    bb = _dlm_shift(_dlm_chart("BTC_USDT", st, nb, t_bar), off)
+    btc = _dlm_chart("BTC_USDT", st, nb, t_bar) or []
+    if len(btc) < 120 or btc[-1]["time"] != t_bar - bs:
+        return list(work)   # shared features unavailable: never certify a zero-signal scan
+    bb = _dlm_shift(btc, off)
     thr = float(st["thr"])
     src = {"binance": 0, "gate": 0}
     new, coins, cands, best = [], 0, 0, []
-    for sym in (dlm_coins() if only is None else [c for c in dlm_coins() if c in only]):
+    for sym in work:
         heartbeat("dlm_loop")
         try:
             bars = _dlm_chart(sym, st, nb, t_bar)
             if not bars or bars[-1]["time"] != t_bar - bs:
                 missed.append(sym)
                 continue   # the bar just closed is missing
+            if len(bars) < int(rule.get("min_bars", 2000)):
+                if not (bars[-1].get("bn") and _dlm_short_history_complete(sym, st, t_bar)):
+                    missed.append(sym)   # a transient short read is not proof of no signal
+                    continue
+                # A young coin with complete available history is a genuine no-signal.
+                # The model's min_bars threshold still applies, as before.
             src["binance" if bars[-1].get("bn") else "gate"] += 1
             cs = dlm_candidates4(_dlm_shift(bars, off), bb, streams=[st], dmin=float(rule.get("depth_min", 0.3)), dmax=float(rule.get("depth_max", 6.0)),
                                  min_bars=int(rule.get("min_bars", 2000)))
@@ -39156,9 +39503,24 @@ def dlm_scan(t_bar, st, cu=False, only=None):
             sc_all.setdefault("by", {})[st["name"]] = {"t": int(time.time()), "bar": t_bar, "coins": coins, "cands": cands, "orders": len(new), "near": near}
         sc_all["near"] = sorted([x for v in (sc_all.get("by") or {}).values() for x in v.get("near") or []], key=lambda x: -x["pct"])[:8]
         _DLM["scan"] = sc_all
-    # v0.99.705 — no Telegram for the new orders (the user: "набор лимиток для меня бесполезен"): only a filled one (_dlm_fill_msg)
-    dlm_save()   # v0.99.691 — the real limits: _dlm_arm (dlm_real_tick) places them as the price comes
-    return missed
+        book = _DLM.setdefault("scan_coverage", {})
+        old = book.get(key)
+        entry = {"sig": signature, "miss": sorted(set(missed)), "bar": int(t_bar)}
+        book[key] = entry
+        # Only the recent alive bars are useful; leave a generous bounded margin.
+        if len(book) > 96:
+            for k in sorted(book, key=lambda x: int(book[x].get("bar") or 0))[:-96]:
+                book.pop(k, None)
+    # Coverage is not durable unless orders and coverage were written together.
+    if not dlm_save():
+        with _dlm_lock:
+            if book.get(key) is entry:
+                if old is None:
+                    book.pop(key, None)
+                else:
+                    book[key] = old
+        return list(work)
+    return entry["miss"]
 
 
 # v0.99.792 — the user: "1 и 2 пункт надо сделать". A coin whose just-closed bar could not be read at the scan (no connection, a
@@ -39176,25 +39538,38 @@ def dlm_rescan_add(st, t_bar, syms, now=None):
         return
     with _dlm_lock:
         jobs = _DLM.setdefault("rescan", [])
+        until = t_bar + int(st.get("alive_bars", 4)) * int(st["bar_sec"])
+        if any(j["st"] == st["name"] and j["bar"] == t_bar and j["until"] == until for j in jobs):
+            return   # already queued: durable coverage decides which coins actually remain
         jobs[:] = [j for j in jobs if not (j["st"] == st["name"] and j["bar"] == t_bar)]
         jobs.append({"st": st["name"], "bar": int(t_bar), "syms": None if syms is None else sorted(set(syms)), "n": 0, "t": now + DLM_RESCAN_SEC[0],
-                     "until": t_bar + int(st.get("alive_bars", 4)) * int(st["bar_sec"])})
+                     "until": until})
+    dlm_save()
 
 
 def _dlm_cu_check():
     """the catch-up's / a re-scan's new orders (bars above 1h) checked at once on the closed 1h candles: not reached since
     the bar -> armed like any other; reached meanwhile -> stays for the loop's settle (the virtual trade)"""
     with _dlm_lock:
-        fresh = [o for o in _DLM["orders"] if o.get("cu") and not o.get("cu_chk") and int(o.get("bs") or 900) > 3600]
+        fresh = [o for o in _DLM["orders"] if o.get("status") == "OPEN" and o.get("cu") and not o.get("cu_chk")
+                 and not o.get("cid") and not o.get("real") and int(o.get("bs") or 900) > 3600
+                 and float(o.get("cu_retry_t") or 0) <= time.time()]
     for o in fresh:
-        o["cu_chk"] = True
         try:
-            h = _dlm_hit(o, time.time())
+            h = _dlm_hit(o, time.time(), require_complete=True)
         except Exception as e:
             log_error(f"dlm catch-up check {o['symbol']}: {e}")
             h = None
-        if h is False:
-            o.pop("cu", None)
+        # Unknown price history is not a confirmation that the limit survived it.
+        # Leave "cu" set; the next periodic settle can try again.
+        with _dlm_lock:
+            if h is not None:
+                o["cu_chk"] = True
+                o.pop("cu_retry_t", None)
+            else:
+                o["cu_retry_t"] = time.time() + 60
+            if h is False:
+                o.pop("cu", None)
 
 
 def dlm_rescan_run(now=None):
@@ -39211,8 +39586,10 @@ def dlm_rescan_run(now=None):
                 n0 = len(_DLM["orders"])
             try:
                 left = dlm_scan(j["bar"], st, cu=True, only=None if j["syms"] is None else set(j["syms"]))
-                if j["syms"] is None and len(left) > len(dlm_coins()) // 2:
-                    left = None   # the whole scan failed again (no data at all)
+                if left is None:   # another scanner owns it; do not consume a retry
+                    with _dlm_lock:
+                        j["t"] = time.time() + DLM_RESCAN_SEC[0]
+                    continue
             except Exception as e:
                 log_error(f"dlm rescan {j['st']} {j['bar']}: {e}")
             _dlm_cu_check()
@@ -39226,6 +39603,8 @@ def dlm_rescan_run(now=None):
                 j["t"] = time.time() + DLM_RESCAN_SEC[j["n"]]
     if added:
         _DLM["cu_settle"] = True   # the loop settles the ones reached meanwhile, then the rest may be armed
+    if jobs:
+        dlm_save()  # persist retry progress, including removal of an exhausted/finished job
     return added
 
 
@@ -39439,7 +39818,10 @@ def dlm_settle(now):
     for o in orders:
         try:
             if int(o.get("bs") or 900) > 3600:
-                h = _dlm_hit(o, now)   # v0.99.691 — on the 1h candles
+                h = _dlm_hit(o, now, require_complete=True) if o.get("cu") else _dlm_hit(o, now)   # replay restored orders before arming
+                if o.get("cu") and h is False:
+                    with _dlm_lock:
+                        o.pop("cu", None)
                 if h is not None or _dlm_off(o):   # None: no 1h candles — the chart's bars below (a shifted grid: wait for the 1h ones)
                     if h is not None:
                         hits.append((h[0], h[1], -o.get("score", 0), o, {"time": h[2], "fill": h[3], "t1h": h[0]}) if h else (float("inf"), 0.0, -o.get("score", 0), o, None))
@@ -40003,6 +40385,7 @@ _bno_lock = threading.Lock()
 
 
 def bno_load():
+    _BNO.pop("_persisted", None)
     try:
         d = state_read(BNO_FILE, "позиции P/R, SMC, EMA, HTF, Классики на Binance")   # v0.99.791
         if d is not None:
@@ -40020,7 +40403,25 @@ def bno_save():
     try:
         with _bno_lock:
             d = json.dumps({"pos": dict(_BNO["pos"])})
+        # Skip only an identical *successfully persisted* snapshot. A changed,
+        # removed or externally replaced file must be written even if RAM did
+        # not change. On any failed write, retry next time. All new CID/exit
+        # intents remain synchronous durable writes before the trading call.
+        digest = hashlib.sha256(d.encode("utf-8")).digest()
+        def stamp():
+            try:
+                st = os.stat(BNO_FILE)
+                return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            except OSError:
+                return None
+        current = stamp()
+        if current is not None and _BNO.get("_persisted") == (digest, current):
+            return True
+        _BNO.pop("_persisted", None)
         state_write(BNO_FILE, d)   # v0.99.791
+        current = stamp()
+        if current is not None:
+            _BNO["_persisted"] = (digest, current)
         return True
     except Exception as e:
         log_error(f"bn others save: {e}")
@@ -42036,14 +42437,20 @@ def dlm_catch_up(now=None):
     _DLM["catchup"] = {"run": True, "done": 0, "of": len(jobs), "t": int(now)}
     for st, t_close in jobs:
         try:
-            dlm_scan(t_close, st, cu=True)   # v0.99.715 — "cu": not armed until the loop's settle checked its past bars
+            miss = dlm_scan(t_close, st, cu=True)  # "cu": not armed until past bars are checked
+            if miss is not None and miss:
+                dlm_rescan_add(st, t_close, miss)
+            elif miss is None:
+                dlm_rescan_add(st, t_close, None)
         except Exception as e:
             log_error(f"dlm catch-up {st.get('name')} {t_close}: {e}")
+            dlm_rescan_add(st, t_close, None)
         # v0.99.716 — each catch-up order checked at once on its closed 1h candles: not reached since its bar -> armed like
         # any other right away (was: all of them waited for the whole catch-up — minutes in which a limit could not go
         # on the exchange); reached while the bot was off -> stays for the settle (the virtual trade)
         _dlm_cu_check()
         _DLM["catchup"]["done"] += 1
+    _dlm_cu_check()   # also covers restored waiting orders, even if all signal scans were cached
     _DLM["catchup"].update(run=False, end=int(time.time()))
     _DLM["cu_settle"] = True   # v0.99.715 — the loop settles them (its own thread: no two settles at once), then they may be armed
     dlm_save()
@@ -42081,9 +42488,7 @@ def dlm_loop():
                 t_bar = int(now // 900 * 900)
                 if _DLM.pop("cu_settle", None):   # v0.99.715 — the catch-up's orders: their past bars first (a touch while the bot was
                     dlm_settle(now)                 # off -> the virtual trade, never a real limit on a signal already traded)
-                    with _dlm_lock:
-                        for o in _DLM["orders"]:
-                            o.pop("cu", None)
+                    # dlm_settle releases only orders with positively checked history
                 if _DLM.get("bar_done") != t_bar and now - t_bar >= 15:   # every 15 min: settle; a stream's bar closed: its scan
                     dlm_settle(now)
                     for st in _dlm_streams(dlm_model()):   # v0.99.689 — 4h and 2h
@@ -48946,11 +49351,105 @@ function _stripUsdt(root) {
   obs.observe(document.body, {childList: true, subtree: true});
   _stripUsdt(document.body);
 })();
+// v0.99.804 — UI reads only. One job per panel, bounded GETs, no stale writes
+// after a tab/saver/visibility/modal transition; no trading request is affected.
+const _uiPoll = Symbol('periodic');
+const _uiJobs = new Map(), _btTradesInflight = new Map();
+let _uiEpoch = 0, _uiTabEpoch = 0, _uiScreenSaver = false, _uiAllJob = null;
+function _uiCanRefresh() {
+  return document.visibilityState !== 'hidden' && !_uiScreenSaver && !anyOverlayOpen();
+}
+function _uiRelevant(ctx) {
+  return _uiCanRefresh() && ctx.epoch === _uiEpoch &&
+    (!ctx.tab || (ctx.tab === activeTab && ctx.tabEpoch === _uiTabEpoch));
+}
+function _uiCurrent(ctx) {
+  return _uiRelevant(ctx) && !ctx.controller.signal.aborted;
+}
+function _uiInvalidate(tabOnly = false) {
+  if (tabOnly) _uiTabEpoch++; else { _uiEpoch++; _uiTabEpoch++; }
+  for (const job of _uiJobs.values()) if (!tabOnly || job.ctx.tab) job.ctx.controller.abort();
+  clearTimeout(window._zLearnT);
+  // The accordion reads are UI-only too (declared later, after the initial refresh).
+  for (const pending of _btTradesInflight.values()) pending.controller.abort();
+}
+async function _uiReadJson(url, controller) {
+  // Aborting during body parsing also releases a stuck GET. A race gives a
+  // definite deadline even if a browser/network implementation ignores abort.
+  const signal = controller.signal;
+  let timer, onAbort;
+  const stopped = new Promise((_, reject) => {
+    onAbort = () => reject(new Error('UI request cancelled'));
+    if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, {once:true});
+    timer = setTimeout(() => { controller.abort(); }, 20000);
+  });
+  try {
+    return await Promise.race([stopped, (async () => {
+      if (signal.aborted) throw new Error('UI request cancelled');
+      const r = await fetch(url, {signal});
+      return {status:r.status, data:await r.json()};
+    })()]);
+  } finally {
+    clearTimeout(timer); signal.removeEventListener('abort', onAbort);
+  }
+}
+async function _uiGet(ctx, url, response = false) {
+  if (!_uiCurrent(ctx)) throw new Error('stale UI');
+  const r = await _uiReadJson(url, ctx.controller);
+  if (!_uiCurrent(ctx)) throw new Error('stale UI');
+  return response ? r : r.data;
+}
+function _uiRunRefresh(key, tab, fn, periodic) {
+  if (!_uiCanRefresh() || (tab && tab !== activeTab)) return Promise.resolve();
+  const old = _uiJobs.get(key);
+  if (old && _uiCurrent(old.ctx)) {
+    if (periodic) return old.promise;
+    // An explicit refresh (e.g. after editing settings) must not be lost
+    // behind a GET that started before the action. Coalesce one follow-up.
+    if (!old.next) old.next = old.promise.then(() => {
+      if (_uiRelevant(old.ctx)) return _uiRunRefresh(key, tab, fn, true);
+    });
+    return old.next;
+  }
+  if (old) old.ctx.controller.abort();
+  const ctx = {tab, epoch:_uiEpoch, tabEpoch:_uiTabEpoch, controller:new AbortController()};
+  const job = {ctx};
+  _uiJobs.set(key, job);
+  job.promise = Promise.resolve().then(() => { if (_uiCurrent(ctx)) return fn(ctx); })
+    .catch(() => {})   // a failed panel never blocks the other visible panels
+    .finally(() => { ctx.controller.abort(); if (_uiJobs.get(key) === job) _uiJobs.delete(key); });
+  return job.promise;
+}
+function _uiRefreshTab() {
+  if (!_uiCanRefresh()) return Promise.resolve();
+  if (activeTab === 'signals') return Promise.all([refreshSignals(_uiPoll), refreshTuning(_uiPoll)]);
+  const fn = {scalp:refreshScalp, ft5:refreshFt5, mirror:refreshMirror, emabull:refreshEmaBull,
+    amd:refreshAmd, neuro:refreshNeuro, rbx:refreshRbx, cas:refreshCas, smc:refreshSmc,
+    htf:refreshHtf, cfl:refreshCfl, rbs:refreshRbs, dlm:refreshDlm, hdg:refreshHdg,
+    snr:refreshSnr, prv:refreshPrv, emw:refreshEmw, zones:refreshZones, nq:refreshNq,
+    autotrade:refreshAutotrade, simulator:refreshSimulator}[activeTab];
+  return fn ? fn(_uiPoll) : Promise.resolve();
+}
+function _uiResume() {
+  if (!_uiCanRefresh()) return;
+  refreshAll(_uiPoll); refreshHealth(_uiPoll); _uiResumeLedgers();
+}
+function _uiResumeLedgers() {
+  if (!_uiCanRefresh()) return;
+  document.querySelectorAll('details[open][data-bt-ledger]').forEach(det => {
+    if (det.dataset.btLedger === activeTab) loadBtTrades(det, det.dataset.btLedger, det.dataset.btSymbol, Number(det.dataset.btStamp));
+  });
+  document.querySelectorAll('details[open][data-bt-module]').forEach(det => {
+    const mod = det.dataset.btModule;
+    if ((mod === 'emx' ? 'emw' : mod) === activeTab) btLoad(det, mod);
+  });
+}
 document.querySelectorAll('.tab').forEach(el => {
   el.onclick = () => {
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     el.classList.add('active');
     try { el.scrollIntoView({block: 'nearest', inline: 'center', behavior: 'smooth'}); } catch (e) {}   // v0.99.387
+    if (activeTab !== el.dataset.tab) _uiInvalidate(true);
     activeTab = el.dataset.tab;
     document.getElementById('signalsTable').style.display = activeTab === 'signals' ? 'table' : 'none';
     document.getElementById('tuningPanel').style.display = activeTab === 'signals' ? 'block' : 'none';
@@ -48975,28 +49474,8 @@ document.querySelectorAll('.tab').forEach(el => {
     document.getElementById('nqPanel').style.display = activeTab === 'nq' ? 'block' : 'none';
     document.getElementById('autotradePanel').style.display = activeTab === 'autotrade' ? 'block' : 'none';
     document.getElementById('simulatorPanel').style.display = activeTab === 'simulator' ? 'block' : 'none';
-    if (activeTab === 'signals') refreshTuning();
-    if (activeTab === 'scalp') refreshScalp();
-    if (activeTab === 'ft5') refreshFt5();
-    if (activeTab === 'mirror') refreshMirror();
-    if (activeTab === 'emabull') refreshEmaBull();
-    if (activeTab === 'amd') refreshAmd();
-    if (activeTab === 'neuro') refreshNeuro();
-    if (activeTab === 'rbx') refreshRbx();
-    if (activeTab === 'cas') refreshCas();
-    if (activeTab === 'smc') refreshSmc();
-    if (activeTab === 'htf') refreshHtf();
-    if (activeTab === 'cfl') refreshCfl();
-    if (activeTab === 'rbs') refreshRbs();
-    if (activeTab === 'dlm') refreshDlm();
-    if (activeTab === 'hdg') refreshHdg();
-    if (activeTab === 'snr') refreshSnr();
-    if (activeTab === 'prv') refreshPrv();
-    if (activeTab === 'emw') refreshEmw();
-    if (activeTab === 'zones') refreshZones();
-    if (activeTab === 'nq') refreshNq();
-    if (activeTab === 'autotrade') refreshAutotrade();
-    if (activeTab === 'simulator') refreshSimulator();
+    document.getElementById('emptyMsg').style.display = 'none';
+    _uiRefreshTab(); _uiResumeLedgers();
   };
 });
 
@@ -49057,9 +49536,12 @@ function setPanelHtml(panel, html) {
   panel.innerHTML = html;
 }
 
-async function refreshStatus() {
+function refreshStatus(mode) {
+  return _uiRunRefresh('Status', null, _ctx => _refreshStatus(_ctx), mode === _uiPoll);
+}
+async function _refreshStatus(_ctx) {
   try {
-    const s = await (await fetch('/api/status')).json();
+    const s = await _uiGet(_ctx, '/api/status');
     const vpTabs = ['signals'].map(t => document.querySelector(`.tab[data-tab="${t}"]`));
     vpTabs.forEach(el => { el.style.display = s.volume_profile_enabled === false ? 'none' : ''; });
     const el = document.getElementById('status');
@@ -49086,9 +49568,12 @@ async function refreshStatus() {
   } catch(e) {}
 }
 
-async function refreshOverview() {
+function refreshOverview(mode) {
+  return _uiRunRefresh('Overview', null, _ctx => _refreshOverview(_ctx), mode === _uiPoll);
+}
+async function _refreshOverview(_ctx) {
   try {
-    const o = await (await fetch('/api/overview')).json();
+    const o = await _uiGet(_ctx, '/api/overview');
     const wrClass = (m) => (m.winrate === null || m.winrate === undefined) ? 'dim' : (m.winrate >= 50 ? 'win' : 'loss');
     const wr = (m) => `<span class="${wrClass(m)}">${m.winrate !== null && m.winrate !== undefined ? m.winrate+'%' : '-'}</span>`;
     const wl = (w, l) => `<span class="win">${w}W</span>/<span class="loss">${l}L</span>`;
@@ -49115,8 +49600,11 @@ async function refreshOverview() {
   } catch(e) {}
 }
 
-async function refreshSignals() {
-  const rows = await (await fetch('/api/signals')).json();
+function refreshSignals(mode) {
+  return _uiRunRefresh('Signals', 'signals', _ctx => _refreshSignals(_ctx), mode === _uiPoll);
+}
+async function _refreshSignals(_ctx) {
+  const rows = await _uiGet(_ctx, '/api/signals');
   const tbody = document.querySelector('#signalsTable tbody');
   tbody.innerHTML = '';
   document.getElementById('emptyMsg').style.display = (activeTab==='signals' && rows.length===0) ? 'block' : 'none';
@@ -49168,10 +49656,13 @@ function fmtStat(s) {
   return `avg ${s.avg} · median ${s.median} · p25 ${s.p25} · p75 ${s.p75}${s.n!==undefined ? ' (n='+s.n+')' : ''}`;
 }
 
-async function refreshTuning() {
+function refreshTuning(mode) {
+  return _uiRunRefresh('Tuning', 'signals', _ctx => _refreshTuning(_ctx), mode === _uiPoll);
+}
+async function _refreshTuning(_ctx) {
   const [t, s] = await Promise.all([
-    (await fetch('/api/tuning')).json(),
-    (await fetch('/api/status')).json(),
+    _uiGet(_ctx, '/api/tuning'),
+    _uiGet(_ctx, '/api/status'),
   ]);
   const el = document.getElementById('tuningPanel');
   const st = s.stats || {};
@@ -49280,9 +49771,12 @@ function fmtScalpRow(r, rank) {
   </tr>`;
 }
 
-async function refreshScalp() {
-  const status = await (await fetch('/api/scalp/status')).json();
-  const signals = await (await fetch('/api/scalp/signals')).json();
+function refreshScalp(mode) {
+  return _uiRunRefresh('Scalp', 'scalp', _ctx => _refreshScalp(_ctx), mode === _uiPoll);
+}
+async function _refreshScalp(_ctx) {
+  const status = await _uiGet(_ctx, '/api/scalp/status');
+  const signals = await _uiGet(_ctx, '/api/scalp/signals');
   const panel = document.getElementById('scalpPanel');
   const cfg = status.config || {};
   const ss = status.signals_stats || {};
@@ -49592,9 +50086,12 @@ function layoutMsnrLabels(ctx, labels) {
 }
 
 // ---------------- FT5 — port of freqtrade Strategy005 (EXPERIMENTAL, v0.96.0) ----------------
-async function refreshFt5() {
-  const status = await (await fetch('/api/ft5/status')).json();
-  const signals = await (await fetch('/api/ft5/signals')).json();
+function refreshFt5(mode) {
+  return _uiRunRefresh('Ft5', 'ft5', _ctx => _refreshFt5(_ctx), mode === _uiPoll);
+}
+async function _refreshFt5(_ctx) {
+  const status = await _uiGet(_ctx, '/api/ft5/status');
+  const signals = await _uiGet(_ctx, '/api/ft5/signals');
   const panel = document.getElementById('ft5Panel');
   const cfg = status.config || {};
   const ss = status.signals_stats || {};
@@ -49713,9 +50210,12 @@ async function refreshFt5() {
   });
 }
 
-async function refreshMirror() {
-  const status = await (await fetch('/api/mirror/status')).json();
-  const signals = await (await fetch('/api/mirror/signals')).json();
+function refreshMirror(mode) {
+  return _uiRunRefresh('Mirror', 'mirror', _ctx => _refreshMirror(_ctx), mode === _uiPoll);
+}
+async function _refreshMirror(_ctx) {
+  const status = await _uiGet(_ctx, '/api/mirror/status');
+  const signals = await _uiGet(_ctx, '/api/mirror/signals');
   const panel = document.getElementById('mirrorPanel');
   const cfg = status.config || {};
   const ss = status.signals_stats || {};
@@ -49961,10 +50461,13 @@ function neuroPaperHtml(p) {
   </div>`;
 }
 
-async function refreshNeuro() {   // v0.99.619 — Neuro v3: the model, the yearly check, the last scan, the trades
+function refreshNeuro(mode) {
+  return _uiRunRefresh('Neuro', 'neuro', _ctx => _refreshNeuro(_ctx), mode === _uiPoll);
+}
+async function _refreshNeuro(_ctx) {   // v0.99.619 — Neuro v3: the model, the yearly check, the last scan, the trades
   const panel = document.getElementById('neuroPanel');
   let d;
-  try { d = await (await fetch('/api/nx/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/nx/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -50303,10 +50806,13 @@ function snrModeTxt(m) {   // v0.99.429
   return m === 'breakout' ? 'пробой' : 'отбой';
 }
 
-async function refreshSnr() {
+function refreshSnr(mode) {
+  return _uiRunRefresh('Snr', 'snr', _ctx => _refreshSnr(_ctx), mode === _uiPoll);
+}
+async function _refreshSnr(_ctx) {
   const panel = document.getElementById('snrPanel');
   try {
-    const data = await (await fetch('/api/snr/status')).json();
+    const data = await _uiGet(_ctx, '/api/snr/status');
     const coins = data.coins || [];
     const lastFinished = data.last_backtest_finished ? fmtDateTime(data.last_backtest_finished) : '\u2014';
 
@@ -50380,7 +50886,7 @@ async function refreshSnr() {
         ${liveSigSection}
         ${compoundSummaryHtml(r)}
         ${filterCoinLineHtml(data.filters, c.symbol)}
-        <details ontoggle="loadBtTrades(this, 'snr', '${c.symbol}', ${data.last_backtest_finished || 0})"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">все сделки бэктеста (${r.all_trades_n || 0})</summary>${tradesRows}</details>
+        <details data-bt-ledger="snr" data-bt-symbol="${c.symbol}" data-bt-stamp="${data.last_backtest_finished || 0}" ontoggle="loadBtTrades(this, 'snr', '${c.symbol}', ${data.last_backtest_finished || 0})"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">все сделки бэктеста (${r.all_trades_n || 0})</summary>${tradesRows}</details>
       </div>`;
     }).join('');
     panel.innerHTML = `
@@ -50408,6 +50914,7 @@ async function refreshSnr() {
       ${cards || '<div class="dim">\u043f\u043e\u043a\u0430 \u043d\u0435\u0442 \u0434\u0430\u043d\u043d\u044b\u0445</div>'}
     `;
   } catch(e) {
+    if (!_uiCurrent(_ctx)) return;
     panel.innerHTML = `<div class="dim">\u041e\u0448\u0438\u0431\u043a\u0430: ${e}</div>`;
   }
 }
@@ -50639,21 +51146,25 @@ function zonesStopxCard(x, card, d) {
     <div style="overflow-x:auto;margin-top:8px;"><table style="font-size:var(--fs-xs);white-space:nowrap;width:100%;"><thead><tr style="text-transform:none;"><th style="text-align:left;">закрывать, когда</th><th>тест R</th><th>+%</th><th>риск</th></tr></thead><tbody>${rows}</tbody></table></div>
     <div class="dim" style="font-size:var(--fs-xs);margin-top:4px;">R — к убытку при стопе на бирже (на него и считается риск), «биржа» — стоп на бирже дальше обычного, «тест R» — на новых лесенках, «+%» — доля сделок в плюс на тесте, «риск ×» — во сколько раз этот убыток больше обычного стопа: настолько же меньше надо ставить % риска. Выбор — на старых ${x.cut} лесенках, проверка — на новых ${x.n - x.cut}. Пересчитывается при каждом обучении: перестанет выигрывать — бот сам вернётся к обычному стопу.</div></details>`);
 }
-async function refreshZones() {
+function refreshZones(mode) {
+  return _uiRunRefresh('Zones', 'zones', _ctx => _refreshZones(_ctx), mode === _uiPoll);
+}
+async function _refreshZones(_ctx) {
   const panel = document.getElementById('zonesPanel');
   if (!panel || Date.now() - (window._zUp || 0) < 120000) return;   // a file dialog is open: don't rebuild the panel under it
   let d;
-  try { d = await (await fetch('/api/zones/status')).json(); } catch (e) { return; }
+  try { d = await _uiGet(_ctx, '/api/zones/status'); } catch (e) { return; }
   // v0.99.585 — the account endpoints answer only on the bot's own phone: after the first
   // refusal another device stops asking (no red 403 lines in the Termux log every refresh)
   let ut = window._zutRemote || null;
   if (!ut) {
     try {
-      const r = await fetch('/api/zones/ut/status');
-      ut = await r.json();
+      const r = await _uiGet(_ctx, '/api/zones/ut/status', true);
+      ut = r.data;
       if (r.status === 403) window._zutRemote = ut = {ok: false, error: 'подключение аккаунта Telegram — только на телефоне с ботом (адрес 127.0.0.1)'};
-    } catch (e) { ut = null; }
+    } catch (e) { if (!_uiCurrent(_ctx)) return; ut = null; }
   }
+  if (!_uiCurrent(_ctx) || Date.now() - (window._zUp || 0) < 120000) return;
   const p = d.params || {}, st = d.stats || {}, lr = d.learned || {};
   const deps = d.deps || {};
   const warn = deps.ok ? '' : `<div style="padding:8px;margin-bottom:8px;background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:var(--r-sm);">⚠️ Распознавание скринов не установлено${deps.tesseract ? '' : ' (нет tesseract)'}${deps.pillow ? '' : ' (нет Pillow)'}. В Termux: <b>pkg install tesseract python-pillow</b>, потом перезапустите бота. Пока зоны можно добавлять вручную. <button onclick="zonesReparse('')" style="background:var(--ctl);border:none;color:var(--tx);padding:3px 8px;border-radius:var(--r-xs);">↻ распознать все заново</button></div>`;
@@ -50850,7 +51361,7 @@ async function refreshZones() {
   const bad = (badPosts.length ? `<details style="margin-bottom:6px;"><summary style="cursor:pointer;font-size:var(--fs-sm);">⚠️ распознано не полностью — ${badPosts.length} (нужна монета или проверка)</summary>${badPosts.slice(0, 40).map(postRow).join('')}</details>` : '')
     + (skipPosts.length ? `<details style="margin-bottom:6px;"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">⏭ пропущено, не по шаблону — ${skipPosts.length}</summary>${skipPosts.slice(0, 40).map(postRow).join('')}</details>` : '');
   clearTimeout(window._zLearnT);   // while the history is being recounted: refresh every 3 s
-  if (((d.act || {}).learn || {}).running || ((d.act || {}).recheck || {}).running || ((d.act || {}).oc || {}).running) window._zLearnT = setTimeout(refreshZones, 3000);
+  if (((d.act || {}).learn || {}).running || ((d.act || {}).recheck || {}).running || ((d.act || {}).oc || {}).running) window._zLearnT = setTimeout(() => refreshZones(_uiPoll), 3000);
   // v0.99.614 — user: "переоформить, чтобы не набор текста и таблиц": four sub-tabs instead of one long page
   let sub = window._zSub;
   if (!sub) { try { sub = localStorage.getItem('zSub'); } catch (e) {} }
@@ -51882,10 +52393,13 @@ async function emwLoadTrades(det, key) {
   });
   box.innerHTML = rows.length ? rows.join('') : '<div class="dim">нет сделок</div>';
 }
-async function refreshEmw() {   // v0.99.618 — «EMA — касания»: the model, the yearly check, the armed levels, the trades
+function refreshEmw(mode) {
+  return _uiRunRefresh('Emw', 'emw', _ctx => _refreshEmw(_ctx), mode === _uiPoll);
+}
+async function _refreshEmw(_ctx) {   // v0.99.618 — «EMA — касания»: the model, the yearly check, the armed levels, the trades
   const panel = document.getElementById('emwPanel');
   let d;
-  try { d = await (await fetch('/api/emx/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/emx/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -51976,10 +52490,13 @@ function stratNewBadge(c, isActive) {   // v0.99.557 — why a passing coin isn'
   return `<div style="display:inline-block;padding:2px 8px;margin-bottom:6px;background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:var(--r-xs);"><span style="font-size:var(--fs-xs);">${txt}</span></div>`;
 }
 
-async function refreshHdg() {   // v0.99.628 — 🪞 hedge mirror
+function refreshHdg(mode) {
+  return _uiRunRefresh('Hdg', 'hdg', _ctx => _refreshHdg(_ctx), mode === _uiPoll);
+}
+async function _refreshHdg(_ctx) {   // v0.99.628 — 🪞 hedge mirror
   const panel = document.getElementById('hdgPanel');
   let d;
-  try { d = await (await fetch('/api/hdg/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/hdg/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   if (panel.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;   // not while typing
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const coin = s => (s || '').replace('_USDT', '');
@@ -52088,18 +52605,24 @@ const BT_KIND = {fail: 'ложный пробой', FAILED: 'ложный про
 const BT_KIND_SHORT = {hard: 'авар. стоп', HARD_STOP: 'авар. стоп', STOP_CLOSE: 'стоп закр.', time: 'время', TIME: 'время', TIME_EXIT: 'время', be: 'б/у', be2: 'б/у +2R', BREAKEVEN: 'б/у', fail: 'ложн. пробой', FAILED: 'ложн. пробой', trend: 'тренд', TREND_END: 'тренд'};
 function btSection(mod, title) {
   const body = window._btData[mod] ? btListHtml(mod) : '<div class="dim">загружаю…</div>';
-  return `<details class="zcard" ontoggle="btLoad(this, '${mod}')"><summary class="zh" style="margin:0;cursor:pointer;">📜 ${title}</summary><div id="btBox_${mod}" style="margin-top:6px;">${body}</div></details>`;
+  return `<details class="zcard" data-bt-module="${mod}" ontoggle="btLoad(this, '${mod}')"><summary class="zh" style="margin:0;cursor:pointer;">📜 ${title}</summary><div id="btBox_${mod}" style="margin-top:6px;">${body}</div></details>`;
 }
-async function btLoad(det, mod) {
-  if (!det.open || window._btData[mod]) return;
-  try {
-    const d = await (await fetch('/api/bt/trades?mod=' + mod)).json();
-    window._btData[mod] = d.trades || [];
-  } catch (e) {
-    const b = document.getElementById('btBox_' + mod); if (b) b.innerHTML = '<div class="dim">нет связи</div>';
-    return;
-  }
-  btRender(mod);
+function btLoad(det, mod) {
+  const tab = mod === 'emx' ? 'emw' : mod;
+  if (!det.open || window._btData[mod]) return Promise.resolve();
+  return _uiRunRefresh('bt:' + mod, tab, async _ctx => {
+    try {
+      const d = await _uiGet(_ctx, '/api/bt/trades?mod=' + mod);
+      if (!d || !Array.isArray(d.trades)) throw new Error('invalid ledger');
+      window._btData[mod] = d.trades;
+    } catch (e) {
+      if (!_uiCurrent(_ctx)) return;
+      const b = document.getElementById('btBox_' + mod);
+      if (b) b.innerHTML = '<div class="dim">нет связи</div>';
+      return;
+    }
+    if (_uiCurrent(_ctx)) btRender(mod);
+  }, true);
 }
 function btRender(mod) { const b = document.getElementById('btBox_' + mod); if (b) b.innerHTML = btListHtml(mod); }
 function btSet(mod, k, v) { const st = window._btSt[mod] || (window._btSt[mod] = {f: 'all', n: 40}); st[k] = v; if (k === 'f') st.n = 40; btRender(mod); }
@@ -52325,10 +52848,13 @@ function btDraw(bars, o) {
   emwPanel(ctx, {x: 4, y: 4, w: W - 4, h: H - 26}, bars, {dayFmt: sec < 86400, hlines: hl, zones, dots, series, legend, hi: ei, slimTags: true, padSlots: 1});
 }
 
-async function refreshRbx() {   // v0.99.626 — 📈 range breakout: day + 12h, the trend exit or half at +2R
+function refreshRbx(mode) {
+  return _uiRunRefresh('Rbx', 'rbx', _ctx => _refreshRbx(_ctx), mode === _uiPoll);
+}
+async function _refreshRbx(_ctx) {   // v0.99.626 — 📈 range breakout: day + 12h, the trend exit or half at +2R
   const panel = document.getElementById('rbxPanel');
   let d;
-  try { d = await (await fetch('/api/rbx/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/rbx/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52378,10 +52904,13 @@ async function refreshRbx() {   // v0.99.626 — 📈 range breakout: day + 12h,
   setPanelHtml(panel, `<div class="fx-zpanel">${h}</div>`);
 }
 
-async function refreshCas() {   // v0.99.653 — 🌊 EMA cascade: the model on the whole-cascade crosses
+function refreshCas(mode) {
+  return _uiRunRefresh('Cas', 'cas', _ctx => _refreshCas(_ctx), mode === _uiPoll);
+}
+async function _refreshCas(_ctx) {   // v0.99.653 — 🌊 EMA cascade: the model on the whole-cascade crosses
   const panel = document.getElementById('casPanel');
   let d;
-  try { d = await (await fetch('/api/cas/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/cas/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52426,10 +52955,13 @@ async function refreshCas() {   // v0.99.653 — 🌊 EMA cascade: the model on 
   setPanelHtml(panel, `<div class="fx-zpanel">${h}</div>`);
 }
 
-async function refreshSmc() {   // v0.99.678 — 🧱 SMC: the model on the first touches of FVG / swing / order-block levels
+function refreshSmc(mode) {
+  return _uiRunRefresh('Smc', 'smc', _ctx => _refreshSmc(_ctx), mode === _uiPoll);
+}
+async function _refreshSmc(_ctx) {   // v0.99.678 — 🧱 SMC: the model on the first touches of FVG / swing / order-block levels
   const panel = document.getElementById('smcPanel');
   let d;
-  try { d = await (await fetch('/api/smc/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/smc/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52476,10 +53008,13 @@ async function refreshSmc() {   // v0.99.678 — 🧱 SMC: the model on the firs
   setPanelHtml(panel, `<div class="fx-zpanel">${h}</div>`);
 }
 
-async function refreshHtf() {   // v0.99.732 — 📏 HTF: two models on the first touches of the higher charts' plain levels, longs only
+function refreshHtf(mode) {
+  return _uiRunRefresh('Htf', 'htf', _ctx => _refreshHtf(_ctx), mode === _uiPoll);
+}
+async function _refreshHtf(_ctx) {   // v0.99.732 — 📏 HTF: two models on the first touches of the higher charts' plain levels, longs only
   const panel = document.getElementById('htfPanel');
   let d;
-  try { d = await (await fetch('/api/htf/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/htf/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52529,10 +53064,13 @@ function btFromHtf(t) {   // v0.99.732 — a live 📏 trade -> the chart's trad
   return {mod: 'htf', s: t.symbol, d: 1, c: '1h', lvl: t.fam, t: t.hour || t.t_in, e: t.entry, sl: t.sl, tp: t.tp, x: t.t_out, xp: t.exit, r: t.r, k: t.result, live: true, vnote: btVnote(t)};
 }
 
-async function refreshRbs() {   // v0.99.757 — 🚀 Пробой 4ч: the 4h breakout picked by a model, out within 48 h (virtual)
+function refreshRbs(mode) {
+  return _uiRunRefresh('Rbs', 'rbs', _ctx => _refreshRbs(_ctx), mode === _uiPoll);
+}
+async function _refreshRbs(_ctx) {   // v0.99.757 — 🚀 Пробой 4ч: the 4h breakout picked by a model, out within 48 h (virtual)
   const panel = document.getElementById('rbsPanel');
   let d;
-  try { d = await (await fetch('/api/rbs/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/rbs/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52575,10 +53113,13 @@ async function refreshRbs() {   // v0.99.757 — 🚀 Пробой 4ч: the 4h b
 function btFromRbs(t) {   // v0.99.757 — a live 🚀 trade -> the chart's trade (4h candles)
   return {mod: 'rbs', s: t.symbol, d: t.side, c: '4h', n: t.N, t: t.t_in, e: t.entry, sl: t.sl, tp: t.tp, x: t.t_out, xp: t.exit, r: t.r, k: t.result, live: true};
 }
-async function refreshCfl() {   // v0.99.739 — 🔄 Классика наоборот: against the classic indicators' signals; v0.99.740 — longs only, the real trades by a switch (off)
+function refreshCfl(mode) {
+  return _uiRunRefresh('Cfl', 'cfl', _ctx => _refreshCfl(_ctx), mode === _uiPoll);
+}
+async function _refreshCfl(_ctx) {   // v0.99.739 — 🔄 Классика наоборот: against the classic indicators' signals; v0.99.740 — longs only, the real trades by a switch (off)
   const panel = document.getElementById('cflPanel');
   let d;
-  try { d = await (await fetch('/api/cfl/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/cfl/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52667,12 +53208,16 @@ async function bnCheck() {
   refreshDlm(true);
 }
 
-async function refreshDlm(force) {   // v0.99.679 — ⚡ deep limits; v0.99.687 — the 4h "wick" limits, up to 20 trades at 4% (v0.99.688)
+function refreshDlm(mode) {
+  return _uiRunRefresh('Dlm', 'dlm', _ctx => _refreshDlm(_ctx, mode === true), mode === _uiPoll);
+}
+async function _refreshDlm(_ctx, force) {   // v0.99.679 — ⚡ deep limits; v0.99.687 — the 4h "wick" limits, up to 20 trades at 4% (v0.99.688)
   const panel = document.getElementById('dlmPanel');
   const kIn = document.getElementById('bnKey'), sIn = document.getElementById('bnSecret');   // v0.99.684 — keys being typed: no redraw
   if (!force && kIn && (kIn.value || (sIn && sIn.value) || document.activeElement === kIn || document.activeElement === sIn)) return;
   let d;
-  try { d = await (await fetch('/api/dlm/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/dlm/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  if (!force && kIn && (kIn.value || (sIn && sIn.value) || document.activeElement === kIn || document.activeElement === sIn)) return;
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52771,10 +53316,13 @@ async function refreshDlm(force) {   // v0.99.679 — ⚡ deep limits; v0.99.687
   setPanelHtml(panel, `<div class="fx-zpanel">${h}</div>`);
 }
 
-async function refreshPrv() {   // v0.99.624 — Peak Reversal v2: the model, the yearly check, the last scan, the trades
+function refreshPrv(mode) {
+  return _uiRunRefresh('Prv', 'prv', _ctx => _refreshPrv(_ctx), mode === _uiPoll);
+}
+async function _refreshPrv(_ctx) {   // v0.99.624 — Peak Reversal v2: the model, the yearly check, the last scan, the trades
   const panel = document.getElementById('prvPanel');
   let d;
-  try { d = await (await fetch('/api/prx/status')).json(); } catch (e) { panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
+  try { d = await _uiGet(_ctx, '/api/prx/status'); } catch (e) { if (!_uiCurrent(_ctx)) return; panel.innerHTML = '<div class="dim">нет связи</div>'; return; }
   const card = (title, body) => `<div class="zcard"><div class="zh">${title}</div>${body}</div>`;
   const tile = (l, v, n) => `<div class="ztile"><div class="zl">${l}</div><div class="zv">${v}</div>${n ? `<div class="zn">${n}</div>` : ''}</div>`;
   const sgR = v => v == null ? '—' : `<span class="${v > 0 ? 'win' : (v < 0 ? 'loss' : '')}">${v > 0 ? '+' : ''}${v}R</span>`;
@@ -52901,7 +53449,7 @@ async function refreshPrvOld() {   // v0.99.624 — the old per-coin P/R, not sh
         ${compoundSummaryHtml(r)}
         ${liqHtml(c.liq)}
         ${filterCoinLineHtml(data.filters, c.symbol)}
-        <details ontoggle="loadBtTrades(this, 'prv', '${c.symbol}', ${data.last_backtest_finished || 0})"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">все сделки бэктеста (${r.all_trades_n || 0})</summary>${tradesRows}</details>
+        <details data-bt-ledger="prv" data-bt-symbol="${c.symbol}" data-bt-stamp="${data.last_backtest_finished || 0}" ontoggle="loadBtTrades(this, 'prv', '${c.symbol}', ${data.last_backtest_finished || 0})"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">все сделки бэктеста (${r.all_trades_n || 0})</summary>${tradesRows}</details>
       </div>`;
     }).join('');
     panel.innerHTML = `
@@ -52995,10 +53543,13 @@ function openNqChart(sigTime) {
   return openVgiChart('NAS100_USDT', sigTime, '/api/nq/chart', '');
 }
 
-async function refreshNq() {
+function refreshNq(mode) {
+  return _uiRunRefresh('Nq', 'nq', _ctx => _refreshNq(_ctx), mode === _uiPoll);
+}
+async function _refreshNq(_ctx) {
   const panel = document.getElementById('nqPanel');
   try {
-    const data = await (await fetch('/api/nq/status')).json();
+    const data = await _uiGet(_ctx, '/api/nq/status');
     const cfg = data.config || {};
     const s = data.summary || {};
     const hasStats = s.n != null && s.n > 0;
@@ -53121,6 +53672,7 @@ async function refreshNq() {
       ${tradesSection}
     `;
   } catch(e) {
+    if (!_uiCurrent(_ctx)) return;
     panel.innerHTML = `<div class="dim">\u041e\u0448\u0438\u0431\u043a\u0430: ${e}</div>`;
   }
 }
@@ -53328,10 +53880,13 @@ function _neuroDrawNetwork(coins) {
 }
 
 
-async function refreshAmd() {
+function refreshAmd(mode) {
+  return _uiRunRefresh('Amd', 'amd', _ctx => _refreshAmd(_ctx), mode === _uiPoll);
+}
+async function _refreshAmd(_ctx) {
   const panel = document.getElementById('amdPanel');
   try {
-    const data = await (await fetch('/api/amd/status')).json();
+    const data = await _uiGet(_ctx, '/api/amd/status');
     const cfg = data.config || {};
     const results = data.results || [];
     const lastScan = data.last_scan ? fmtDateTime(data.last_scan) : '\u2014';
@@ -53396,6 +53951,7 @@ async function refreshAmd() {
       ${btTableHtml}
       <div id="amdBacktestPanel" style="margin-top:16px;"></div>`;
   } catch(e) {
+    if (!_uiCurrent(_ctx)) return;
     panel.innerHTML = `<div class="dim">\u041e\u0448\u0438\u0431\u043a\u0430: ${e}</div>`;
   }
 }
@@ -53441,9 +53997,12 @@ async function loadAmdBacktest(symbol) {
   }
 }
 
-async function refreshAutotradeBanner() {
+function refreshAutotradeBanner(mode) {
+  return _uiRunRefresh('AutotradeBanner', null, _ctx => _refreshAutotradeBanner(_ctx), mode === _uiPoll);
+}
+async function _refreshAutotradeBanner(_ctx) {
   try {
-    const s = await (await fetch('/api/autotrade/status')).json();
+    const s = await _uiGet(_ctx, '/api/autotrade/status');
     const anyEnabled = Object.values(s.enabled).some(v => v);
     const el = document.getElementById('autotradeBanner');
     if (!anyEnabled) {
@@ -53457,10 +54016,13 @@ async function refreshAutotradeBanner() {
 }
 
 
-async function refreshEmaBull() {
+function refreshEmaBull(mode) {
+  return _uiRunRefresh('EmaBull', 'emabull', _ctx => _refreshEmaBull(_ctx), mode === _uiPoll);
+}
+async function _refreshEmaBull(_ctx) {
   const panel = document.getElementById('emaBullPanel');
   try {
-    const data = await (await fetch('/api/ema_bull/status')).json();
+    const data = await _uiGet(_ctx, '/api/ema_bull/status');
     const cfg  = data.config || {};
     const results = data.results || [];
     const lastScan = data.last_scan ? fmtDateTime(data.last_scan) : '—';
@@ -53497,6 +54059,7 @@ async function refreshEmaBull() {
       ${tableHtml}
       <div id="emaBullBacktestPanel" style="margin-top:16px;"></div>`;
   } catch(e) {
+    if (!_uiCurrent(_ctx)) return;
     panel.innerHTML = `<div class="dim">Ошибка: ${e}</div>`;
   }
 }
@@ -53549,10 +54112,13 @@ async function loadEmaBullBacktest(symbol) {
   }
 }
 
-async function refreshAutotrade() {
+function refreshAutotrade(mode) {
+  return _uiRunRefresh('Autotrade', 'autotrade', _ctx => _refreshAutotrade(_ctx), mode === _uiPoll);
+}
+async function _refreshAutotrade(_ctx) {
   const [status, log] = await Promise.all([
-    (await fetch('/api/autotrade/status')).json(),
-    (await fetch('/api/autotrade/log')).json(),
+    _uiGet(_ctx, '/api/autotrade/status'),
+    _uiGet(_ctx, '/api/autotrade/log'),
   ]);
   const panel = document.getElementById('autotradePanel');
   const modeLabels = {bounce: 'Bounce', breakout: 'Breakout', scalp: 'Скальпинг', ft5: 'FT5', msnr: 'MSNR', mirror: 'Зеркало', lsw: 'Sweep', neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M'};
@@ -53639,12 +54205,15 @@ async function refreshAutotrade() {
   });
 }
 
-async function refreshSimulator() {
+function refreshSimulator(mode) {
+  return _uiRunRefresh('Simulator', 'simulator', _ctx => _refreshSimulator(_ctx), mode === _uiPoll);
+}
+async function _refreshSimulator(_ctx) {
   // v0.99.408 — audit: paper copy of the trades the auto-trader really
   // opened (or would open in dry-run), sized like the real order
   const [status, trades] = await Promise.all([
-    (await fetch('/api/simulator/status')).json(),
-    (await fetch('/api/simulator/trades')).json(),
+    _uiGet(_ctx, '/api/simulator/status'),
+    _uiGet(_ctx, '/api/simulator/trades'),
   ]);
   const panel = document.getElementById('simulatorPanel');
   const modeLabels = {neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M', msnr: 'MSNR', lsw: 'Sweep', mirror: 'Зеркало', scalp: 'Скальпинг', ft5: 'FT5', bounce: 'Bounce', breakout: 'Breakout'};
@@ -53690,7 +54259,10 @@ async function refreshSimulator() {
   setPanelHtml(panel, headerHtml + listHtml);
 }
 
-async function refreshGlobalErrors() {
+function refreshGlobalErrors(mode) {
+  return _uiRunRefresh('GlobalErrors', null, _ctx => _refreshGlobalErrors(_ctx), mode === _uiPoll);
+}
+async function _refreshGlobalErrors(_ctx) {
   // v0.99.256 — universal errors panel, per direct user report that the
   // old embedded-in-Volume-Profile-tab errors list disappears entirely
   // once that specific tab/module is off, even though every OTHER
@@ -53698,8 +54270,7 @@ async function refreshGlobalErrors() {
   // in the same shared log. Always polled regardless of which tab is
   // active or which modules are enabled.
   try {
-    const r = await fetch('/api/errors');
-    const data = await r.json();
+    const data = await _uiGet(_ctx, '/api/errors');
     const errs = data.errors || [];
     // v0.99.782 — the chip by the worst level: red «Ошибки» only for real errors, amber «Предупреждения» for passing outages, grey «События»
     const nE = errs.filter(e => (e.lvl || 'error') === 'error').length, nW = errs.filter(e => e.lvl === 'warn').length, nI = errs.filter(e => e.lvl === 'info').length;
@@ -53742,42 +54313,55 @@ function syncOverlayLock() {
     _ovY = window.scrollY || 0;
     Object.assign(b.style, {position: 'fixed', top: (-_ovY) + 'px', left: '0', right: '0', width: '100%'});
     _ovLocked = true;
+    _uiInvalidate();
   } else if (!open && _ovLocked) {
     Object.assign(b.style, {position: '', top: '', left: '', right: '', width: ''});
     window.scrollTo(0, _ovY);
     _ovLocked = false;
-    setTimeout(refreshAll, 50);
+    setTimeout(_uiResume, 50);
   }
 }
-setInterval(syncOverlayLock, 200);
-document.addEventListener('click', () => setTimeout(syncOverlayLock, 0), true);
+const _ovIds = new Set(['modal','msnrModal','ft5Modal','vgiModal','settingsModal','zoneChartBox','zoneShotBox']);
+const _ovObserver = new MutationObserver(records => {
+  let changed = false;
+  for (const r of records) {
+    if (r.type === 'attributes') changed = true;
+    else for (const el of r.addedNodes) if (_ovIds.has(el.id)) {
+      _ovObserver.observe(el, {attributes:true, attributeFilter:['class','style']});
+      changed = true;
+    }
+  }
+  if (changed) syncOverlayLock();
+});
+for (const id of _ovIds) {
+  const el = document.getElementById(id);
+  if (el) _ovObserver.observe(el, {attributes:true, attributeFilter:['class','style']});
+}
+// The zone image/chart overlays are created lazily as direct body children.
+_ovObserver.observe(document.body, {childList:true});
+syncOverlayLock();
 
-async function refreshAll() {
-  if (anyOverlayOpen()) return;   // v0.99.576 — nothing rebuilt under an open chart
-  await refreshStatus();
-  await refreshOverview();
-  await refreshAutotradeBanner();
-  await refreshSignals();
-  await refreshGlobalErrors();
-  if (activeTab === 'signals') await refreshTuning();
-  if (activeTab === 'scalp') await refreshScalp();
-  if (activeTab === 'ft5') await refreshFt5();
-  if (activeTab === 'mirror') await refreshMirror();
-  if (activeTab === 'neuro') await refreshNeuro();
-  if (activeTab === 'rbx') await refreshRbx();
-  if (activeTab === 'cas') await refreshCas();
-  if (activeTab === 'smc') await refreshSmc();
-  if (activeTab === 'htf') await refreshHtf();
-  if (activeTab === 'cfl') await refreshCfl();
-  if (activeTab === 'rbs') await refreshRbs();
-  if (activeTab === 'dlm') await refreshDlm();
-  if (activeTab === 'hdg') await refreshHdg();
-  if (activeTab === 'snr') await refreshSnr();
-  if (activeTab === 'prv') await refreshPrv();
-  if (activeTab === 'emw') await refreshEmw();
-  if (activeTab === 'zones') await refreshZones();
-  if (activeTab === 'autotrade') await refreshAutotrade();
-  if (activeTab === 'simulator') await refreshSimulator();
+function refreshAll(mode) {
+  if (!_uiCanRefresh()) return Promise.resolve();
+  if (_uiAllJob && _uiAllJob.epoch === _uiEpoch) {
+    const old = _uiAllJob;
+    if (mode === _uiPoll) return old.promise;
+    if (!old.next) old.next = old.promise.then(() => {
+      if (old.epoch === _uiEpoch) return refreshAll(_uiPoll);
+    });
+    return old.next;
+  }
+  const job = {epoch:_uiEpoch};
+  _uiAllJob = job;
+  job.promise = (async () => {
+    const tab = _uiRefreshTab(); // visible module starts immediately, header reads in their own lane
+    for (const fn of [refreshStatus, refreshOverview, refreshAutotradeBanner, refreshGlobalErrors]) {
+      if (!_uiCanRefresh() || job.epoch !== _uiEpoch) break;
+      await fn(_uiPoll);
+    }
+    await tab;
+  })().catch(() => {}).finally(() => { if (_uiAllJob === job) _uiAllJob = null; });
+  return job.promise;
 }
 // v0.99.327 — keep <details> lists open across the 15s auto-refresh (user:
 // "открываю список сделок бэктеста s/r zone... он сам назад закрывается").
@@ -53929,18 +54513,21 @@ document.querySelectorAll('.settingRow').forEach(row => {
   });
 })();
 
-refreshAll();
-setInterval(refreshAll, 15000);
+refreshAll(_uiPoll);
+setInterval(() => refreshAll(_uiPoll), 15000);
 
 // v0.99.322 — system health banner: loops that stopped responding
-async function refreshHealth() {
+function refreshHealth(mode) {
+  return _uiRunRefresh('Health', null, _ctx => _refreshHealth(_ctx), mode === _uiPoll);
+}
+async function _refreshHealth(_ctx) {
   // v0.99.387 — compact: a load pill in the header chip row (tap = details);
   // real problems (stalled loop) stay as full-width red alerts
   const el = document.getElementById('healthBanner');
   const pill = document.getElementById('healthPill');
   if (!el) return;
   try {
-    const h = await (await fetch('/api/health')).json();
+    const h = await _uiGet(_ctx, '/api/health');
     const parts = [];
     for (const x of (h.stalled || [])) {
       const t = x.silent_min >= 120 ? Math.round(x.silent_min / 60) + ' ч' : x.silent_min + ' мин';
@@ -54001,8 +54588,8 @@ function toggleHealthDetails() {
   d.dataset.open = open ? '1' : '0';
   d.style.display = open ? 'block' : 'none';
 }
-refreshHealth();
-setInterval(refreshHealth, 60000);
+refreshHealth(_uiPoll);
+setInterval(() => refreshHealth(_uiPoll), 60000);
 
 // v0.99.354 — clear the errors panel (no confirmation: nothing of value is lost)
 document.getElementById('clearErrorsBtn').onclick = async (ev) => {
@@ -54963,11 +55550,48 @@ function prvTradeRowHtml(sym, t) {
     <span style="white-space:nowrap;"><span class="${rc}">${t.result}${t.pnl_r!=null?' '+(t.pnl_r>0?'+':'')+t.pnl_r+'R':''}</span> ${compoundCellTxt(t)}</span>
   </div>`;
 }
-const _btTradesCache = {};
+const _btTradesCache = new Map();
+const _BT_CACHE_MAX = 64, _BT_CACHE_ROWS = 20000, _BT_PENDING_MAX = 8;
+let _btCacheRows = 0;
+function _btCacheDrop(key) {
+  const old = _btTradesCache.get(key);
+  if (old) { _btCacheRows -= old.data.trades.length; _btTradesCache.delete(key); }
+}
+function _btCachePut(key, stamp, data) {
+  _btCacheDrop(key);
+  if (data.trades.length > _BT_CACHE_ROWS) return;
+  _btTradesCache.set(key, {stamp,data}); _btCacheRows += data.trades.length;
+  while (_btTradesCache.size > _BT_CACHE_MAX || _btCacheRows > _BT_CACHE_ROWS)
+    _btCacheDrop(_btTradesCache.keys().next().value);
+}
+function _btRequest(key, stamp, mod, sym) {
+  let pending = _btTradesInflight.get(key);
+  if (pending && pending.stamp === stamp && !pending.controller.signal.aborted) return pending;
+  if (pending) { pending.controller.abort(); _btTradesInflight.delete(key); }
+  _btCacheDrop(key);    // never keep a previous model revision for the same coin
+  while (_btTradesInflight.size >= _BT_PENDING_MAX) {
+    const k = _btTradesInflight.keys().next().value;
+    _btTradesInflight.get(k).controller.abort(); _btTradesInflight.delete(k);
+  }
+  pending = {stamp, controller:new AbortController()};
+  _btTradesInflight.set(key, pending);
+  pending.promise = _uiReadJson(`/api/${mod}/trades/${sym}`, pending.controller).then(({data}) => {
+    if (!data || !Array.isArray(data.trades)) throw new Error('invalid ledger');
+    if (_btTradesInflight.get(key) === pending && !pending.controller.signal.aborted) _btCachePut(key, stamp, data);
+    return data;
+  }).finally(() => {
+    if (_btTradesInflight.get(key) === pending) _btTradesInflight.delete(key);
+  });
+  return pending;
+}
 async function loadBtTrades(det, mod, sym, stamp) {
-  if (!det.open) return;
+  if (!det.open || !_uiCanRefresh() || activeTab !== mod) return;
   const box = det.querySelector('.btTradesBox');
-  const key = `${mod}:${sym}:${stamp}`;
+  if (!box) return;
+  const key = `${mod}:${sym}`;
+  const epoch = _uiEpoch, tabEpoch = _uiTabEpoch;
+  const canRender = () => det.open && box.isConnected !== false && _uiCanRefresh() &&
+    activeTab === mod && epoch === _uiEpoch && tabEpoch === _uiTabEpoch;
   const render = d => {
     const rowFn = mod === 'snr' ? snrTradeRowHtml : prvTradeRowHtml;
     // v0.99.335 — chronological ledger (oldest first) so the $15 start is at
@@ -54988,13 +55612,17 @@ async function loadBtTrades(det, mod, sym, stamp) {
     }
     box.innerHTML = chron.length ? html : '<div class="dim">сделок нет</div>';
   };
-  if (_btTradesCache[key]) { render(_btTradesCache[key]); return; }
+  const cached = _btTradesCache.get(key);
+  if (cached && cached.stamp === stamp) {
+    _btTradesCache.delete(key); _btTradesCache.set(key, cached);  // LRU
+    render(cached.data); return;
+  }
   box.innerHTML = '<div class="dim">загрузка…</div>';
+  const pending = _btRequest(key, stamp, mod, sym);
   try {
-    const d = await (await fetch(`/api/${mod}/trades/${sym}`)).json();
-    _btTradesCache[key] = d;
-    render(d);
-  } catch (e) { box.innerHTML = '<div class="loss">не удалось загрузить</div>'; }
+    const d = await pending.promise;
+    if (canRender() && !pending.controller.signal.aborted) render(d);
+  } catch (e) { if (canRender()) box.innerHTML = '<div class="loss">не удалось загрузить</div>'; }
 }
 // v0.99.337 — candidate-filter report table (S/R; same format as MSNR's)
 function filterReportHtmlV1(nf, title, pendingTxt) {   // v0.99.381 — original rule (S/R, Sweep, P/R)
@@ -55459,11 +56087,14 @@ window.addEventListener('resize', () => {
 // ---- Screensaver ----
 let _ssActive = false;
 let _ssWakeLock = null;
-let _ssMoveTimer = null;
+let _ssMoveTimer = null, _ssClockTimer = null;
 
 async function toggleScreensaver() {
   const overlay = document.getElementById('screensaverOverlay');
   _ssActive = !_ssActive;
+  _uiScreenSaver = _ssActive;
+  clearTimeout(_ssClockTimer); _ssClockTimer = null;
+  if (_ssActive) _uiInvalidate();
   document.getElementById('screensaverBtn').style.color = _ssActive ? 'var(--pos)' : 'var(--tx-3)';
   if (_ssActive) {
     overlay.style.display = 'block';
@@ -55488,6 +56119,7 @@ async function toggleScreensaver() {
     clearInterval(_ssPosTimer);
     if (document.fullscreenElement === overlay) try { document.exitFullscreen(); } catch(e) {}   // v0.99.412 — the page's own fullscreen stays
     if (_ssWakeLock) { try { _ssWakeLock.release(); } catch(e) {} _ssWakeLock = null; }
+    _uiResume();
   }
 }
 
@@ -55515,7 +56147,8 @@ function _ssTick() {
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
   document.getElementById('screensaverTime').textContent = `${hh}:${mm}`;
-  setTimeout(_ssTick, (60 - now.getSeconds()) * 1000 - now.getMilliseconds());
+  clearTimeout(_ssClockTimer);
+  _ssClockTimer = setTimeout(_ssTick, (60 - now.getSeconds()) * 1000 - now.getMilliseconds());
 }
 
 // v0.99.346 — green = a REAL position is open on the exchange (main account or
@@ -55633,6 +56266,7 @@ document.addEventListener('touchend', _ssAutoFullscreen, {capture: true});
 let _ssHiddenOn = false, _ssOffFsT = 0;
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'hidden') {
+    _uiInvalidate();
     _ssHiddenOn = _ssActive || (Date.now() - _ssOffFsT < 3000);
     try { fetch('/api/boot?vis=went_hidden', {cache: 'no-store', keepalive: true}).catch(() => {}); } catch (e) {}
   }
@@ -55640,7 +56274,7 @@ document.addEventListener('visibilitychange', async () => {
     try { fetch('/api/boot?vis=visible', {cache: 'no-store'}).catch(() => {}); } catch (e) {}
     if (_ssHiddenOn && !_ssActive) { _ssHiddenOn = false; toggleScreensaver(); }
   }
-  if (document.visibilityState === 'visible') _ssAutoArm();   // v0.99.407
+  if (document.visibilityState === 'visible') { _ssAutoArm(); _uiResume(); }   // v0.99.407
   if (_ssActive && document.visibilityState === 'visible' && !_ssWakeLock) {
     try { _ssWakeLock = await navigator.wakeLock.request('screen'); } catch(e) {}
   }
@@ -55674,9 +56308,26 @@ document.addEventListener('fullscreenchange', () => {
 </html>"""
 
 
+_index_gzip = None
+_index_gzip_lock = threading.Lock()
+
+
 @app.route("/")
 def index():
-    return Response(INDEX_HTML, mimetype="text/html")
+    global _index_gzip
+    if request.accept_encodings["gzip"] > 0:
+        with _index_gzip_lock:
+            if _index_gzip is None:
+                import gzip
+                _index_gzip = gzip.compress(INDEX_HTML.encode("utf-8"), compresslevel=6, mtime=0)
+        response = Response(_index_gzip, mimetype="text/html")
+        response.headers["Content-Encoding"] = "gzip"
+    else:
+        response = Response(INDEX_HTML, mimetype="text/html")
+    response.headers["Vary"] = "Accept-Encoding"
+    # Version reload must never reuse old HTML after the bot restarts.
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 # v0.99.473 — installable as an app ("Добавить на главный экран" / "Установить

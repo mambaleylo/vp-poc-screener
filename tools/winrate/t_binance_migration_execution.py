@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
  v.bn_heat_cap=lambda risk,eq:(risk,None)
  v.bn_size=lambda *a:(50,10,None)
  v._bn_set_margin=lambda b,mt:mt
- v.bnf_prices=lambda:{'XUSDT':101}
+ v.bnf_prices=lambda fresh=False:{'XUSDT':101}
  v.bnf_positions=lambda:state['positions']
  v.bnf_order_by_cid=lambda b,c:state['order'] if state['order'] and state['order']['clientOrderId']==c else None
  v.bnf_order=lambda b,i:state['order']
