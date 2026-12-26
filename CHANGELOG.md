@@ -21488,3 +21488,11 @@ The new local setting “Binance: новые модули” is OFF by default o
 real entries require deliberate activation in addition to existing switches.
 4h Breakout stays virtual. Isolated tests and mocked exchange lifecycle only;
 no live exchange order was sent during development.
+
+
+v0.99.800 - Network alerts: bursts of transport errors only trigger a
+read-only market-data check of the affected exchange. Notify once after
+three failed checks spanning at least two minutes; report recovery once.
+Ignore unrelated Telegram/GitHub failures. Observe signed Binance traffic
+separately, with no new signed requests or order changes. Preserve immediate
+critical stop/position warnings; tests use fake requests and time.
