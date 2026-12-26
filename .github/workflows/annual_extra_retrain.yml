@@ -1,0 +1,125 @@
+# Annual retraining of the additional Binance modules. This workflow has no
+# write permission: artifacts are candidates, not deployed models.
+name: Annual extra indicators retrain
+on:
+  schedule:
+    - cron: "30 12 5 1 *"
+  workflow_dispatch:
+    inputs:
+      cut_at:
+        description: "UTC exclusive cutoff (YYYY-MM-DD), empty = January 1 of this year"
+        required: false
+        type: string
+      module:
+        description: "Module to run"
+        type: choice
+        options: [all, zones, neuro, cascade, rbx]
+        default: all
+permissions:
+  contents: read
+concurrency:
+  group: yearly-extra-indicators
+  cancel-in-progress: false
+jobs:
+  retrain:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: zones
+            needs_data: candles
+          - module: neuro
+            needs_data: funding
+          - module: cascade
+            needs_data: funding
+          - module: rbx
+            needs_data: metrics
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      MODULE: ${{ matrix.module }}
+      NEEDS_DATA: ${{ matrix.needs_data }}
+      REQUESTED_MODULE: ${{ inputs.module || 'all' }}
+      REQUESTED_CUT: ${{ inputs.cut_at }}
+      LABSTORE: ${{ runner.temp }}/secondary-lab
+      DATA_ROOT: ${{ runner.temp }}/secondary-data
+      OUT: ${{ runner.temp }}/secondary-results
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "4"
+    steps:
+      - uses: actions/checkout@v5
+        if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
+        with:
+          python-version: "3.12"
+      - name: Validate cutoff and run smoke tests
+        if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
+        run: |
+          mkdir -p "$OUT"
+          python3 - <<'PY'
+          import datetime as d, os
+          now=d.datetime.now(d.timezone.utc).date()
+          raw=os.environ.get("REQUESTED_CUT") or f"{now.year}-01-01"
+          cut=d.date.fromisoformat(raw)
+          if cut>now: raise SystemExit("future cutoff")
+          env=os.environ["GITHUB_ENV"]
+          with open(env,"a") as f:
+              f.write(f"CUT_AT={cut.isoformat()}\nRBX_CUT={(cut-d.timedelta(days=1)).isoformat()}\n")
+          PY
+          python3 -m pip install -q numpy pandas scipy lightgbm numba scikit-learn flask requests pyarrow
+          python3 -m py_compile tools/yearly/yearly_zones.py tools/yearly/yearly_neuro.py tools/yearly/yearly_cas.py tools/yearly/yearly_rbx.py tools/yearly/prepare_secondary.py
+          python3 tools/yearly/test_secondary_retrain.py
+          python3 tools/yearly/test_yearly_cas.py
+          python3 tools/yearly/test_yearly_neuro.py vp_poc_screener.py tools/neuro_model/nx_feat.py
+          python3 tools/yearly/yearly_rbx.py --self-test
+      - name: Prepare complete public Binance archives
+        if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout -b lab-store "https://github.com/$GITHUB_REPOSITORY.git" "$LABSTORE"
+          python3 tools/yearly/prepare_secondary.py --patterns --needs "$NEEDS_DATA" | sed 's|^|/|' > "$RUNNER_TEMP/secondary-patterns"
+          git -C "$LABSTORE" sparse-checkout set --no-cone --stdin < "$RUNNER_TEMP/secondary-patterns"
+          git -C "$LABSTORE" checkout lab-store
+          python3 tools/yearly/prepare_secondary.py --labstore "$LABSTORE" --out "$DATA_ROOT" --cut-at "$CUT_AT" --needs "$NEEDS_DATA"
+      - name: Train candidate or audit fixed rules (no deploy)
+        if: ${{ github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module }}
+        run: |
+          case "$MODULE" in
+            zones)
+              python3 tools/yearly/yearly_zones.py --repo "$GITHUB_WORKSPACE" --data "$DATA_ROOT/data" --cut-at "$CUT_AT" --out "$OUT"
+              ;;
+            neuro)
+              python3 tools/yearly/yearly_neuro.py --repo "$GITHUB_WORKSPACE" --data "$DATA_ROOT/data" --cut-at "$RBX_CUT" --out "$OUT"
+              ;;
+            cascade)
+              python3 tools/yearly/yearly_cas.py --repo "$GITHUB_WORKSPACE" --data "$DATA_ROOT/data" --cut-at "$CUT_AT" --out "$OUT"
+              ;;
+            rbx)
+              python3 tools/yearly/yearly_rbx.py --repo "$GITHUB_WORKSPACE" --labstore "$DATA_ROOT" --cut-at "$RBX_CUT" --out "$OUT"
+              ;;
+          esac
+      - name: Preserve report and candidate
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module) }}
+        run: |
+          mkdir -p "$OUT"
+          if [ -e "$DATA_ROOT/data-manifest.json" ]; then cp "$DATA_ROOT/data-manifest.json" "$OUT/"; fi
+          if [ ! -e "$OUT/data-manifest.json" ]; then printf '{"status":"blocked","reason":"data preparation did not finish"}\n' > "$OUT/data-manifest.json"; fi
+          {
+            echo "## $MODULE: annual candidate / audit"
+            echo "Cutoff (exclusive UTC): ${CUT_AT:-unknown}"
+            echo "No deployed model or trading rules were changed. Check the report and the portfolio comparison before approval."
+            echo "Artifact files:"
+            echo '~~~'
+            ls -lh "$OUT"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.module == 'all' || inputs.module == matrix.module) }}
+        with:
+          name: secondary-${{ matrix.module }}
+          path: ${{ env.OUT }}/
+          if-no-files-found: error
+          retention-days: 30
