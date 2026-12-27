@@ -9,7 +9,7 @@ from threading import Lock
 src = Path(sys.argv[1]).read_text(encoding='utf-8')
 tree = ast.parse(src)
 names = {'_cas_closed','_cas_trade_candles','_cas_close_confirmed','cas_coin_event',
-         'cas_scan_once','cas_open','cas_settle','cas_part_tick','_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_scan_work','_scan_merge','_scan_bar_fresh'}
+         '_cas_settle_binance','_confirmed_model_exit','_model_entry_facts','_model_real_data_warning','_bno_match_trade','cas_scan_once','cas_open','cas_settle','cas_part_tick','_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_scan_work','_scan_merge','_scan_bar_fresh'}
 nodes = [x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name in names]
 assert len(nodes) == len(names)
 log, saved, calls = [], [], []
@@ -19,7 +19,7 @@ g = dict(_CAS=state, _cas_lock=Lock(), CAS_MODEL_VER=2, CAS_RISK_DEFAULT=.5, PRX
          mod_live_prices=lambda mode: {'A_USDT': 115}, trade_exchange=lambda mode,t:t.get('ex','gate'),
          cas_save=lambda: saved.append(True) or True,bno_trade_pending=lambda *a:False,bno_has_trade=lambda *a:False, bn_routed=lambda mode: mode=='cas',
          log_error=lambda s: log.append(s), notify_trade_result=lambda *a,**k: calls.append(('notify',a)),
-         time=__import__('time'))
+         math=__import__('math'), _bno_lock=Lock(), _BNO={'loaded':True,'pos':{}}, time=__import__('time'))
 exec(compile(ast.Module(body=nodes,type_ignores=[]),'<test>','exec'),g)
 
 # Strict data fallback: Binance unavailable must never call Gate.
@@ -46,17 +46,24 @@ assert calls[-1][2]['risk_pct_override']==.5
 assert not g['cas_open'](m,c,36000,100)  # id duplicate can't call executor
 assert len([k for k in calls if k[0]=='open'])==1
 
-# Venue-specific settlement. Binance stop candle; failed close remains OPEN,
-# subsequent confirmed close records loss. No Gate candles used.
+# Confirmed Binance fill has a fill time and actual exchange levels. The first
+# hour's wick might predate the fill; its CLOSE can justify fallback. No Gate.
+def ledger(t, when=36060):
+    t.update(entry_real=100,entry_order_id='1',entry_real_t=when)
+    t.setdefault('id','legacy_test')
+    g['_BNO']['pos']={t['symbol']:dict(trade_id=t['id'],mode='cas',side=1,
+         entry_px_verified=True,entry_time_verified=True,entry_id='1',entry_t=when,entry=100,
+         bsym='AUSDT',scl=1,sl_px=90,tp_px=125)}
+ledger(t)
 g['get_candles_range']=fail_gate
-g['mod_candles']=lambda *a: [{'time':36000,'open':100,'high':102,'low':89,'close':91}]
+g['mod_candles']=lambda *a: [{'time':36000,'open':100,'high':102,'low':89,'close':89}]
 g['close_position_for_mode']=lambda *a,**k: calls.append(('close_error',a,k)) or {'ok':False}
 g['cas_settle'](39600)
 assert t['status']=='OPEN' and t.get('close_pending')
 assert [x for x in calls if x[0]=='close_error'][-1][1][:3]==('cas','A_USDT','LONG') and [x for x in calls if x[0]=='close_error'][-1][2]['trade'] is t
 g['close_position_for_mode']=lambda *a,**k: {'ok':True}
 g['cas_settle'](39600)
-assert t['status']=='CLOSED' and t['result']=='LOSS' and 'close_pending' not in t
+assert t['status']=='CLOSED' and t['result']=='LEVEL_EXIT' and t['r'] is None and 'close_pending' not in t
 
 # Legacy gate records remain on Gate; virtual records do not cause close.
 g['get_candles_range']=lambda *a: [{'time':72000,'open':100,'high':126,'low':99,'close':125}]
@@ -73,7 +80,7 @@ assert legacy['status']=='CLOSED' and legacy['result']=='WIN'
 # advance state; no Gate prices queried for exclusively Binance records.
 g['get_tickers']=fail_gate
 t = {'symbol':'A_USDT','status':'OPEN','real':True,'ex':'binance','direction':'LONG','side':1,
-     'px':100,'risk_px':10,'risk':10,'part_r':.7,'part_f':1/3,'part_done':False}
+     'px':100,'sl':90,'entry_real':100,'entry_order_id':'1','risk_px':10,'risk':10,'part_r':.7,'part_f':1/3,'part_done':False}
 state['trades']=[t]
 g['part_take_on_exchange']=lambda *a,**k: {'ok':False,'note':'not confirmed'}
 g['cas_part_tick'](); assert not t['part_done']
@@ -87,12 +94,12 @@ g['cas_part_tick'](); assert not t['part_done']
 # exit; only record closure with confirmation.
 t={'symbol':'A_USDT','status':'OPEN','real':True,'ex':'binance','direction':'LONG','side':1,
    'hour':36000,'until':43200,'entry':100,'sl':90,'tp':125,'risk':10,'hold':2}
-state['trades']=[t]
+state['trades']=[t]; ledger(t)
 g['mod_candles']=lambda *a: []
 g['close_position_for_mode']=lambda *a,**k: {'ok':False}
 g['cas_settle'](43200); assert t['status']=='OPEN' and t.get('close_pending')
 g['close_position_for_mode']=lambda *a,**k: {'ok':True}
-g['cas_settle'](43200); assert t['status']=='CLOSED' and t['result']=='NO_DATA'
+g['cas_settle'](43200); assert t['status']=='CLOSED' and t['result']=='TIME_EXIT' and t['r'] is None
 
 # CAS scanner uses strict Binance reference and traded universe, no live order
 # without price. Model score selection and original per-side cap preserved.

@@ -84,12 +84,18 @@ with sync_playwright() as pw:
    check(evaljs("vpChartColor('#3ddc97')") == ('#1c7f52' if theme=='light' else '#3ddc97'),'positive semantic color')
    # switch theme while graph is open -- expect different rendered pixels, no re-fetch
    other='dark' if theme=='light' else 'light'
-   evaljs(f"setTheme('{other}')");page.wait_for_timeout(80)
+   evaljs(f"setTheme('{other}')")
+   # The redraw is scheduled by requestAnimationFrame. Check its actual
+   # pixels, not a fixed 80ms under parallel CI load.
+   page.wait_for_function("(before)=>document.getElementById('vgiChartCanvas').toDataURL()!==before",arg=data_url,timeout=2000)
    check(evaljs("document.getElementById('vgiChartCanvas').toDataURL()") != data_url,'repaint on theme change')
    # repeated switch restores exact pixels for cascade: no double cropping/re-warming
    evaljs("btDraw(window._testBars,{mod:'cas',s:'BTC_USDT',c:'1h',d:1,t:window._testBars[35].time,e:101,sl:99,tp:105})")
    before=evaljs("document.getElementById('vgiChartCanvas').toDataURL()")
-   evaljs(f"setTheme('{theme}')");page.wait_for_timeout(60);evaljs(f"setTheme('{other}')");page.wait_for_timeout(80)
+   evaljs(f"setTheme('{theme}')")
+   page.wait_for_function("(old)=>document.getElementById('vgiChartCanvas').toDataURL()!==old",arg=before,timeout=2000)
+   evaljs(f"setTheme('{other}')")
+   page.wait_for_function("(old)=>document.getElementById('vgiChartCanvas').toDataURL()===old",arg=before,timeout=2000)
    check(evaljs("document.getElementById('vgiChartCanvas').toDataURL()")==before,'cascade redraw idempotent')
    evaljs("document.getElementById('vgiModal').classList.remove('open')")
    evaljs(f"setTheme('{theme}')");page.wait_for_timeout(60)

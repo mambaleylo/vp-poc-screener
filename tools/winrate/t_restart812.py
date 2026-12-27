@@ -167,7 +167,8 @@ class RestartTests(unittest.TestCase):
                       _zones_outbox=[], _outbox_dest=lambda *a: None, TELEGRAM_BOT_TOKEN=None,
                       TELEGRAM_CHAT_ID=None, AUTOTRADE_ENABLED_NEURO=False,
                       AUTOTRADE_ENABLED_SNR=False, AUTOTRADE_ENABLED_PRV=False,
-                      AUTOTRADE_ENABLED_ZONES=False, AUTOTRADE_DRY_RUN=True)
+                      AUTOTRADE_ENABLED_ZONES=False, AUTOTRADE_DRY_RUN=True,
+                      _entry_mode_status=lambda **kw: ({},{},{}), trade_guard_status=lambda: {"status":"unknown"})
         self.assertIn("Сторож зависаний: Binance", self.g["bot_status_text"]())
     def test_watchdog_caller_preserves_loop(self):
         calls = []

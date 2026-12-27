@@ -2,7 +2,7 @@
 подхваты после перезапусков"). Each of ⚡ / EMA / P/R / SMC / HTF / Классика / Binance's records / the settings:
 (A) a save before the load writes nothing (was: the empty state over the real file);
 (B) a broken file -> the .bak is read, the broken one kept aside, told in Telegram (was: "no trades" silently, then written over);
-    both broken -> an empty start (BNO only: preserve originals and block new entries), told, the broken files kept;
+    both broken -> an empty start (BNO/DLM: preserve originals and block new entries), told, the broken files kept;
 (C) saves from 6 threads at once: no error, the file whole at every read (was: thousands of "No such file", a broken file);
 (D) a save -> load round trip; the previous state stays as .bak; no stray .tmp;
 (E) a stop: no new exchange operation, the one in flight ends first; then every module of the bundle is saved;
@@ -27,7 +27,7 @@ MODS = [("⚡", "DLM_STATE_FILE", V._DLM, V.dlm_load, V.dlm_save, "trades"), ("E
         ("HTF", "HTF_STATE_FILE", V._HTF, V.htf_load, V.htf_save, "trades"), ("Классика", "CFL_STATE_FILE", V._CFL, V.cfl_load, V.cfl_save, "trades"),
         ("Binance-записи", "BNO_FILE", V._BNO, V.bno_load, V.bno_save, "pos")]
 def good(key, n=50):
-    return {key: ([{"id": i, "status": "OPEN", "symbol": "X_USDT", "t_in": 1, "hour": 1, "real": {"id": "1"}} for i in range(n)] if key == "trades"
+    return {**({"orders":[]} if key=="trades" else {}),key: ([{"id": i, "status": "OPEN", "symbol": "X_USDT", "t_in": 1, "hour": 1, "real": {"id": "1"}} for i in range(n)] if key == "trades"
                   else {f"C{i}_USDT": {"mode": "prv", "bsym": f"C{i}USDT"} for i in range(n)})}
 def n_in(fn, key):
     try: return len(json.load(open(fn)).get(key) or [])
@@ -50,7 +50,11 @@ for nm, fa, st, ld, sv, key in MODS:
     # both broken -> an empty start, told, nothing silently
     for x in (fn, fn + ".bak"): open(x, "w").write('{"tra')
     told.clear(); st[key] = empty(key); ld()
-    if fa == "BNO_FILE":  # unknown ownership is not an empty account
+    if fa == "DLM_STATE_FILE":
+        b2 = (not st.get("loaded") and st.get("load_error") and sv() is False
+              and open(fn).read() == '{"tra' and open(fn + ".bak").read() == '{"tra')
+        json.dump(good(key, 50), open(fn, "w")); ld()
+    elif fa == "BNO_FILE":  # unknown ownership is not an empty account
         b2 = (len(st[key]) == 0 and len(told) == 1 and "запасной копии нет" in told[0]
               and not st.get("loaded") and sv() is False and open(fn).read() == '{"tra'
               and open(fn + ".bak").read() == '{"tra')
@@ -80,7 +84,7 @@ for nm, fa, st, ld, sv, key in MODS:
 chk("(A) запись до загрузки ничего не пишет — все 7 файлов", a_ok)
 chk("(D) запись → чтение, прежнее состояние в .bak, лишних .tmp нет", d_ok)
 chk("(B) испорченный файл: взята копия .bak, испорченный отложен, сказано в Telegram", b_ok)
-chk("(B) испорчены оба: BNO заморожен, остальные пустой старт, сказано, файлы сохранены", b2_ok)
+chk("(B) испорчены оба: BNO/Лимитки заморожены, остальные пустой старт, файлы сохранены", b2_ok)
 chk("(C) 6 потоков пишут сразу: ни одной ошибки, файл цел при каждом чтении", c_ok)
 # an older snapshot never lands over a newer one: the snapshot and the write are one step per file
 V._EMX["loaded"] = True; V._EMX["trades"] = [{"id": 1, "status": "OPEN", "symbol": "X_USDT", "t_in": 1}]

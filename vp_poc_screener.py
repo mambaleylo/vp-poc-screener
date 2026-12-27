@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.818"
+APP_VERSION = "0.99.819"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -27190,7 +27190,8 @@ def notify_trade_result(module, symbol, direction, entry, exit_price, result, r=
         nums = " · ".join(x for x in (f"{r:+.2f}R" if r is not None else "",
                                       f"{pct:+.2f}% движения" if pct is not None else "") if x)
         tg_outbox_push(f"{head} · {_TRADE_MOD_NAMES.get(module, module)} · {str(symbol).replace('_USDT', '')} {direction}\n"
-                       f"вход {entry:.6g} → выход {exit_price:.6g}" + (f" · {nums}" if nums else "") + "\n"
+                       + ((f"вход {entry:.6g}" if entry is not None else "вход не подтверждён") + " → " +
+                        (f"выход {exit_price:.6g}" if exit_price is not None else "цена выхода не подтверждена")) + (f" · {nums}" if nums else "") + "\n"
                        + ("💰 реальная сделка на бирже" if real else "🧪 виртуальная (без биржи)") + (f"\n{note}" if note else ""))
     except Exception as e:
         log_error(f"notify_trade_result {module} {symbol}: {e}")
@@ -27679,8 +27680,11 @@ def _zm_bn_own_position(tr, positions):
     p = matching[0]
     if len(rows) != 1 or filled <= 0 or abs(p["amt"]) > filled + 1e-9:
         return None, True
-    if r.get("avg_px") and p.get("entry") and abs(float(p["entry"])-float(r["avg_px"])) > max(2*float(r.get("tick") or 0), abs(float(r["avg_px"]))*1e-6):
-        return None,True
+    if r.get("avg_px"):
+        observed=float(p.get("entry") or 0); expected=float(r["avg_px"])
+        if not (0<observed<float("inf") and 0<expected<float("inf") and
+                abs(observed-expected)<=max(2*float(r.get("tick") or 0),abs(expected)*1e-6)):
+            return None,True  # missing/invalid entry price cannot establish ownership
     return p, False
 
 def _zm_bn_cleanup(tr):
@@ -30358,24 +30362,51 @@ def restart_note_on_start():
 
 
 def bot_status_text():
-    up = int(time.time() - _PROC_START)
+    up=max(0,int(time.time()-_PROC_START))
     with _zones_lock:
-        zs = [z for z in ZONES["zones"] if z.get("status") in ("watch", "in_trade")]
-    pub = [z for z in zs if not z.get("own") and not z.get("oc")]
-    tr = [z for z in zs if z.get("status") == "in_trade"]
-    target = _outbox_dest(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)
+        zs=[z for z in ZONES["zones"] if z.get("status") in ("watch","in_trade")]
+        groups={"обычные":0,"свой поиск":0,"сильные":0,"другие":0}
+        for z in zs:
+            key="сильные" if z.get("zm") else "свой поиск" if z.get("own") else "другие" if z.get("oc") else "обычные"
+            groups[key]+=1
+        tr=sum(z.get("status")=="in_trade" for z in zs)
+    target=_outbox_dest(TELEGRAM_BOT_TOKEN,TELEGRAM_CHAT_ID)
     with _zones_outbox_lock:
-        queued = sum(row.get("target")==target for row in _zones_outbox) if target else 0
-        held = len(_zones_outbox)-queued
-    on = lambda b: "вкл" if b else "выкл"
-    return (f"🤖 v{APP_VERSION} · работает {up // 86400} д {up % 86400 // 3600} ч {up % 3600 // 60} мин\n"
-            f"Зоны: слежу {len(pub)}, наш поиск {len(zs) - len(pub)}, в сделке {len(tr)}\n"
-            f"Автоторговля: Neuro {on(AUTOTRADE_ENABLED_NEURO)} · S/R {on(AUTOTRADE_ENABLED_SNR)} · "
-            f"P/R {on(AUTOTRADE_ENABLED_PRV)} · Зоны {on(AUTOTRADE_ENABLED_ZONES)}"
-            f"{' · бумажная (dry-run)' if AUTOTRADE_DRY_RUN else ''}"
-            + "\n" + restart_history_status_text()
-            + (f"\nв очереди на отправку: {queued}" if queued else "")
-            + (f"\nудержано сообщений для другой/непроверенной настройки Telegram: {held}" if held else ""))
+        queued=sum(row.get("target")==target for row in _zones_outbox) if target else 0
+        held=len(_zones_outbox)-queued
+    configured,ready,reasons=_entry_mode_status(details=True)
+    names={"neuro":"Neuro","snr":"S/R","prv":"P/R","zones":"Зоны Telegram","zones_approach":"Движение к зоне",
+           "zones_own":"Свои зоны","emw":"EMA","cas":"Каскад","rbx":"📈 Пробой","smc":"SMC","htf":"HTF",
+           "cfl":"Классика","dlm":"⚡ Лимитки","zones_zm":"Сильные зоны","hdg":"Хедж"}
+    real=[names[m] for m in configured if ready[m]]
+    blocked=[f"{names[m]} ({reasons[m]})" for m in configured if configured[m] and not ready[m]]
+    off=[names[m] for m in configured if not configured[m]]
+    lines=[f"🤖 v{APP_VERSION} · работает {up//86400} д {up%86400//3600} ч {up%3600//60} мин",
+           "Зоны в учёте бота: "+ " · ".join(f"{k} {v}" for k,v in groups.items() if v or k!="другие"),
+           f"В сделке по учёту зон: {tr} (виртуальные + реальные; не число позиций биржи)."]
+    if AUTOTRADE_DRY_RUN:
+        lines.append("🧪 Dry-run: новые реальные ордера запрещены.")
+        if blocked:lines.append("Авто включено: "+", ".join(names[m] for m in configured if configured[m]))
+    else:
+        lines.append("Новые входы локально разрешены: "+(", ".join(real) or "нет"))
+        if blocked:lines.append("⚠️ Включены, но заблокированы: "+", ".join(blocked))
+    if off:lines.append("Авто выкл: "+", ".join(off))
+    lines.append("🚀 Пробой 4ч — виртуально.")
+    if configured.get("zones_zm") and not ZM_ENABLED:lines.append("Сильные зоны: поиск выключен; оставшиеся зоны могут отработать.")
+    if configured.get("zones_own") and not ZONES_OWN_SCAN:lines.append("Свои зоны: поиск выключен; оставшиеся зоны могут отработать.")
+    g=trade_guard_status()
+    state=g.get("status")
+    if state=="warning":
+        lines.append(f"⚠️ Защита Binance: подтверждено без полного стопа {g.get('missing',0)}.")
+    elif state=="checking":lines.append("Защита Binance: перепроверяется.")
+    elif state=="ok":lines.append(f"Защита Binance: проверено связанных позиций {g.get('checked',0)}; без связи с ботом {g.get('untracked',0)}.")
+    elif state=="disabled":lines.append("Защита Binance: сторож выключен.")
+    else:lines.append("Защита Binance: актуальное состояние неизвестно.")
+    lines.append("Фактические позиции и лимитки — /orders.")
+    lines.append(restart_history_status_text())
+    if queued:lines.append(f"в очереди на отправку: {queued}")
+    if held:lines.append(f"удержано сообщений для другой/непроверенной настройки Telegram: {held}")
+    return "\n".join(lines)
 
 
 def bot_ping_text(msg_t=None):
@@ -34320,7 +34351,7 @@ def _model_entry_facts(rec,t,now):
         return False
 
 
-def _confirmed_model_exit(mode, t, now, sec, hold, soft=0.0):
+def _confirmed_model_exit(mode, t, now, sec, hold, soft=0.0, ready=None):
     """Confirmed Binance fills use the exchange lifecycle, not the hypothetical walk.
     Return a terminal record only after an owned strategy exit is due, or
     repeated independent absent reads after BNO has released the ownership.
@@ -34378,6 +34409,8 @@ def _confirmed_model_exit(mode, t, now, sec, hold, soft=0.0):
                 px=rec.get(key+"_px")
                 if px and scale>0:
                     t[key]=float(px)/scale
+        if ready is not None:
+            ready.update(rec=rec, fill_t=ft, entry=e, bar=bar, end=end)
         outcome=None
         if soft and math.isfinite(soft) and soft > 0 and now >= bar + sec:
             tf = "1h" if sec == 3600 else "4h"
@@ -36900,6 +36933,56 @@ def cas_open(m, c, t_hour, live_px=None):
     return True
 
 
+def _cas_settle_binance(t, now):
+    """A real position is never closed by the paper walk. Keep the candle fallback,
+    but a wick is usable only when the whole bar follows the fill / stop change."""
+    before=dict(t)
+    # Preserve the original strategy stop before the exchange tracker can mirror
+    # a subsequent confirmed move to break-even into t["sl"].
+    t.setdefault("initial_sl", t["sl"])
+    ready={}
+    result=_confirmed_model_exit("cas", t, now, 3600, t["hold"], ready=ready)
+    if result is None and ready:
+        rec=ready["rec"]; s=t["side"]; start=ready["bar"]; ft=ready["fill_t"]
+        if rec.get("sl_px") and rec.get("tp_px") and now >= start+3600:
+            scale=float(rec["scl"]); stop=float(rec["sl_px"])/scale; target=float(rec["tp_px"])/scale
+            # If the stop moved, never compare a bar before that change to the
+            # new level. Old records without a timestamp start at first sight.
+            switched=ft
+            if s*(stop-float(t["initial_sl"]))>max(1e-12,abs(stop)*1e-10):
+                switched=max(ft, t.get("part_done_t") or t.setdefault("be_seen_t",int(now)))
+            bars=_cas_trade_candles(dict(t,hour=start),now) or []
+            due=start
+            for c in bars:
+                ts=c["time"]; end=ts+3600
+                if ts<start:continue
+                if ts!=due or end>min(now,ready["end"]) or c.get("forming"):break
+                due=end
+                # Binance updateTime is rounded down to seconds in the ledger.
+                # For the containing hour only its CLOSE is known to be post-fill.
+                def hit(level, active, down):
+                    if end<=active:return False
+                    val=c["close"] if ts<=active else c["low" if down else "high"]
+                    return val<=level if down else val>=level
+                if hit(stop,switched,s>0) or hit(target,ft,s<0):
+                    result={"status":"CLOSED","result":"LEVEL_EXIT","r":None,"exit":None,
+                            "t_out":int(end),"r_basis":"actual_entry_strategy_exit"}
+                    break
+    if result:
+        if result["r_basis"]!="exchange_confirmed_absence" and not _cas_close_confirmed(t,result["result"]):
+            return True
+        with _cas_lock:
+            t.update(result)
+            t.pop("close_pending",None)
+        notify_trade_result("cas",t["symbol"],t["direction"],t.get("entry_real"),None,
+                            {"LEVEL_EXIT":"Выход по уровню","EXCHANGE_EXIT":"Выход на бирже"}.get(t["result"],t["result"]),
+                            None,real=True,note="Каскад 1ч · закрытие подтверждено; фактический PnL не проверен")
+    elif ready and not ready["rec"].get("close_requested"):
+        # Pre-upgrade pending paper outcomes are not evidence for a real close.
+        t.pop("close_pending",None)
+    return t!=before
+
+
 def cas_settle(now=None):
     """the open trades on closed 1h candles exactly as the research labels: entry at the signal's next bar open, the
     swing stop first (a gap through it fills at the open), then the take 2R of that entry's risk, out at the close of
@@ -36911,6 +36994,9 @@ def cas_settle(now=None):
     for t in opn:
         try:
             if not _strategy_entry_ready("cas", t, cas_save):
+                continue
+            if t.get("real") and trade_exchange("cas",t)=="binance":
+                changed=_cas_settle_binance(t,now) or changed
                 continue
             try:
                 cs = [c for c in _cas_trade_candles(t, now)
@@ -37010,6 +37096,14 @@ def cas_part_tick():
     for t in todo:
         p = (bn_px if trade_exchange("cas", t) == "binance" else gate_px).get(t["symbol"])
         s, e0, lvl = t["side"], t["px"], float(t["part_r"]) * float(t.get("risk_px") or t["risk"])
+        if trade_exchange("cas",t)=="binance":
+            # A partial uses the actual fill and original stop, not the quote
+            # observed before MARKET. Unknown/partial ownership is retried.
+            if bno_trade_pending("cas",t) or not t.get("entry_order_id") or not t.get("entry_real"):
+                continue
+            e0=float(t["entry_real"])
+            lvl=float(t["part_r"])*s*(e0-float(t.get("initial_sl") or t["sl"]))
+            if not math.isfinite(lvl) or lvl<=0:continue
         if not p or not ((p >= e0 + s * lvl) if s > 0 else (p <= e0 + s * lvl)):
             continue
         try:
@@ -37023,6 +37117,7 @@ def cas_part_tick():
                 continue
             with _cas_lock:
                 t["part_done"] = True
+                t["part_done_t"] = int(time.time())
             log_error(f"cascade partial {t['symbol']}: {note} (at ~{p})")
             if TELEGRAM_ALERTS_CAS:
                 send_telegram(f"🌊 {t['symbol'].replace('_USDT', '')}: +{t['part_r']:g}R — {round(t['part_f'] * 100)}% закрыто, стоп в безубытке ({e0:.6g})", category="cas")
@@ -37051,7 +37146,7 @@ def cas_loop():
             for t in opn:
                 if t.get("entry_pending"):
                     _strategy_entry_ready("cas", t, cas_save)
-            retry = any(t.get("close_pending") for t in opn)
+            retry = any(t.get("close_pending") or t.get("model_absent_t") for t in opn)
             if (h != last_hour and now - h >= 40) or retry:
                 cas_settle(now)
             if h!=last_hour and now-h>=40:
@@ -37077,6 +37172,7 @@ def cas_stats():
         scan, err, last = _CAS.get("scan"), _CAS.get("err"), list(_CAS.get("last") or [])
     fin = [t for t in trades if t["status"] == "CLOSED" and t.get("r") is not None]
     rs = [t["r"] for t in fin]
+    missing_n,missing_rows=_model_closed_unverified(trades)
     t0 = min((t["hour"] for t in trades), default=None)
     weeks = max(1.0, (time.time() - t0) / (7 * 86400)) if t0 else None
     return {"on": CAS_ENABLED, "auto": AUTOTRADE_ENABLED_CAS, "tg": TELEGRAM_ALERTS_CAS,
@@ -37084,6 +37180,7 @@ def cas_stats():
             "model": {k: m.get(k) for k in ("ver", "q", "thr", "trained_to", "rule", "research", "side_cap", "emas")} if m else None,
             "err": err, "scan": scan, "near": last,
             "open": [t for t in trades if t["status"] == "OPEN"][-30:],
+            "closed_unverified":missing_n,"closed_unverified_last":missing_rows,
             "n": len(rs), "avg": round(sum(rs) / len(rs), 3) if rs else None, "wr": round(100 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
             "sum": round(sum(rs), 2) if rs else None, "per_week": round(len(fin) / weeks, 1) if weeks else None,
             "live_check": live_vs_bt("cas", [t["r"] for t in fin if t.get("rv") == CAS_MODEL_VER]),
@@ -40260,9 +40357,53 @@ def dlm_model():
     return m
 
 
+def _state_read_strict(path,label,valid):
+    """An absent file is a first start; invalid primary/backup is not.
+    Preserve unreadable originals until a validated recovery exists."""
+    bad=[]
+    with _state_lock(path):
+        for fn in (path,path+".bak"):
+            try:
+                with open(fn) as f:
+                    d=json.load(f)
+                if not valid(d):
+                    raise ValueError("invalid state structure")
+            except FileNotFoundError:
+                continue
+            except Exception:
+                bad.append(fn)
+                continue
+            if bad:
+                # If quarantine itself fails, don't promote a damaged
+                # predecessor over the only validated backup on save.
+                for broken in bad:
+                    os.replace(broken,f"{broken}.bad-{time.time_ns()}")
+                try:
+                    _state_note(f"⚠️ {label}: состояние восстановлено из резервной копии. Повреждённый файл сохранён.")
+                except Exception:
+                    pass
+            return d
+    if bad:
+        raise ValueError(f"{label}: обе доступные копии состояния не читаются")
+    return None
+
+
+def _dlm_state_valid(d):
+    if not isinstance(d,dict):
+        return False
+    for key in ("orders","trades"):
+        rows=d.get(key)
+        if not isinstance(rows,list) or any(not isinstance(t,dict) or t.get("id") is None
+                or not isinstance(t.get("symbol"),str) or not isinstance(t.get("status"),str)
+                or (t.get("real") is not None and t.get("real") is not False and not isinstance(t["real"],dict)) for t in rows):
+            return False
+    return all(d.get(k) is None or isinstance(d[k],typ)
+               for k,typ in (("scan",dict),("boost",dict),("scan_coverage",dict),("rescan",list)))
+
+
 def dlm_load():
     try:
-        d = state_read(DLM_STATE_FILE, "⚡ Лимитки")   # v0.99.791
+        d = _state_read_strict(DLM_STATE_FILE,"⚡ Лимитки",_dlm_state_valid)
         if d is not None:
             with _dlm_lock:
                 for k in ("orders", "trades", "scan", "bar_done", "boost", "scan_coverage", "rescan"):   # v0.99.795 — boost: the «разгон» tally
@@ -40277,12 +40418,24 @@ def dlm_load():
                         o.pop("cu_chk", None)
                         o.pop("cu_retry_t", None)
     except Exception as e:
-        log_error(f"dlm state load: {e}")
+        detail="⚡ Лимитки: состояние и резервная копия недоступны. Новые сигналы и входы Binance остановлены до восстановления. Сопровождение ⚡ недоступно; биржевые защитные ордера не отменялись. Проверь позиции и стопы на бирже."
+        with _dlm_lock:
+            first=_DLM.get("load_error")!=detail
+            _DLM.update(loaded=False,load_error=detail,err=detail)
+        if first:
+            _state_note(detail)
+            log_error(f"dlm state load: {type(e).__name__}: {e}")
+        return False
     # The independent boost tally may remember an auto-stop even if settings
     # were restored from an older snapshot. Loading never resets that marker.
     if DLM_BOOST and _boost_blocked():
         globals()["DLM_BOOST"] = False
-    _DLM["loaded"] = True
+    with _dlm_lock:
+        prior_error=_DLM.pop("load_error",None)
+        if prior_error and _DLM.get("err")==prior_error:
+            _DLM["err"]=None
+        _DLM["loaded"]=True
+    return True
 
 
 @state_saver("DLM_STATE_FILE")
@@ -41774,6 +41927,8 @@ def _bno_reserved(bsym):
 
 def _bno_dlm_reserved(bsym,sym):
     with _dlm_lock:
+        if _DLM.get("load_error"):
+            return True  # unknown ⚡ ownership: no new Binance entries
         for o in _DLM["orders"]:
             r=o.get("real") or {}
             if o.get("status")=="OPEN" and ((r.get("ex")=="binance" and r.get("bsym")==bsym and r.get("id"))
@@ -41834,9 +41989,11 @@ def _bno_owned(rec, positions):
     if len(rows)!=1 or len(matching)!=1 or abs(matching[0]["amt"])>float(rec.get("qty") or 0)+1e-9:
         return None,True
     p=matching[0]
-    if rec.get("entry_px_verified") and p.get("entry") and rec.get("entry"):
-        if abs(float(p["entry"])-float(rec["entry"]))>max(2*float(rec.get("tick") or 0),abs(float(rec["entry"]))*1e-6):
-            return None,True
+    if rec.get("entry_px_verified"):
+        observed=float(p.get("entry") or 0); expected=float(rec.get("entry") or 0)
+        if not (0<observed<float("inf") and 0<expected<float("inf") and
+                abs(observed-expected)<=max(2*float(rec.get("tick") or 0),abs(expected)*1e-6)):
+            return None,True  # unresolved snapshot: preserve the record and its protection
     return p,False
 
 
@@ -43609,6 +43766,8 @@ def bn_pos_owner(bsym, s, entry_px=None):
 
 def dlm_adopt_off():
     """v0.99.710 — why the take-over from Binance does not run (None — it runs)"""
+    if _DLM.get("load_error"):
+        return _DLM["load_error"]
     if not DLM_ENABLED:
         return "модуль ⚡ выключен"
     if not DLM_BINANCE:
@@ -43636,7 +43795,7 @@ def dlm_bn_adopt(now=None):
         now — managed again); with a stop + take trigger -> P/R / SMC / EMA's record (the module by the take / stop
         distance: P/R 0.75, SMC 1.5, EMA 2), its trigger cleaned up after the exchange closes it; with no stop -> told only.
     Runs at the start and every DLM_ADOPT_SEC. -> the lines of what was taken over"""
-    if _BNO.get("load_error") or ZONES.get("load_error"):
+    if _DLM.get("load_error") or _BNO.get("load_error") or ZONES.get("load_error"):
         return []   # cannot safely assign an unknown existing managed position to another module
     now = now or time.time()
     opn = bnf_req("GET", "/fapi/v1/openOrders") or []
@@ -43972,7 +44131,7 @@ def dlm_real_tick():
     (the stop / take on the exchange, the time exit, the result)"""
     # The global dry-run promises no real exchange writes. Keep existing
     # protection intact, leave records available for reconciliation on resume.
-    if AUTOTRADE_DRY_RUN:
+    if _DLM.get("load_error") or AUTOTRADE_DRY_RUN:
         return
     now = time.time()
     if BINANCE_API_KEY and BINANCE_API_SECRET:
@@ -44182,6 +44341,8 @@ def dlm_catch_up(now=None):
     alive (4 bars) were not made again. At the start: the scans of each stream's last alive_bars closed bars (the oldest
     first; the same closed bars -> the same orders as the old run; ids already there are skipped); a waiting order the
     price went far through meanwhile is skipped by _dlm_arm as before"""
+    if _DLM.get("load_error"):
+        return
     now = now or time.time()
     jobs = [(st, _dlm_grid(now, int(st["bar_sec"]), _dlm_off(st)) - (k - 1) * int(st["bar_sec"]))
             for st in _dlm_streams(dlm_model()) for k in range(int(st.get("alive_bars", 4)), 0, -1)]
@@ -44209,13 +44370,14 @@ def dlm_catch_up(now=None):
 
 def dlm_loop():
     time.sleep(110)
-    if not _DLM.get("loaded"):
+    if not _DLM.get("loaded") and not _DLM.get("load_error"):
         dlm_load()
-    try:
-        dlm_model()
-    except Exception as e:
-        log_error(f"dlm_loop model: {e}")
-    if DLM_ENABLED:
+    if _DLM.get("loaded"):
+        try:
+            dlm_model()
+        except Exception as e:
+            log_error(f"dlm_loop model: {e}")
+    if _DLM.get("loaded") and DLM_ENABLED:
         if AUTOTRADE_ENABLED_DLM:   # v0.99.711 — the exchange first (the take-over, the trades' exits), then the long catch-up
             try:
                 with live_http():
@@ -44234,6 +44396,9 @@ def dlm_loop():
         threading.Thread(target=_cu, daemon=True, name="dlm_catchup").start()
     while True:
         heartbeat("dlm_loop")
+        if not _DLM.get("loaded"):
+            time.sleep(DLM_POLL_SEC)
+            continue  # unknown history: no scanning, takeover or exchange writes
         try:
             if DLM_ENABLED:
                 now = time.time()
@@ -44275,7 +44440,7 @@ def dlm_stats():
     with _dlm_lock:
         trades = list(_DLM["trades"])
         orders = [o for o in _DLM["orders"] if o["status"] == "OPEN"]
-        scan, err = _DLM.get("scan"), _DLM.get("err")
+        scan, err = _DLM.get("scan"), _DLM.get("load_error") or _DLM.get("err")
     with _dlm_lock:
         _ord = {o["id"]: o for o in _DLM["orders"]}   # v0.99.702 — a virtual trade's order (its skip reason)
     done = [t for t in trades if t["status"] == "CLOSED" and t.get("r") is not None]
@@ -44315,6 +44480,8 @@ def dlm_stats():
 @app.route("/api/dlm/adopt", methods=["POST"])
 def api_dlm_adopt():
     """v0.99.710 — "🔁 подхватить с Binance сейчас": the take-over now (its reason when it cannot run)"""
+    if _DLM.get("load_error"):
+        return jsonify({"ok":False,"err":_DLM["load_error"]})
     off = dlm_adopt_off()
     if off and not (DLM_BINANCE and BINANCE_API_KEY and not AUTOTRADE_DRY_RUN):
         return jsonify({"ok": False, "err": off})
@@ -49716,41 +49883,62 @@ def api_autotrade_retry():
         return jsonify({"ok": False, "error": str(e)}), 500
 
 
-def _entry_mode_status():
-    """Configuration/credentials only; never claims that orders actually exist."""
+def _entry_mode_status(details=False):
+    """Mode/switch and known local readiness only; never a position check."""
     switches = {"neuro": (NEURO_ENABLED, AUTOTRADE_ENABLED_NEURO), "snr": (SNR_ENABLED, AUTOTRADE_ENABLED_SNR),
                 "prv": (PRV_ENABLED, AUTOTRADE_ENABLED_PRV), "zones": (True, AUTOTRADE_ENABLED_ZONES),
-                "zones_approach": (True, AUTOTRADE_ENABLED_ZONES_APPROACH), "emw": (EMW_ENABLED, AUTOTRADE_ENABLED_EMW),
+                "zones_approach": (True, AUTOTRADE_ENABLED_ZONES_APPROACH),
+                "zones_own": (True, AUTOTRADE_ENABLED_ZONES and AUTOTRADE_ENABLED_ZONES_OWN),
+                "emw": (EMW_ENABLED, AUTOTRADE_ENABLED_EMW),
                 "cas": (CAS_ENABLED, AUTOTRADE_ENABLED_CAS), "rbx": (RBX_ENABLED, AUTOTRADE_ENABLED_RBX),
                 "smc": (SMC_ENABLED, AUTOTRADE_ENABLED_SMC), "htf": (HTF_ENABLED, AUTOTRADE_ENABLED_HTF),
                 "cfl": (CFL_ENABLED, AUTOTRADE_ENABLED_CFL), "dlm": (DLM_ENABLED, AUTOTRADE_ENABLED_DLM),
-                "zones_zm": (ZM_ENABLED, AUTOTRADE_ENABLED_ZONES_ZM)}
+                # The finder switch stops scanning, not previously waiting
+                # zone ladders; their own auto switch governs new entries.
+                "zones_zm": (True, AUTOTRADE_ENABLED_ZONES_ZM)}
     with _hdg_lock:
-        hc = dict(_HDG["cfg"])
-    switches["hdg"] = (True, hc.get("on"))
-    configured = {m: bool(on and auto) for m, (on, auto) in switches.items()}
-    bn_keys = bool(BINANCE_API_KEY and BINANCE_API_SECRET)
+        hc=dict(_HDG["cfg"])
+    switches["hdg"]=(True,hc.get("on"))
+    configured={m:bool(on and auto) for m,(on,auto) in switches.items()}
+    bn_keys=bool(BINANCE_API_KEY and BINANCE_API_SECRET)
     def gate_keys(m):
-        c = MODULE_CREDENTIALS.get(m)
+        c=MODULE_CREDENTIALS.get(m)
         if c:
             return bool(c.get("api_key") and c.get("api_secret"))
         return bool(GATE_API_KEY and GATE_API_SECRET)
-    def ready(m):
-        if not configured[m] or AUTOTRADE_DRY_RUN:
-            return False
-        if m == "hdg":
-            dst, src = hc.get("dst"), hc.get("src")
-            ids = {"default", *MODULE_ACCOUNT_MODES}
-            return bool(dst in ids and src in ids and dst != src and gate_keys(dst) and gate_keys(src))
-        if m == "zones_zm":
-            return bn_keys and BINANCE_MIGRATED_LIVE
-        if m == "dlm":
-            return bn_keys if DLM_BINANCE else gate_keys("dlm")
-        m = "zones" if m == "zones_approach" else m
-        if bn_routed(m):
-            return bn_keys and (m not in BN_MIGRATED_MODES or BINANCE_MIGRATED_LIVE)
-        return gate_keys(m)
-    return configured, {m: bool(ready(m)) for m in configured}
+    def blocked(m):
+        if not configured[m]:
+            return "выключено"
+        if AUTOTRADE_DRY_RUN:
+            return "dry-run"
+        if m=="hdg":
+            dst,src=hc.get("dst"),hc.get("src")
+            ids={"default",*MODULE_ACCOUNT_MODES}
+            return "" if dst in ids and src in ids and dst!=src and gate_keys(dst) and gate_keys(src) else "нет двух настроенных счетов Gate"
+        if m in ("zones","zones_approach","zones_own","zones_zm") and (not _zones_ready or ZONES.get("load_error")):
+            return "состояние зон недоступно"
+        store=_BNO_TRADE_STORES.get(m)
+        if store and not globals().get(store[0],{}).get("loaded"):
+            return "состояние модуля недоступно"
+        if m=="dlm" and not _DLM.get("loaded"):
+            return "состояние лимиток недоступно"
+        route="zones" if m in ("zones_approach","zones_own") else m
+        bn=(m=="zones_zm" or (DLM_BINANCE if m=="dlm" else bn_routed(route)))
+        if bn:
+            if not bn_keys:return "нет ключей Binance"
+            if (m=="zones_zm" or route in BN_MIGRATED_MODES) and not BINANCE_MIGRATED_LIVE:
+                return "запрещены новые модули Binance"
+            if not _BNO.get("loaded") or _BNO.get("load_error"):
+                return "состояние Binance недоступно"
+            if _DLM.get("load_error"):
+                return "состояние лимиток недоступно"
+            if ZONES.get("load_error"):
+                return "состояние зон недоступно"
+            return ""
+        return "" if gate_keys(route) else "нет ключей Gate"
+    reasons={m:blocked(m) for m in configured}
+    ready={m:not reason for m,reason in reasons.items()}
+    return (configured,ready,reasons) if details else (configured,ready)
 
 
 @app.route("/api/autotrade/status")
@@ -49761,12 +49949,12 @@ def api_autotrade_status():
     dry_run_n = sum(1 for e in log if e["status"] == "DRY_RUN")
     skipped = sum(1 for e in log if e["status"] == "SKIPPED")
     errors = sum(1 for e in log if e["status"] == "ERROR")
-    configured, ready = _entry_mode_status()
+    configured, ready, reasons = _entry_mode_status(details=True)
     return jsonify({
         "dry_run": AUTOTRADE_DRY_RUN,
         "gate_api_configured": bool(GATE_API_KEY and GATE_API_SECRET),
         "binance_api_configured": bool(BINANCE_API_KEY and BINANCE_API_SECRET),
-        "entry_modes": configured, "entry_ready": ready,
+        "entry_modes": configured, "entry_ready": ready, "entry_blocked": reasons,
         "dlm_management_readonly": bool(AUTOTRADE_DRY_RUN),
         "total": len(log), "opened": opened, "dry_run_count": dry_run_n,
         "skipped": skipped, "errors": errors,
@@ -55147,8 +55335,9 @@ async function _refreshCas(_ctx) {   // v0.99.653 — 🌊 EMA cascade: the mode
   const row = (t, i) => `<div onclick="btLiveOpen('cas', ${i})" style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-sm);cursor:pointer;">
       <span><b>${coin(t.symbol)}</b> <span class="${t.side > 0 ? 'win' : 'loss'}">${t.side > 0 ? 'лонг' : 'шорт'}</span><span class="dim">${t.part_r ? (t.part_done ? ' · ⅓ взята' : ` · ⅓ на +${t.part_r}R`) : ''}${t.real ? ' · 💰 ' + (t.ex === 'binance' ? 'Binance' : 'Gate') : ''}</span></span>
       <span class="dim" style="white-space:nowrap;">вход ${fmtNum(t.entry != null ? t.entry : t.px)} · до ${hm(t.until)}</span></div>`;
-  h += card('📈 Сделки', `<div class="ztiles z3">${tile('открыто', op.length, '')}${tile('закрыто', d.n || 0, d.n ? `${sgR(d.avg)} · WR ${d.wr}%` : (d.per_week != null ? `~${d.per_week} в неделю` : ''))}${tile('итого', d.n ? sgR(d.sum) : '—', d.auto ? 'реальные + виртуальные' : 'виртуально')}</div>
+  h += card('📈 Сделки', `<div class="ztiles z3">${tile('открыто', op.length, '')}${tile('закрыто с R', d.n || 0, d.n ? `${sgR(d.avg)} · WR ${d.wr}%` : (d.per_week != null ? `~${d.per_week} в неделю` : ''))}${tile('итого', d.n ? sgR(d.sum) : '—', d.auto ? 'реальные + виртуальные' : 'виртуально')}</div>
     ${op.length ? `<div style="margin-top:8px;">${op.slice(-10).reverse().map((t, i) => row(t, i)).join('')}</div>` : ''}
+    ${modelClosedUnverifiedHtml(d)}
     ${liveCheckHtml(d.live_check)}
     ${(d.last || []).length ? `<details><summary>последние итоги (${d.last.length}${lastSplit(d.last)})</summary>${d.last.map((t, i) => btRowHtml(btFromCas(t), `btLiveOpen('cas', ${Math.min(10, op.length) + i})`)).join('')}</details>` : ''}`);
   window._btLive.cas = op.slice(-10).reverse().map(btFromCas).concat((d.last || []).map(btFromCas));
@@ -56337,9 +56526,9 @@ async function _refreshAutotrade(_ctx) {
       { panel._autoStatusHeader = null; setPanelHtml(panel, '<div class="warnTxt">Режим автоторговли не проверен. Повторю позже.</div>'); }
     return;
   }
-  const modeLabels = {bounce: 'Bounce', breakout: 'Breakout', scalp: 'Скальпинг', ft5: 'FT5', msnr: 'MSNR', mirror: 'Зеркало', lsw: 'Sweep', neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M', cas: 'Каскад', rbx: 'Пробой', smc: 'SMC', htf: 'HTF', cfl: 'Классика', dlm: 'Лимитки', zones: 'Зоны', zones_approach: 'Подход к зоне', zones_zm: 'Сильные зоны', hdg: 'Хедж'};
+  const modeLabels = {bounce: 'Bounce', breakout: 'Breakout', scalp: 'Скальпинг', ft5: 'FT5', msnr: 'MSNR', mirror: 'Зеркало', lsw: 'Sweep', neuro: 'Neuro', snr: 'S/R Zones', prv: 'Peak Reversal', emw: 'EMA W/M', cas: 'Каскад', rbx: 'Пробой', smc: 'SMC', htf: 'HTF', cfl: 'Классика', dlm: 'Лимитки', zones: 'Зоны', zones_approach: 'Подход к зоне', zones_own: 'Свои зоны', zones_zm: 'Сильные зоны', hdg: 'Хедж'};
   const enabledTxt = Object.entries(status.entry_modes || status.enabled)
-    .map(([k, v]) => `<span class="${v ? 'win' : 'dim'}">${modeLabels[k] || k}: ${v ? 'вкл' : 'выкл'}${v && !status.dry_run && status.entry_ready && !status.entry_ready[k] ? ' (новый вход заблокирован настройками/ключами)' : ''}</span>`)
+    .map(([k, v]) => `<span class="${v ? 'win' : 'dim'}">${modeLabels[k] || k}: ${v ? 'вкл' : 'выкл'}${v && !status.dry_run && status.entry_ready && !status.entry_ready[k] ? ' (' + (status.entry_blocked?.[k] || 'новый вход заблокирован') + ')' : ''}</span>`)
     .join(' &nbsp;·&nbsp; ');
 
   let bannerHtml = '';

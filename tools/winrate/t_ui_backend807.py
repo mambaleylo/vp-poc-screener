@@ -10,12 +10,13 @@ def route(a,b):
 logs=[]; writes=[]; lk=threading.RLock()
 g={"math":math,"time":time,"json":json,"threading":threading,"_state_lock":lambda _:lk,"SETTINGS_FILE":"mock","AUTOTRADE_DRY_RUN":False,
    "SETTINGS_KEYS":{"autotrade_dry_run","dlm_boost"},"log_error":logs.append,"jsonify":lambda d:d,"_dlm_lock":lk,"DLM_BOOST":True,"DLM_BOOST_CAP":5,"DLM_BOOST_USD":100,"MSK":10800,
-   "_DLM":{"loaded":True,"orders":[],"trades":[],"boost":{"net":-540,"base":0,"off":{"t":1},"day":"1970-01-01"}}}
+   "DLM_STATE_FILE":"mock","_state_note":logs.append,"_DLM":{"loaded":True,"orders":[],"trades":[],"boost":{"net":-540,"base":0,"off":{"t":1},"day":"1970-01-01"}}}
 g["get_settings"]=lambda:{"autotrade_dry_run":g["AUTOTRADE_DRY_RUN"],"dlm_boost":g["DLM_BOOST"]}
 g["request"]=SimpleNamespace(get_json=lambda **kw:{"autotrade_dry_run":True})
 def fail(*a): raise OSError("simulated disk full")
 g["state_write"]=fail
-g["state_read"]=lambda *a:{"boost":{"net":-540,"base":0,"off":{"t":1},"day":"1970-01-01"}}
+g["_state_read_strict"]=lambda *a:{"orders":[],"trades":[],"boost":{"net":-540,"base":0,"off":{"t":1},"day":"1970-01-01"}}
+g["_dlm_state_valid"]=lambda *a:True
 g["dlm_save"]=lambda:True
 for code in [section("def apply_settings(updates", "_SETTINGS_IO ="),section("_SETTINGS_IO =","def load_settings():"),
              route("def api_get_settings():",'@app.route("/api/credentials", methods=["GET"])'),
@@ -51,12 +52,12 @@ print("PASS settings write failure/no rollback, recovery, startup boost block, e
 sg={"state_lock":lk,"STATE":{"autotrade_log":[]},"_hdg_lock":lk,"_HDG":{"cfg":{"on":False}},"MODULE_CREDENTIALS":{},
     "MODULE_ACCOUNT_MODES":("neuro","snr","prv","zones","emw"),"AUTOTRADE_DRY_RUN":False,"GATE_API_KEY":"","GATE_API_SECRET":"",
     "BINANCE_API_KEY":"mock","BINANCE_API_SECRET":"mock","BINANCE_MIGRATED_LIVE":True,"BN_MIGRATED_MODES":("neuro","cas","rbx"),
-    "BN_OTHERS":False,"BN_OTHERS_MODES":(),"DLM_BINANCE":True,"bn_routed":lambda m:m in ("neuro","cas","rbx"),"jsonify":lambda d:d}
+    "BN_OTHERS":False,"BN_OTHERS_MODES":(),"DLM_BINANCE":True,"_DLM":{"loaded":True},"_BNO":{"loaded":True},"ZONES":{},"_zones_ready":True,"_BNO_TRADE_STORES":{},"AUTOTRADE_ENABLED_ZONES_OWN":False,"bn_routed":lambda m:m in ("neuro","cas","rbx"),"jsonify":lambda d:d}
 for m in ("NEURO","SNR","PRV","EMW","CAS","RBX","SMC","HTF","CFL","DLM","ZM"):
     sg[m+"_ENABLED"]=m=="DLM"
 for m in ("NEURO","SNR","PRV","ZONES","ZONES_APPROACH","EMW","CAS","RBX","SMC","HTF","CFL","DLM","ZONES_ZM"):
     sg["AUTOTRADE_ENABLED_"+m]=m=="DLM"
-exec(route("def _entry_mode_status():",'@app.route("/api/simulator/status")'),sg)
+exec(route("def _entry_mode_status(",'@app.route("/api/simulator/status")'),sg)
 r=sg["api_autotrade_status"](); assert r["entry_modes"]["dlm"] and r["entry_ready"]["dlm"] and not any(r["enabled"].values())
 sg["AUTOTRADE_DRY_RUN"]=True; assert not any(sg["api_autotrade_status"]()["entry_ready"].values())
 sg["AUTOTRADE_DRY_RUN"]=False;sg["BINANCE_API_KEY"]="";assert not sg["api_autotrade_status"]()["entry_ready"]["dlm"]

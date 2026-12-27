@@ -1,12 +1,12 @@
-import ast,pathlib,threading,time,json,unittest,sys,contextlib
+import ast,pathlib,threading,time,json,unittest,sys,contextlib,math
 p=pathlib.Path(sys.argv.pop(1) if len(sys.argv)>1 else str(pathlib.Path(__file__).resolve().parents[2]/'vp_poc_screener.py'))
 tree=ast.parse(p.read_text())
-names={'_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_cs_walk','emx_fire','emx_settle','smc_settle','htf_settle','cas_settle','_cas_close_confirmed','smc_be_tick','emx_part_tick'}
+names={'_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_cs_walk','emx_fire','emx_settle','smc_settle','htf_settle','cas_settle','_cas_close_confirmed','_cas_settle_binance','_confirmed_model_exit','_model_entry_facts','_model_real_data_warning','_bno_match_trade','smc_be_tick','emx_part_tick'}
 ns=ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[])
 for n in ns.body:n.decorator_list=[]
 def fixture():
     now=3600*100
-    g=dict(time=time,threading=threading,json=json,log_error=lambda *_:None,send_telegram=lambda *_a,**_k:None,notify_trade_result=lambda *_a,**_k:None,EMX_FEE=0,EMX_FUND=0,SMC_FEE=0,SMC_FUND=0,PRX_FEE=0,PRX_FUND=0,SMC_BE_R=1.,SMC_NAME={},HTF_NAME={},EMX_TF_NAME={'h':'h'},EMX_MODEL_VER=1,TELEGRAM_ALERTS_EMW=False,TELEGRAM_ALERTS_SMC=False,TELEGRAM_ALERTS_HTF=False,AUTOTRADE_ENABLED_EMW=False,AUTOTRADE_ENABLED_SMC=False,AUTOTRADE_ENABLED_HTF=False,EMX_RISK_DEFAULT=1.,MODULE_RISK_PCT={},_close_stop_rule=lambda m:(0,1.),bn_routed=lambda m:True,trade_exchange=lambda m,t:'binance',bno_trade_pending=lambda m,t:False)
+    g=dict(math=math,_bno_lock=threading.RLock(),_BNO=dict(loaded=True,pos={}),time=time,threading=threading,json=json,log_error=lambda *_:None,send_telegram=lambda *_a,**_k:None,notify_trade_result=lambda *_a,**_k:None,EMX_FEE=0,EMX_FUND=0,SMC_FEE=0,SMC_FUND=0,PRX_FEE=0,PRX_FUND=0,SMC_BE_R=1.,SMC_NAME={},HTF_NAME={},EMX_TF_NAME={'h':'h'},EMX_MODEL_VER=1,TELEGRAM_ALERTS_EMW=False,TELEGRAM_ALERTS_SMC=False,TELEGRAM_ALERTS_HTF=False,AUTOTRADE_ENABLED_EMW=False,AUTOTRADE_ENABLED_SMC=False,AUTOTRADE_ENABLED_HTF=False,EMX_RISK_DEFAULT=1.,MODULE_RISK_PCT={},_close_stop_rule=lambda m:(0,1.),bn_routed=lambda m:True,trade_exchange=lambda m,t:'binance',bno_trade_pending=lambda m,t:False)
     for mod,st in [('emx','_EMX'),('smc','_SMC'),('htf','_HTF'),('cas','_CAS')]:
         g[st]=dict(trades=[],armed=[],armed_at=None,model={});g['_'+mod+'_lock']=threading.Lock();g[mod+'_save']=lambda:True
     exec(compile(ns,'<offline extracted>','exec'),g)
@@ -18,6 +18,10 @@ class Tests(unittest.TestCase):
     def test_all_time_exit_confirmed(self):
         for mod,st in [('emx','_EMX'),('smc','_SMC'),('htf','_HTF'),('cas','_CAS')]:
             g,now=fixture(); t=tr(now);g[st]['trades']=[t]
+            if mod=='cas':
+                g['_BNO']['pos'][t['symbol']]=dict(mode='cas',trade_id=t['id'],side=t['side'],scl=1,
+                    bsym='XUSDT',entry=100,entry_id='1',entry_t=t['hour']+60,entry_time_verified=True,
+                    entry_px_verified=True,sl_px=t['sl'],tp_px=t['tp'])
             calls=[];g['close_position_for_mode']=lambda *a,**kw:(calls.append(kw['trade']) or {'ok':False})
             g[mod+'_settle'](now);self.assertEqual(t['status'],'OPEN',mod);self.assertIn('close_pending',t);self.assertEqual(calls,[t])
             g['close_position_for_mode']=lambda *a,**kw:{'ok':True};g[mod+'_settle'](now)

@@ -61,7 +61,7 @@ g = dict(math=math,hashlib=hashlib, bisect=bisect, json=json, threading=threadin
          _dlm_chart=chart, heartbeat=lambda *a: None, log_error=lambda *a: None,
          dlm_candidates4=lambda *a, **k: [{"side": 1, "lv": .5, "atr": .2, "f": [1]}] if len(a[0]) >= k["min_bars"] else [],
          zm_tree_pred=lambda *a: 1., _sl_too_tight=lambda *a: False,
-         state_write=write, state_read=lambda *a: copy.deepcopy(store))
+         state_write=write, _state_read_strict=lambda *a: copy.deepcopy(store), _dlm_state_valid=lambda *a: True)
 exec(code, g)
 
 # A partial scan saves its successful orders and remembers only missing coins.
