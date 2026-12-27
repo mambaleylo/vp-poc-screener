@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.811"
+APP_VERSION = "0.99.812"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -8462,8 +8462,11 @@ def stall_restart_check(stalled, now=None, restart=None):
     _boot_write(dict(b, stall_t=int(now)))
     x = hung[0]
     tg_outbox_push(f"🔁 Зависание: {x['label']} — нет отклика {x['silent_min']} мин. Перезапускаю бота сам (не чаще раза в "
-                   f"{STALL_RESTART_GAP_SEC // 3600} ч). Стопы и тейки на бирже стоят, после запуска бот сверит позиции.")
-    (restart or self_restart)("stall", 3)
+                   f"{STALL_RESTART_GAP_SEC // 3600} ч). После запуска бот сверит позиции и защитные ордера.")
+    if restart is not None:
+        restart("stall", 3)  # legacy injected callback contract
+    else:
+        self_restart("stall", 3, detail=x["name"])
     return x["name"]
 
 
@@ -29747,7 +29750,7 @@ def api_self_update():
         return jsonify({"ok": False, "error": str(e)}), 502
     same = new_version == APP_VERSION
     if not same:   # v0.99.561 — the same version: nothing to restart for
-        self_restart("update", 1.5)
+        self_restart("update", 1.5, detail="web")
     else:
         start_update_retry()   # v0.99.600
     return jsonify({"ok": True, "old_version": APP_VERSION, "new_version": new_version, "same": same})
@@ -29755,6 +29758,177 @@ def api_self_update():
 
 RESTART_NOTE_FILE = os.environ.get("VP_RESTART_NOTE_FILE", "vp_restart_note.json")
 _PROC_START = time.time()
+
+
+# Last 30 observed starts. A planned reason is trusted only when the exec
+# carries the matching one-use token (same PID). A failed / deferred restart
+# must not later be mistaken for the cause of an unrelated stop.
+RESTART_HISTORY_FILE = os.environ.get("VP_RESTART_HISTORY_FILE", "vp_restart_history.json")
+RESTART_HISTORY_LIMIT = 30
+_RESTART_EXEC_ENV = "_VP_RESTART_EXEC_TOKEN"
+_RESTART_EXEC_TOKEN = os.environ.pop(_RESTART_EXEC_ENV, "")
+_restart_history = []
+_restart_history_error = None
+_restart_history_recorded = False
+
+
+def _restart_json_read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("restart journal too large")
+        return json.loads(raw)
+    except FileNotFoundError:
+        return None
+
+
+def _restart_json_write(path, data):
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".vp-restart-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _restart_write_note(why, detail=None, token=None):
+    try:
+        _restart_json_write(RESTART_NOTE_FILE, {"t": time.time(), "old": APP_VERSION,
+                            "why": why, "detail": detail, "token": token, "pid": os.getpid(),
+                            "start": _PROC_START})
+        return True
+    except Exception:
+        log_error("restart note: не удалось сохранить причину")
+        return False
+
+
+def _restart_good_version(v):
+    return v if isinstance(v, str) and re.fullmatch(r"[0-9.]{1,24}", v) else None
+
+
+def _restart_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _restart_start_record():
+    """Record one start after old instances have stopped. Never infer a crash
+    or Android termination solely from a missing marker / same version."""
+    global _restart_history, _restart_history_error, _restart_history_recorded
+    if _restart_history_recorded:
+        return _restart_history[0] if _restart_history else None
+    _restart_history_recorded = True
+    history_ok = True
+    previous = []
+    try:
+        raw = _restart_json_read(RESTART_HISTORY_FILE)
+        if raw is not None:
+            if not isinstance(raw, list) or any(not isinstance(x, dict) or not _restart_number(x.get("t"))
+                                                or not isinstance(x.get("label"), str) for x in raw):
+                raise ValueError("invalid restart journal")
+            previous = raw[:RESTART_HISTORY_LIMIT]
+    except Exception:
+        history_ok = False
+        _restart_history_error = "История на диске недоступна; прежний файл не изменён."
+        log_error("restart history: не удалось прочитать журнал")
+
+    note = {}
+    note_exists = False
+    try:
+        raw = _restart_json_read(RESTART_NOTE_FILE)
+        if isinstance(raw, dict):
+            note, note_exists = raw, True
+        if raw is not None:
+            os.unlink(RESTART_NOTE_FILE)
+    except Exception:
+        log_error("restart note: не удалось прочитать или удалить маркер")
+
+    rolled = _boot_read().get("rolled") or {}
+    rolled = rolled if isinstance(rolled, dict) else {}
+    prev = previous[0] if previous else {}
+    happened_before = not history_ok or bool(previous) or note_exists
+    old = _restart_good_version(prev.get("version"))
+    started = float(_PROC_START)
+    nt = note.get("t")
+    elapsed = None
+    if _restart_number(nt) and 0 <= started - nt <= 86400 * 365:
+        elapsed = int(started - nt)
+    keepalive = bool(_under_keepalive())
+    entry = {"t": started, "version": APP_VERSION, "previous_version": old,
+             "reason": "unknown" if happened_before else "initial",
+             "label": "Причина неизвестна" if happened_before else "Первый запуск в журнале",
+             "detail": ("Запущен через автозапуск; причина остановки не подтверждена" if keepalive else
+                        "Причина предыдущей остановки не подтверждена") if happened_before else
+                       "Предыдущие запуски не записывались",
+             "confirmed": False, "keepalive": keepalive, "elapsed_sec": None}
+
+    # boot_guard's rollback is positive evidence, unlike a plain version change.
+    if (not rolled.get("told") and rolled.get("to") == APP_VERSION and
+            _restart_number(rolled.get("t")) and 0 <= started - rolled["t"] <= BOOT_UPD_SEC):
+        entry.update(reason="rollback", label="Откат неудачного обновления", confirmed=True,
+                     previous_version=_restart_good_version(rolled.get("from")), detail=None)
+    elif (_RESTART_EXEC_TOKEN and note.get("token") == _RESTART_EXEC_TOKEN and
+            note.get("pid") == os.getpid()):
+        why = note.get("why")
+        detail = note.get("detail")
+        detail = detail if isinstance(detail, str) else None
+        if why == "update":
+            entry.update(reason="update", label="Обновление", confirmed=True,
+                         detail={"auto": "Автообновление GitHub", "web": "Обновление из сайта",
+                                 "telegram": "Команда /update", "retry": "Повторная проверка GitHub"}.get(detail))
+        elif why == "restart":
+            entry.update(reason="manual", label="Ручной перезапуск", confirmed=True, detail=None)
+        elif why == "stall":
+            loop = detail if detail in STALL_RESTART_LOOPS else None
+            entry.update(reason="watchdog", label="Сторож зависаний", confirmed=True,
+                         detail=LOOP_LABELS.get(loop, loop) if loop else None)
+        if entry["confirmed"]:
+            entry.update(previous_version=_restart_good_version(note.get("old")), elapsed_sec=elapsed)
+    elif (note.get("why") == "signal" and prev and note.get("start") == prev.get("t")
+          and elapsed is not None):
+        # SIGTERM was actually received; the source of the signal is unknown.
+        entry.update(reason="signal", label="Остановка по SIGTERM", detail=("Инициатор остановки неизвестен; запущен через автозапуск" if keepalive else
+                             "Инициатор остановки неизвестен"), confirmed=False, elapsed_sec=elapsed)
+    elif note_exists and "token" not in note:
+        # Legacy releases wrote at scheduling time, not when exec ran.
+        old_note = _restart_good_version(note.get("old"))
+        if note.get("why") == "update" and old_note and old_note != APP_VERSION:
+            entry.update(previous_version=old_note, detail="Версия изменилась; есть старый маркер запроса обновления")
+        else:
+            entry["detail"] = "Есть старый маркер запроса перезапуска, но причина не подтверждена"
+
+    _restart_history = ([entry] + previous)[:RESTART_HISTORY_LIMIT]
+    if history_ok:
+        try:
+            _restart_json_write(RESTART_HISTORY_FILE, _restart_history)
+        except Exception:
+            _restart_history_error = "Не удалось записать историю на диск."
+            log_error("restart history: не удалось сохранить журнал")
+    return entry
+
+
+def restart_history_status_text():
+    if not _restart_history:
+        return "Последний запуск: история пока не записана"
+    x = _restart_history[0]
+    when = time.strftime("%d.%m %H:%M", time.localtime(x["t"]))
+    desc = x["label"] + (": " + x["detail"] if x.get("detail") else "")
+    return f"Запуск {when}: {desc}" + (" (история не сохранена)" if _restart_history_error else "")
+
+
+@app.route("/api/restarts")
+def api_restarts():
+    history = list(_restart_history)
+    return jsonify({"ok": _restart_history_error is None, "limit": RESTART_HISTORY_LIMIT,
+                    "current": history[0] if history else None, "history": history,
+                    "error": _restart_history_error})
 
 
 # v0.99.700 — the user: "ожидания по доходу добавь тоже куда нибудь тонкой строкой, может под шапку, типа связка индикаторов
@@ -29908,7 +30082,7 @@ def start_update_retry():
                 if nv != APP_VERSION:
                     tg_outbox_push(f"🔄 GitHub отдал новую версию: v{APP_VERSION} → v{nv}, перезапускаю…")
                     zones_save()
-                    self_restart("update", 3)
+                    self_restart("update", 3, detail="retry")
                     return
             tg_outbox_push(f"ℹ️ За {UPDATE_RETRY_MAX_SEC // 60} мин новой версии на GitHub не появилось — перестал проверять. "
                            f"/update — проверить снова.")
@@ -29945,7 +30119,7 @@ def auto_update_check():
         return None
     tg_outbox_push(f"🔄 Автообновление: на GitHub новая версия v{APP_VERSION} → v{nv}, перезапускаю…")
     zones_save()
-    self_restart("update", 3)
+    self_restart("update", 3, detail="auto")
     return nv
 
 
@@ -30008,20 +30182,17 @@ def _on_sigterm(signum, frame):
             # remain for reconciliation; do not wait forever on a stuck operation's locks.
             boot_clear()
     finally:
-        os._exit(0)
+        try:
+            _restart_write_note("signal")  # after the state flush; initiator unknown
+        finally:
+            os._exit(0)
 
 
-def self_restart(why, delay=1.5):
+def self_restart(why, delay=1.5, detail=None):
     """Restart this same process (same arguments and environment); the next
     start reports itself in Telegram (RESTART_NOTE_FILE)."""
     if not _SELF_RESTART_SCHEDULE.acquire(blocking=False):
         return
-    try:
-        with open(RESTART_NOTE_FILE, "w") as f:
-            json.dump({"t": time.time(), "old": APP_VERSION, "why": why}, f)
-    except OSError:
-        pass
-
     def _restart():
         _SELF_RESTART_LOCK.acquire()
         try:
@@ -30055,7 +30226,18 @@ def self_restart(why, delay=1.5):
                         os.set_inheritable(fd, False)
                     except OSError:
                         pass
-            os.execv(sys.executable, [sys.executable] + sys.argv)
+            try:  # diagnostics must never prevent a previously approved restart
+                token = os.urandom(16).hex()
+                if _restart_write_note(why, detail, token):
+                    os.environ[_RESTART_EXEC_ENV] = token
+            except Exception:
+                pass
+            try:
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+            finally:
+                # Failed exec returns to this process; no subsequent startup may
+                # mistake its marker for a confirmed planned restart.
+                os.environ.pop(_RESTART_EXEC_ENV, None)
         finally:
             # Successful exec does not return. An error must not strand the live process.
             _exchange_resume()
@@ -30069,7 +30251,12 @@ def self_restart(why, delay=1.5):
 
 
 def restart_note_on_start():
-    """After a restart from the button or a Telegram command: 'back in work'."""
+    """Record every observed startup and notify after a restart."""
+    entry = None
+    try:
+        entry = _restart_start_record()  # before boot_guard's rollback marker is marked told
+    except Exception as e:
+        log_error(f"restart history: {e}")
     try:   # v0.99.791 — the boot guard put the old version back: told once
         b = _boot_read(); r_ = b.get("rolled")
         if r_ and not r_.get("told"):
@@ -30080,16 +30267,13 @@ def restart_note_on_start():
     except Exception as e:
         log_error(f"boot guard note: {e}")
     try:
-        if not os.path.exists(RESTART_NOTE_FILE):
-            return
-        with open(RESTART_NOTE_FILE) as f:
-            d = json.load(f)
-        os.remove(RESTART_NOTE_FILE)
-        took = int(time.time() - d.get("t", time.time()))
-        old = d.get("old")
-        tg_outbox_push(f"✅ Бот снова в работе: v{APP_VERSION}"
-                       + (f" (было v{old})" if old and old != APP_VERSION else " (версия та же)")
-                       + f", перезапуск занял {took} с")
+        if entry and entry["reason"] != "initial":
+            old = entry.get("previous_version")
+            took = entry.get("elapsed_sec")
+            tg_outbox_push(f"✅ Бот снова в работе: v{APP_VERSION}"
+                           + (f" (было v{old})" if old and old != APP_VERSION else " (версия та же)" if old else "")
+                           + (f", до запуска {took} с" if took is not None else "")
+                           + ". " + restart_history_status_text(), plain=True)
     except Exception as e:
         log_error(f"restart note: {e}")
 
@@ -30110,6 +30294,7 @@ def bot_status_text():
             f"Автоторговля: Neuro {on(AUTOTRADE_ENABLED_NEURO)} · S/R {on(AUTOTRADE_ENABLED_SNR)} · "
             f"P/R {on(AUTOTRADE_ENABLED_PRV)} · Зоны {on(AUTOTRADE_ENABLED_ZONES)}"
             f"{' · бумажная (dry-run)' if AUTOTRADE_DRY_RUN else ''}"
+            + "\n" + restart_history_status_text()
             + (f"\nв очереди на отправку: {queued}" if queued else "")
             + (f"\nудержано сообщений для другой/непроверенной настройки Telegram: {held}" if held else ""))
 
@@ -30532,7 +30717,7 @@ def bot_command(txt, msg_t=None):
             return True
         tg_outbox_push(f"🔄 Обновление v{APP_VERSION} → v{nv}, перезапускаю…")
         zones_save()
-        self_restart("update", 3)
+        self_restart("update", 3, detail="telegram")
     else:
         return False
     return True
@@ -49644,6 +49829,41 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   input:checked + .switchSlider:before { transform:translateX(18px); }
   input:disabled + .switchSlider { opacity:.4; }
 
+
+  /* v0.99.812 — unified settings navigation, one canonical control per setting */
+  #settingsBody { flex:1; min-height:0; padding-bottom:calc(24px + env(safe-area-inset-bottom, 0px)); scroll-padding-top:160px; }
+  #settingsSearchWrap { padding:10px 0 8px; }
+  #settingsNav { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; margin-top:8px; }
+  #settingsNav button { width:100%; min-width:0; min-height:34px; padding:6px 3px; color:var(--tx-2); background:var(--ctl); border:1px solid var(--line-2); border-radius:var(--r-sm); font-size:var(--fs-sm); font-weight:600; cursor:pointer; }
+  #settingsNav button[aria-pressed="true"] { background:var(--pos-bg); border-color:var(--pos-line); color:var(--pos); }
+  #settingsFindInfo { padding:6px 2px 0; color:var(--tx-2); font-size:var(--fs-sm); }
+  #settingsSaveState { padding:4px 2px 7px; font-size:var(--fs-sm); }
+  #settingsBody .setSection { text-transform:none; letter-spacing:0; margin:10px 3px 5px; font-size:var(--fs-md); color:var(--tx); }
+  #settingsBody .setSection span { display:block; font-size:var(--fs-sm); color:var(--tx-2); font-weight:400; line-height:1.35; margin-top:3px; }
+  #settingsBody .categoryHidden { display:none !important; }
+  #settingsBody .settingsGroupTitle { min-height:44px; gap:8px; }
+  #settingsBody .settingsGroupTitle .settingGroupState { margin-left:auto; color:var(--tx-2); font-size:var(--fs-xs); font-weight:600; white-space:nowrap; }
+  #settingsBody .settingsGroupTitle .settingGroupState.enabled { color:var(--pos); }
+  #settingsBody .settingRow .sub { display:block; -webkit-line-clamp:unset; overflow:visible; cursor:default; color:var(--tx-2); overflow-wrap:anywhere; }
+  #settingsBody .settingRow .label, #settingsBody .settingRow .name { overflow-wrap:anywhere; }
+  #settingsBody .settingRow.subRow, #settingsBody .settingRow.subRow2 { padding-left:22px; }
+  #settingsBody .settingRow > input:not([type=checkbox]) { max-width:43%; min-width:0; }
+  #settingsBody .settingRow[style*="flex-direction:column"] > input { max-width:100%; }
+  #settingsBody .settingsNote { padding:10px 14px; font-size:var(--fs-sm); line-height:1.4; color:var(--tx-2); background:var(--inset); overflow-wrap:anywhere; }
+  #settingsBody .settingsLink { color:var(--acc); background:var(--ctl); border:1px solid var(--line-2); padding:6px 8px; border-radius:var(--r-sm); font-size:var(--fs-sm); cursor:pointer; }
+  #settingsBody .settingsHistory { padding:4px 12px; color:var(--tx-2); font-size:var(--fs-sm); }
+  #settingsBody .settingsHistoryEntry { padding:9px 2px; border-bottom:1px solid var(--line); overflow-wrap:anywhere; line-height:1.4; }
+  #settingsBody .settingsHistoryEntry:last-child { border-bottom:none; }
+  #settingsBody .settingsHistoryEntry strong { color:var(--tx); display:block; }
+  #settingsBody .riskGrid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; padding:12px; border-bottom:1px solid var(--line); }
+  #settingsBody .riskField { display:flex; flex-direction:column; gap:6px; min-width:0; padding:8px; border:1px solid var(--line); border-radius:var(--r-sm); background:var(--inset); font-size:var(--fs-sm); font-weight:600; }
+  #settingsBody .riskValue { display:flex; align-items:center; gap:4px; }
+  #settingsBody .riskValue input { width:100%; min-width:0; background:var(--ctl); border:1px solid var(--line-2); color:var(--tx); padding:7px; border-radius:var(--r-xs); font-size:var(--fs-md); }
+  #settingsBody .riskField small { color:var(--tx-2); line-height:1.3; font-weight:400; }
+  #settingsBody .riskField.searchHidden { display:none; }
+  #settingsBody .switch input:focus-visible + .switchSlider { outline:2px solid var(--acc); outline-offset:2px; }
+  @media (min-width:720px) { #settingsBody { width:min(100%,900px); align-self:center; } #settingsNav { grid-template-columns:repeat(6,minmax(0,1fr)); } #settingsBody .riskGrid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
+
   /* ---------- v0.99.405 — Liquid Glass theme (body.glass) ----------
      Translucent layers over a fixed colour field: the colour tokens become
      semi-transparent, so every inline-styled card follows automatically.
@@ -49892,37 +50112,22 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
 </div>
 
 <div id="settingsModal">
-  <div id="settingsModalHeader">
-    <h2>Настройки</h2>
-    <button id="settingsCloseBtn">Закрыть</button>
-  </div>
+  <div id="settingsModalHeader"><h2>Настройки</h2><button id="settingsCloseBtn">Закрыть</button></div>
   <div id="settingsBody">
-    <div id="settingsSaveState" class="warnTxt" role="status" hidden></div>
     <div id="settingsSearchWrap">
-      <input type="text" id="settingsSearch" placeholder="Поиск по настройкам…">
+      <div id="settingsSaveState" class="warnTxt" role="status" hidden></div>
+      <input type="search" id="settingsSearch" autocomplete="off" aria-label="Поиск по всем настройкам" placeholder="Поиск по всем настройкам…">
+      <div id="settingsNav" aria-label="Разделы настроек"><button type="button" data-settings-nav="modules" aria-pressed="true">Индикаторы</button><button type="button" data-settings-nav="trade" aria-pressed="false">Автоторговля</button><button type="button" data-settings-nav="notifications" aria-pressed="false">Уведомления</button><button type="button" data-settings-nav="system" aria-pressed="false">Система</button><button type="button" data-settings-nav="appearance" aria-pressed="false">Интерфейс</button><button type="button" data-settings-nav="all" aria-pressed="false">Все</button></div>
+      <div id="settingsFindInfo" role="status" hidden></div>
     </div>
-<div class="setSection">Модули связки</div>
-    <details class="settingsGroup" style="--mod-color:var(--m-dlm);"><summary class="settingsGroupTitle">⚡ Лимитки 4ч+2ч</summary><div class="settingsGroupBody">
+    <div class="setSection" data-settings-section="modules"><strong>Индикаторы</strong><span>Включение поиска новых сигналов. Реальные входы и Telegram настраиваются отдельно.</span></div>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setDlm" style="--mod-color:var(--m-dlm);"><summary class="settingsGroupTitle">⚡ Лимитки 4ч+2ч</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (4ч + 2ч — 210 монет)</div>
+          <div class="label">Сканирование лимиток (4ч и 2ч)</div>
           <div class="sub">на закрытии каждой 4ч и 2ч свечи: у каждого вида своя модель, лучший ~1% моментов — лимитка (4ч: на 1 ATR за тенью свечи, 2ч: на 2 ATR от закрытия), живёт 4 свечи; исполнилась — тейк 1.2 ATR, стоп: свеча графика (4ч / 2ч) закрылась за 1.75 ATR (фитили не выбивают; аварийный стоп 3 ATR на бирже), выход через 32 свечи. Винрейт ~80%, ~3 сделки в день; без реальных сделок — виртуальный учёт</div>
         </div>
         <label class="switch"><input type="checkbox" id="setDlm"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeDlm"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgDlm"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
@@ -49932,27 +50137,13 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setDlmMoreCoins"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--prv);"><summary class="settingsGroupTitle">P/R — Peak Reversal</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setPrv" style="--mod-color:var(--prv);"><summary class="settingsGroupTitle">P/R — Peak Reversal</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (каждый час — 120 монет)</div>
+          <div class="label">Сканирование Peak Reversal</div>
           <div class="sub">канал Кельтнера (EMA20) на 1ч и 4ч: модель, обученная на 6 годах истории 127 монет, берёт лучший ~1% выходов за полосу; стоп 1.5 ATR, тейк 3R, до 48 свечей</div>
         </div>
         <label class="switch"><input type="checkbox" id="setPrv"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradePrv"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTelegramPrv"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow" style="display:none;">
         <div>
@@ -49975,135 +50166,304 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         </div>
         <label class="switch"><input type="checkbox" id="setPrvSingleBest"><span class="switchSlider"></span></label>
       </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-smc);"><summary class="settingsGroupTitle">🧱 SMC</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (1ч — 127 монет)</div>
+          <div class="name">Фильтр Neuro в бэктесте P/R</div>
+          <div class="sub">для каждой монеты подбирается одно условие Neuro («убрать X» / «только X») — только по обучающей части; проверочная решает, принять ли его. Принятый фильтр применяется и к живым сигналам (отсеянный сигнал записывается с пометкой 🧪 и не торгуется). Действует со следующего бэктеста</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setNeuroTradeFilter"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setSmc" style="--mod-color:var(--m-smc);"><summary class="settingsGroupTitle">🧱 SMC</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Поиск уровней SMC</div>
           <div class="sub">в начале часа: незакрытые FVG 4ч / дня / недели, свинги дня / недели, ордерблоки 4ч / дня — модель оценивает первое касание, лучшие ~1% становятся лимитками этого часа; стоп 1 дневной ATR, тейк 3R, выход через 72 ч; не больше 12 сделок в одну сторону</div>
         </div>
         <label class="switch"><input type="checkbox" id="setSmc"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeSmc"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgSmc"><span class="switchSlider"></span></label>
-      </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-ema);"><summary class="settingsGroupTitle">📐 EMA — касания</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setEmw" style="--mod-color:var(--m-ema);"><summary class="settingsGroupTitle">📐 EMA — касания</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (уровни каждый час + цена каждые 30 сек)</div>
+          <div class="label">Поиск касаний EMA</div>
           <div class="sub">касания EMA 20–200 на 4ч / дне / неделе / месяце у 127 монет исследования; лучшие ~3% по модели, обученной на 6 годах истории — сигнал при касании: вход на EMA, стоп 0.75 дневного хода, тейк 4 риска, до 3 дней</div>
         </div>
         <label class="switch"><input type="checkbox" id="setEmw"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeEmw"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTelegramEmw"><span class="switchSlider"></span></label>
-      </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-cfl);"><summary class="settingsGroupTitle">🔄 Классика наоборот</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setCfl" style="--mod-color:var(--m-cfl);"><summary class="settingsGroupTitle">🔄 Классика наоборот</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (4ч и день — 127 монет)</div>
-          <div class="sub">на закрытии каждой 4ч-свечи: сигналы 12 классических индикаторов, модель выбирает лучшие ~0.3%; сделка — лонг против сигнала на продажу по рынку на открытии следующего часа; стоп — закрытие 4ч-свечи на 0.4 дневного ATR ниже входа, аварийный 0.8 ATR, тейк 8R, выход через 96 ч; не больше 30 сразу; не берёт сигнал у вершины 90-дневного диапазона, при слишком тихом часе и далеко над EMA50. Реальные сделки — переключатель «↳ 🔄 Классика» в автоторговле (по умолчанию включён)</div>
+          <div class="label">Сканирование сигналов классики</div>
+          <div class="sub">на закрытии каждой 4ч-свечи: сигналы 12 классических индикаторов, модель выбирает лучшие ~0.3%; сделка — лонг против сигнала на продажу по рынку на открытии следующего часа; стоп — закрытие 4ч-свечи на 0.4 дневного ATR ниже входа, аварийный 0.8 ATR, тейк 8R, выход через 96 ч; не больше 30 сразу; не берёт сигнал у вершины 90-дневного диапазона, при слишком тихом часе и далеко над EMA50.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setCfl"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeCfl"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgCfl"><span class="switchSlider"></span></label>
-      </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-htf);"><summary class="settingsGroupTitle">📏 HTF-уровни</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setHtf" style="--mod-color:var(--m-htf);"><summary class="settingsGroupTitle">📏 HTF-уровни</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Работа (1ч — 127 монет, только лонги)</div>
+          <div class="label">Поиск уровней HTF</div>
           <div class="sub">в начале часа: уровни старших графиков под ценой — минимум и середина вчерашнего дня, SMA 20/50/100/200 и линии Боллинджера дня, уровни прошлой недели и месяца, открытия периодов. Две модели оценивают первое касание, берётся то, что выбрала любая из них (~0.5% лучших); вход — когда цена прошла уровень на 0.1%. Стоп по закрытию 4ч-свечи за 1 дневным ATR, аварийный 3 ATR, тейк 3R, выход через 96 ч; не больше 12 сделок сразу</div>
         </div>
         <label class="switch"><input type="checkbox" id="setHtf"><span class="switchSlider"></span></label>
       </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setZonesOwnScan setZonesZm" style="--mod-color:var(--m-zones);"><summary class="settingsGroupTitle">🎯 Зоны</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
+          <div class="label">Тейк обычных зон, % от входа</div>
+          <div class="sub">Пусто — тейк подбирает обучение. Не переопределяет правила модели сильных зон.</div>
         </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeHtf"><span class="switchSlider"></span></label>
+        <input type="number" id="setZonesTpPct" min="0.1" max="200" step="0.5" placeholder="авто" style="width:70px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
+          <div class="label">Сколько дней ждать зону</div>
+          <div class="sub">если цена не дошла до зоны за столько дней после поста — в архив (пробитая зона закрывается сразу)</div>
         </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgHtf"><span class="switchSlider"></span></label>
+        <input type="number" id="setZonesMaxDays" min="1" max="90" step="1" style="width:70px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Наш поиск зон</div>
+          <div class="sub">Ищет собственные уровни, ведёт виртуальную статистику. Реальные входы и сообщения настраиваются отдельно.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setZonesOwnScan"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Сильные зоны — модель</div>
+          <div class="sub">Ищет и оценивает собственные зоны раз в час (модель обучена на 127 монетах). Включено — новые сигналы и виртуальный учёт; для реальных входов нужны отдельное разрешение сильных зон и Binance.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setZonesZm"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <div class="setSection">Торговля на бирже</div>
-    <details class="settingsGroup" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">💱 Биржа и счёт</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setNeuro" style="--mod-color:var(--neuro);"><summary class="settingsGroupTitle">🧠 Neuro</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">⚡ Лимитки торгуют на Binance</div>
-          <div class="sub">реальные лимитки, стоп и тейк — на Binance USDⓈ-M (модель училась на его свечах), сигналы и виртуальные сделки — тоже по свечам Binance; выключено — на Gate. Ключи и баланс — во вкладке ⚡</div>
+          <div class="label">Почасовое сканирование Neuro</div>
+          <div class="sub">Включено — модель оценивает закрытую часовую свечу, формирует новые сигналы и виртуальные сделки. Выключено — новые сигналы Neuro не ищутся. Разрешение новых реальных входов находится в разделе «Автоторговля».</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setNeuro"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow" style="display:none;">
+        <div>
+          <div class="name">Neuro: дополнительные условия (12)</div>
+          <div class="sub">ликвидации, long/short толпы, OI+цена, изменение фандинга, премия к индексу, открытие недели/месяца, хай/лоу прошлого дня, сжатие, серия 5+, сила к BTC, круглые уровни — действует со следующего майнинга; выключите, чтобы сравнить с прежним набором</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setNeuroExtra"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setRbx" style="--mod-color:var(--m-rbx);"><summary class="settingsGroupTitle">📈 Пробой диапазона</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Сканирование пробоев 1д / 12ч</div>
+          <div class="sub">после закрытия свечи: монета шла в узком коридоре (день — 20 свечей, 12ч — 30) и закрылась за ним по своему тренду (EMA200) — вход; стоп 1.5 ATR, выход по 20-свечному минимуму / максимуму; не больше 6 сделок в одну сторону на каждом графике</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setRbx"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Четверть на +1R</div>
+          <div class="sub">на +1R закрыть четверть позиции и перенести стоп в безубыток, остаток — по тренду. Винрейт 54% вместо 33%, стопов подряд до 14 вместо 26, рост депозита при той же просадке — как без неё. Действует на новые сделки</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setRbxPart"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setRbs" style="--mod-color:var(--m-rbs);"><summary class="settingsGroupTitle">🚀 Пробой 4ч</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Виртуальное сканирование 4ч</div>
+          <div class="sub">на закрытии каждой 4ч-свечи: пробои узкого коридора по тренду, модель берёт оцененные выше +0.8R (~4 в неделю); вход на открытии следующей свечи, стоп 1.5 ATR, тейк 2R, выход через 48 ч. Пока без реальных сделок</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setRbs"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setCas" style="--mod-color:var(--m-cas);"><summary class="settingsGroupTitle">🌊 Каскад EMA</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Почасовое сканирование каскада</div>
+          <div class="sub">в начале часа: свеча закрылась за всем каскадом EMA 5/10/14/20/28 и модель оценила пробой выше порога — вход; стоп за экстремумом 24 свечей, тейк 2R, выход через 48 ч; не больше 12 сделок в одну сторону</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setCas"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="modules" data-summary-inputs="setSnr" style="--mod-color:var(--snr);display:none;"><summary class="settingsGroupTitle">S/R Zones (Flux Charts)</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Бэктест и живые сигналы S/R</div>
+          <div class="sub">зоны поддержки/сопротивления по pivot high/low (порт индикатора Flux Charts), отскок от неповреждённого уровня — вход, стоп и тейк подбираются перебором по таймфрейму/pivot/силе/RR с проверкой на train/test</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setSnr"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">↳ Сколько монет держать в топе</div>
+          <div class="sub">бэктест проверяет всю вселенную каждый цикл — здесь только сколько лучших по TEST avg P&L остаются активными (торгуются)</div>
+        </div>
+        <input type="number" id="setSnrTopN" min="1" max="30" step="1" style="width:60px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">↳ Сколько монет отображать</div>
+          <div class="sub">не меньше числа выше — торгуются только лучшие по числу выше, остальные показываются серым как справочные</div>
+        </div>
+        <input type="number" id="setSnrDisplayN" min="1" max="30" step="1" style="width:60px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">↳ Автоторговля: только лучшая карточка</div>
+          <div class="sub">торговать только ОДНУ монету — первую карточку (лучший средний R на проверочной части после комиссий). Остальные активные монеты продолжают давать сигналы и уведомления, но автоторговля по ним не открывает сделки</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setSnrSingleBest"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <div class="setSection" data-settings-section="trade"><strong>Автоторговля</strong><span>Разрешения новых входов, выбор биржи и размер риска.</span></div>
+    <details class="settingsGroup" data-settings-section="trade" style="--mod-color:var(--neg);" data-warn><summary class="settingsGroupTitle">✅ Разрешения на реальные входы</summary><div class="settingsGroupBody"><div class="settingsNote">Это разрешения новых входов, а не число открытых позиций. Для реальной сделки нужны работающий индикатор, соответствующая биржа/API, выключенный dry-run и выполнение условий риска. Выкл — новых реальных входов от модуля нет; не является командой закрытия позиции.</div>
+      <div class="settingRow">
+        <div>
+          <div class="label">⚡ Лимитки 4ч+2ч</div>
+          <div class="sub">Вкл — разрешает выставлять реальные лимитки по сигналам ⚡ на выбранной бирже. Выкл — новые реальные входы не ставятся.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeDlm"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">P/R — Peak Reversal</div>
+          <div class="sub">Разрешает реальные входы P/R на выбранной бирже. Риск на сделку — в разделе «Риск и размер позиции».</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradePrv"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🧱 SMC</div>
+          <div class="sub">Разрешает реальные входы при касании уровня SMC; правила сопровождения прежние.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeSmc"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow"><!-- v0.99.618 — «EMA — касания» trades again -->
+        <div>
+          <div class="label">📐 EMA — касания</div>
+          <div class="sub">Разрешает реальные входы при касаниях EMA; правила сопровождения прежние.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeEmw"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🔄 Классика наоборот</div>
+          <div class="sub">Разрешает реальные лонги по сигналам модели. Условия входа и выхода определяет Классика.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeCfl"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">📏 HTF-уровни</div>
+          <div class="sub">Разрешает реальные лонги по HTF; стопы, тейки и выходы по правилам модуля.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeHtf"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🎯 Обычные зоны из Telegram</div>
+          <div class="sub">Разрешает реальные входы по зонам из Telegram. Также нужен для реальных входов по нашему поиску. Не требуется для сильных зон.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeZones"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Зоны — движение к зоне</div>
+          <div class="sub">Отдельная сделка по направлению к ближайшей линии из поста, если правила и история позволяют. Выкл — новых реальных входов этого типа нет.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeZonesAppr"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Зоны — наш поиск</div>
+          <div class="sub">Реальные входы по найденным ботом обычным зонам. Нужны включённый поиск и разрешение обычных зон. Выкл — виртуальный учёт.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeZonesOwn"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🎯 Сильные зоны — независимо</div>
+          <div class="sub">Разрешает реальные лимитки сильных зон только на Binance: дальний край, стоп на 1 дневной ATR за зоной, тейк 4R. Нужны сканирование сильных зон и разрешение Binance новых модулей. Галочка обычных зон НЕ нужна. Выкл — виртуальный учёт.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeZonesZm"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🧠 Neuro</div>
+          <div class="sub">Разрешает реальные входы Neuro на Binance. Нужны сканирование Neuro и разрешение Binance новых модулей. Выкл — виртуальный учёт.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeNeuro"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow" style="display:none;">
+        <div>
+          <div class="label">Neuro — лучшая карточка (старый режим)</div>
+          <div class="sub">Относится только к прежнему ранжированию карточек; текущий почасовой Neuro v3 не выбирает сигналы этим переключателем.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setNeuroSingleBest"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">📈 Пробой диапазона 1д / 12ч</div>
+          <div class="sub">Разрешает реальные входы обычного пробоя на Binance. Нужны его сканирование и разрешение Binance новых модулей. Не относится к 🚀 Пробою 4ч.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeRbx"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">🌊 Каскад EMA</div>
+          <div class="sub">Разрешает реальные входы каскада на Binance. Нужны его сканирование и разрешение Binance новых модулей.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeCas"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow" style="display:none;">
+        <div>
+          <div class="label">↳ S/R Zones</div>
+          <div class="sub">риск % от баланса из общих настроек, тот же автоматический расчёт плеча и размера позиции, что и у остальных режимов</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutotradeSnr"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingsNote">🚀 Пробой 4ч — только виртуальный, разрешения реальных входов для него нет.</div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="trade" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">💱 Биржа, допуск и маржа</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Лимитки ⚡: Binance</div>
+          <div class="sub">Вкл — реальные ордера лимиток направляются на Binance USDⓈ-M. Выкл — на Gate. Требуются ключи соответствующей биржи.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setDlmBinance"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">P/R, SMC, EMA, HTF, Классика — тоже на Binance</div>
-          <div class="sub">реальные сделки этих модулей — на тот же счёт Binance, что и ⚡ (вместо Gate): вход по рынку при касании, стоп и тейк на бирже, маржа — по настройке ниже; на монету одна позиция на весь счёт (есть позиция или лимитка ⚡ — сделки нет). Риск — поле модуля, пусто: P/R 3.75%, SMC 3.125%, EMA 3.75%, HTF 2.5%. На истории (честный отбор сделок) ⚡ 4.5% вместе с ними — медиана за год примерно вдвое больше, чем один ⚡, при той же просадке; без ⚡ эти три слабые. Включается вместе с автоторговлей самих модулей</div>
+          <div class="label">Связка P/R, SMC, EMA, HTF, Классика: Binance</div>
+          <div class="sub">Вкл — эти модули используют счёт Binance; выкл — Gate. Нужны отдельные разрешения модулей. На Binance новая сделка не открывается при конфликте с существующей позицией или лимиткой.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setBnOthers"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
-        <div><div class="label">Binance: новые модули</div>
-        <div class="sub">Разрешить реальные сделки на Binance для «Сильные зоны», Neuro, Каскад, 📈 Пробой 1д/12ч по их отдельным переключателям. Проверьте API, доступный баланс и риск перед включением. Без разрешения новые ордера не отправляются ни на одну биржу.</div></div>
+        <div><div class="label">Разрешить Binance для новых модулей</div>
+        <div class="sub">Сильные зоны, Neuro, Каскад и 📈 Пробой 1д/12ч: вкл — разрешает новые реальные входы при включённом модуле и его автоторговле. Выкл — новые реальные ордера этих модулей не отправляются; на Gate не переключаются.</div></div>
         <label class="switch"><input type="checkbox" id="setBinanceMigratedLive"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">Кросс-маржа, плечо — максимум монеты на Binance, общий риск до 100%</div>
-          <div class="sub hintx">новые позиции на Binance — в кросс-марже с наибольшим плечом, которое Binance даёт монете при этом размере позиции (не больше лимита аккаунта; потеря на стопе от плеча не зависит — размер позиции считается от риска, а маржи на позицию нужно меньше), а предел — сам риск: сумма потерь всех открытых позиций и выставленных лимиток ⚡, если все сработают по стопам на бирже, не больше 90% счёта (новая сделка урезается, чтобы в него уложиться). В изолированной марже пределом была маржа: на истории она урезала 31% сделок и отменяла ещё 20% — долгие позиции SMC / P/R / EMA держали её, когда приходили лучшие пачки ⚡. За год со $100: плохой год $1 631 → $2 393, медиана $17 743 → $24 773, последние 12 мес $37 206 → $72 757, просадка та же ~61%. Выключено — как раньше: изолированная, плечо по стопу. Монета, где Binance не даёт сменить режим (на ней позиция или ордер), торгуется по-старому</div>
+          <div class="label">Кросс-маржа Binance</div>
+          <div class="sub hintx">Вкл — кросс-маржа, допустимое для монеты и счёта плечо; общий лимит риска основной связки по коду 100% счёта; Классика имеет отдельный лимит. Выкл — изолированная маржа. Уже открытая позиция или ордер могут мешать смене режима. Кросс-маржа может подвергать риску весь счёт.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setBnCross"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">Бумажная торговля (dry-run)</div>
-          <div class="sub">без реальных ордеров. Существующие ордера останутся на бирже; автоматическое сопровождение реальных сделок приостановится. Сторож продолжает проверять защиту — не включайте при открытых позициях без контроля.</div>
+          <div class="label">Бумажный режим (dry-run)</div>
+          <div class="sub">Вкл — реальных ордеров нет; существующие ордера остаются, автоматическое сопровождение реальных сделок приостанавливается. Сторож продолжает проверять защиту. Выкл — разрешённые модули могут выставлять реальные ордера. Не переключайте при открытых позициях без контроля.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setAutotradeDryRun"><span class="switchSlider"></span></label>
       </div>
-      <div class="sub hintx" style="padding:8px 14px;">Ключи Binance задаются на вкладке ⚡ Лимитки, в блоке «Биржа». Ниже — ключи Gate.io.</div>
+      <div class="sub hintx" style="padding:8px 14px;">Ключи Binance и баланс находятся там в блоке «Биржа»: <button type="button" class="settingsLink" data-settings-go="dlm">Открыть вкладку ⚡ Лимитки</button>. Ниже — ключи Gate.io (если используется Gate).</div>
       <div class="settingRow">
         <div>
           <div class="label">API-ключи Gate.io</div>
@@ -50128,138 +50488,13 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <div id="moduleAcctRows" class="dim">загрузка...</div>
       </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--neg);" data-warn><summary class="settingsGroupTitle">✅ Какие модули торгуют</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="trade" style="--mod-color:var(--warn);"><summary class="settingsGroupTitle">⚖️ Риск и размер позиции</summary><div class="settingsGroupBody">
+      <div class="settingsNote">Риск — доля счёта, которую расчёт позиции планирует потерять на стопе, а не сумма маржи. Пустое поле возвращает значение модуля по умолчанию. Комиссии, проскальзывание и аварийные стопы могут изменить фактическую потерю. У ⚡ применяются дополнительные множители и ограничения.</div>
+      <div class="riskGrid"><label class="riskField" for="setRiskPctDlm"><span>⚡ Лимитки</span><span class="riskValue"><input type="number" id="setRiskPctDlm" min="0.1" max="100" step="0.05" placeholder="4"><span>%</span></span><small>По умолчанию: 4%</small></label><label class="riskField" for="setRiskPctPrv"><span>P/R</span><span class="riskValue"><input type="number" id="setRiskPctPrv" min="0.1" max="100" step="0.5" placeholder="3.75"><span>%</span></span><small>По умолчанию: 3.75% Binance / 0.5% Gate</small></label><label class="riskField" for="setRiskPctSmc"><span>🧱 SMC</span><span class="riskValue"><input type="number" id="setRiskPctSmc" min="0.1" max="100" step="0.05" placeholder="3.125"><span>%</span></span><small>По умолчанию: 3.125% Binance / 0.25% Gate</small></label><label class="riskField" for="setRiskPctEmw"><span>📐 EMA</span><span class="riskValue"><input type="number" id="setRiskPctEmw" min="0.1" max="100" step="0.5" placeholder="3.75"><span>%</span></span><small>По умолчанию: 3.75% Binance / 0.5% Gate</small></label><label class="riskField" for="setRiskPctCfl"><span>🔄 Классика</span><span class="riskValue"><input type="number" id="setRiskPctCfl" min="0.1" max="100" step="0.05" placeholder="2"><span>%</span></span><small>По умолчанию: 2% Binance / 0.25% Gate</small></label><label class="riskField" for="setRiskPctHtf"><span>📏 HTF</span><span class="riskValue"><input type="number" id="setRiskPctHtf" min="0.1" max="100" step="0.05" placeholder="2.5"><span>%</span></span><small>По умолчанию: 2.5% Binance / 0.25% Gate</small></label><label class="riskField" for="setRiskPctZm"><span>🎯 Сильные зоны</span><span class="riskValue"><input type="number" id="setRiskPctZm" min="0.1" max="100" step="0.1" placeholder="0.5"><span>%</span></span><small>По умолчанию: 0.5%</small></label><label class="riskField" for="setRiskPctZones"><span>Обычные зоны</span><span class="riskValue"><input type="number" id="setRiskPctZones" min="0.1" max="100" step="0.5" placeholder="общий %"><span>%</span></span><small><span id="settingsZonesDefault">По умолчанию: общий риск</span></small></label><label class="riskField" for="setRiskPctNeuro"><span>🧠 Neuro</span><span class="riskValue"><input type="number" id="setRiskPctNeuro" min="0.1" max="100" step="0.5" placeholder="0.5"><span>%</span></span><small>По умолчанию: 0.5%</small></label><label class="riskField" for="setRiskPctRbx"><span>📈 Пробой 1д/12ч</span><span class="riskValue"><input type="number" id="setRiskPctRbx" min="0.1" max="100" step="0.1" placeholder="0.5"><span>%</span></span><small>По умолчанию: 0.5%</small></label><label class="riskField" for="setRiskPctCas"><span>🌊 Каскад</span><span class="riskValue"><input type="number" id="setRiskPctCas" min="0.1" max="100" step="0.1" placeholder="0.5"><span>%</span></span><small>По умолчанию: 0.5%</small></label><label class="riskField" style="display:none;" for="setRiskPctSnr"><span>S/R</span><span class="riskValue"><input type="number" id="setRiskPctSnr" min="0.1" max="100" step="0.5" placeholder="0.5"><span>%</span></span><small>По умолчанию: 0.5%</small></label></div>
       <div class="settingRow">
         <div>
-          <div class="label">⚡ Лимитки 4ч+2ч</div>
-          <div class="sub">настоящие лимитки на бирже из вкладки ⚡ (до 20 позиций, с лимитками — до 26, по монете без чужой позиции); исполнилась — стоп триггером и тейк лимиткой «только закрытие», через 5 дней 8 ч бот закрывает остаток. Риск — поле «⚡» выше (пусто = 4%, больше 10% не берётся); не хватает свободной маржи — риск сделки уменьшается</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeDlm"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">P/R — Peak Reversal</div>
-          <div class="sub">вход по рынку в начале часа, стоп 1.5 ATR и тейк 3R сразу на бирже, выход через 48 свечей; риск — поле «P/R» ниже (пусто = 0.5%, не общий %)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradePrv"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🧱 SMC</div>
-          <div class="sub">реальная сделка по рынку при касании уровня (на Binance, если включены P/R, SMC, EMA на Binance; иначе Gate): аварийный стоп 2 дневных ATR и тейк 3R сразу на бирже, выход по закрытию 4ч-свечи за 1 дневным ATR, после +2R стоп на бирже переносится в безубыток (освобождает общий риск для ⚡), через 96 ч бот закрывает сделку. Риск — поле «🧱» выше (пусто = 2.5% на Binance)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeSmc"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow"><!-- v0.99.618 — «EMA — касания» trades again -->
-        <div>
-          <div class="label">📐 EMA — касания</div>
-          <div class="sub">реальная сделка по рынку при касании уровня «на прицеле»: стоп 0.75 дневного хода за EMA, тейк 4 риска, закрытие через 3 дня. Риск — поле «EMA» (пусто — 0.5%, не общий %)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeEmw"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🔄 Классика наоборот</div>
-          <div class="sub">реальный лонг по рынку сразу после закрытия 4ч-свечи (на Binance, если включены P/R, SMC, EMA на Binance; иначе Gate): аварийный стоп 1.5 дневного ATR и тейк 4R сразу на бирже, выход по закрытию дневной свечи (00:00 UTC) за 0.75 ATR, через 96 ч бот закрывает сделку; цена ушла от открытия часа дальше 1R или бот был выключен — без сделки. Риск — поле «🔄» выше (пусто = 1% на Binance). Пока модуль новый — по умолчанию выключено</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeCfl"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">📏 HTF-уровни</div>
-          <div class="sub">реальный лонг по рынку, когда цена прошла уровень на 0.1% (на Binance, если включены P/R, SMC, EMA на Binance; иначе Gate): аварийный стоп 3 дневных ATR и тейк 3R сразу на бирже, выход по закрытию дневной свечи (00:00 UTC) за 1 дневным ATR, через 96 ч бот закрывает сделку. Риск — поле «📏» выше (пусто = 2% на Binance)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeHtf"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🎯 Зоны (скрины из Telegram)</div>
-          <div class="sub">вход, когда цена дошла до линии зоны (какой — выбирает обучение, сначала 1-я), стоп за дальней линией зоны с запасом, тейк — свой % из настроек «Зоны» или обученный; риск — общий или свой «Зоны»</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeZones"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Зоны: движение к зоне</div>
-          <div class="sub">если на скрине зоны только с одной стороны от цены — сразу после поста сделка по ходу движения к ближайшей линии (к поддержкам — шорт, к сопротивлениям — лонг), тейк чуть раньше линии; открывается, только когда по истории постов это в плюсе; стоп — лучший по истории</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeZonesAppr"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Зоны: свои (наш поиск)</div>
-          <div class="sub">реальные сделки по зонам, которые нашёл наш поиск. Выключено — они только отслеживаются виртуально (статистика во вкладке «Зоны»). Включайте, когда наш поиск догонит паблик по совпадениям и результату</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeZonesOwn"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Зоны: 🎯 сильные зоны</div>
-          <div class="sub">реальные сделки по зонам модели, обученной на 6 годах истории 127 монет: лимитки на края зоны, стоп — дневной ход монеты за зоной, тейк — 3 риска. Новые реальные сделки только на Binance, без перехода на Gate. Работает сам по себе, без остальных переключателей зон. Отдельный риск: 0.5% по умолчанию. Выключено — только виртуальный учёт во вкладке «Зоны»</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeZonesZm"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🧠 Neuro</div>
-          <div class="sub">вход по рынку в начале часа, стоп и тейк сразу на бирже (стоп 1 ATR, тейк 3R), выход через 48 ч; риск — поле «Neuro» ниже (пусто = 0.5%, не общий %): сделок бывает много одновременно</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeNeuro"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Neuro: только лучшая карточка</div>
-          <div class="sub">вкл — торгуется только первая карточка (лучшая оценка «сумма R ÷ √сделок» на проверке + тесте). Выкл — торгуются монеты, отмеченные галочкой «🤖 торговать»; если отмеченная монета перестала проходить проверку или опустилась в рейтинге — придёт уведомление</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setNeuroSingleBest"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">📈 Пробой диапазона</div>
-          <div class="sub">реальная сделка по рынку после дневного закрытия: стоп 1.5 ATR сразу на бирже, тейка нет — бот закрывает сделку, когда день закроется за 20-дневным минимумом / максимумом. Риск — поле «📈» выше (пусто = 0.5%)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeRbx"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🌊 Каскад EMA</div>
-          <div class="sub">новая реальная сделка по рынку на Binance: стоп и тейк по правилам модели сразу на бирже, частичная фиксация и выход по времени без изменений. Риск — поле «🌊» выше (пусто = 0.5%)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeCas"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow" style="display:none;">
-        <div>
-          <div class="label">↳ S/R Zones</div>
-          <div class="sub">риск % от баланса из общих настроек, тот же автоматический расчёт плеча и размера позиции, что и у остальных режимов</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutotradeSnr"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--warn);"><summary class="settingsGroupTitle">⚖️ Риск и размер позиции</summary><div class="settingsGroupBody">
-      <div class="settingRow" style="flex-wrap:wrap;">
-        <div style="flex:1 1 100%;">
-          <div class="label">Риск на сделку — у каждого модуля свой</div>
-          <div class="sub">% от счёта, который теряется на стопе (0.1–100). Пустое поле — значение модуля по умолчанию (на Binance, по истории связки): ⚡ 4% · P/R 3.75% · 🧱 SMC 3.125% · EMA 3.75% · 📏 HTF 2.5%; остальные модули — 0.5%. У ⚡ к своему % ещё множители: загрузка (×0.625 / ×1.25), дневной WaveTrend (×1.25, если монета на дневке сильно растянута против сделки) и шорты 2ч-потока ×0.5</div>
-        </div>
-        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-          <input type="number" id="setRiskPctNeuro" min="0.1" max="100" step="0.5" placeholder="Neuro 0.5" title="Нейро: пусто — 0.5%" style="width:58px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctSnr" min="0.1" max="100" step="0.5" placeholder="S/R" title="S/R Zones" style="display:none;width:58px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctPrv" min="0.1" max="100" step="0.5" placeholder="P/R 3.75" title="Peak Reversal: пусто — 3% на Binance (0.5% на Gate)" style="width:58px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctEmw" min="0.1" max="100" step="0.5" placeholder="EMA 3.75" title="EMA — касания: пусто — 2% на Binance (0.5% на Gate)" style="width:58px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctZones" min="0.1" max="100" step="0.5" placeholder="Зоны 0.5" title="Зоны: пусто — 0.5%" style="width:58px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctZm" min="0.1" max="100" step="0.1" placeholder="🎯 0.5" title="🎯 Сильные зоны: пусто — 0.5%" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctRbx" min="0.1" max="100" step="0.1" placeholder="📈 0.5" title="📈 Пробой: пусто — 0.5%" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctCas" min="0.1" max="100" step="0.1" placeholder="🌊 0.5" title="🌊 Каскад: пусто — 0.5%" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctDlm" min="0.1" max="100" step="0.05" placeholder="⚡ 4" title="⚡ Лимитки 4ч+2ч: пусто — 4% на сделку, до 20 сделок сразу; больше 10% не берётся" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctSmc" min="0.1" max="100" step="0.05" placeholder="🧱 3.125" title="🧱 SMC: пусто — 2.5% на Binance (0.25% на Gate)" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctHtf" min="0.1" max="100" step="0.05" placeholder="📏 2.5" title="📏 HTF-уровни: пусто — 2% на Binance (0.25% на Gate)" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-          <input type="number" id="setRiskPctCfl" min="0.1" max="100" step="0.05" placeholder="🔄 2" title="🔄 Классика наоборот: пусто — 1% на Binance (0.25% на Gate)" style="width:64px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);">
-        </div>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Авто-риск (лучший % для каждой монеты Neuro / P/R; у Зон — один на все, вместе с тейком)</div>
-          <div class="sub">вместо % выше каждая монета Neuro / P/R торгуется со своим риском на сделку — тем, при котором счёт растёт быстрее всего на длинной дистанции (Келли), осторожно: по сделкам теста (их не видел выбор настроек), с пессимистичной поправкой на малую выборку (без деления пополам). Не больше 50%. Бэктест «с $15» считает так же</div>
+          <div class="label">Автоматический выбор риска</div>
+          <div class="sub">Вкл — там, где предусмотрен авто-риск, используется рассчитанное значение вместо заданного вручную; выкл — индивидуальные поля выше. Это не гарантия меньших потерь.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setAutoRisk"><span class="switchSlider"></span></label>
       </div>
@@ -50279,7 +50514,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       </div>
       <div id="liqRecent" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">урезанных позиций пока не было</div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-rbs);" data-warn><summary class="settingsGroupTitle">🚀 Режим разгона (⚡)</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="trade" style="--mod-color:var(--m-rbs);" data-warn><summary class="settingsGroupTitle">🚀 Режим разгона (⚡)</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Режим разгона</div>
@@ -50293,11 +50528,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <input type="number" id="setDlmBoostCap" min="1" step="1" placeholder="5" style="width:90px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);"></div>
       <div id="boostStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
     </div></details>
-    <div class="setSection">Уведомления</div>
-    <details class="settingsGroup" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🔔 Telegram: общее и сделки</summary><div class="settingsGroupBody">
+    <div class="setSection" data-settings-section="notifications"><strong>Уведомления</strong><span>Telegram: сигналы, итоги, сеть, отчёты и доставляемые копии.</span></div>
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🔔 Telegram: общее и сделки</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">Уведомления в Telegram</div>
+          <div class="label">Отправлять уведомления в Telegram</div><div class="sub">Общее разрешение сообщений; отдельные категории ниже определяют, что отправляется. Это не отключает торговлю.</div>
           <div class="sub" id="setTelegramSub">проверка...</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTelegram"><span class="switchSlider"></span></label>
@@ -50317,11 +50552,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setTgTradeResultsReal"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">📣 Сигналы модулей</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">📣 Сигналы модулей</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
-          <div class="label">⚡ Лимитки</div>
-          <div class="sub">новые лимитки раз в 4 часа и исполнение реальной (итоги сделок — общим переключателем «Итоги сделок»); по умолчанию выключено</div>
+          <div class="label">⚡ Лимитки 4ч+2ч</div>
+          <div class="sub">Сообщения о новых лимитках и исполнениях; итог сделок — в общем переключателе.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTgDlm"><span class="switchSlider"></span></label>
       </div>
@@ -50362,21 +50597,21 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">🎯 Зоны</div>
+          <div class="label">🎯 Зоны из Telegram</div>
           <div class="sub">распознанный пост, цена дошла до линии, вход, пробой зоны</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramZones"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">↳ 🔎 Наш поиск зон</div>
+          <div class="label">Наш поиск зон</div>
           <div class="sub">пока поиск не доказал, что работает (меньше 30 его отработавших зон или средний результат не в плюсе), — в Telegram ничего не шлёт, всё видно во вкладке «Зоны». Потом — только сильные новые зоны (оценка от 0.7) и открытие/закрытие сделок по ним, без касаний и пробоев</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTgZonesOwn"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">↳ 🎯 Сильные зоны</div>
+          <div class="label">🎯 Сильные зоны</div>
           <div class="sub">новая зона (лимитки, стоп, тейк), налив лимиток и итог сделки; касания и пробои — только во вкладке</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTgZonesZm"><span class="switchSlider"></span></label>
@@ -50397,14 +50632,14 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">📈 Пробой диапазона</div>
+          <div class="label">📈 Пробой 1д / 12ч</div>
           <div class="sub">новая сделка и её итог</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTgRbx"><span class="switchSlider"></span></label>
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">🚀 Пробой 4ч</div>
+          <div class="label">🚀 Пробой 4ч (виртуально)</div>
           <div class="sub">новая виртуальная сделка (итог — переключателем «Итоги сделок»)</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTgRbs"><span class="switchSlider"></span></label>
@@ -50424,35 +50659,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setTelegramSnr"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🛠 Сервисные сообщения</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">💰 Совет по выводу прибыли</div>
-          <div class="sub">1-го числа каждого месяца. Тот же переключатель, что в «Деньги и контроль»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setWdEnabled"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">📊 Итоги месяца: план и факт</div>
-          <div class="sub">1-го числа. Тот же переключатель, что в «Деньги и контроль»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setReportEnabled"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🛡 Сторож</div>
-          <div class="sub">живые сделки хуже бэктеста. Тот же переключатель, что в «Деньги и контроль»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setWatchEnabled"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">💾 Резервная копия</div>
-          <div class="sub">архив раз в сутки. Тот же переключатель, что в «Система»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setBackupEnabled"><span class="switchSlider"></span></label>
-      </div>
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🛠 Сеть и часовая статистика</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Нестабильность сети</div>
@@ -50462,18 +50669,34 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       </div>
       <div class="settingRow">
         <div>
-          <div class="label">Часовая статистика</div>
-          <div class="sub">сводка винрейта по всем режимам, раз в час</div>
+          <div class="label">Часовая сводка в Telegram</div>
+          <div class="sub">Вкл — отправка сводки винрейта каждый час; требуется включённый сбор статистики ниже. Выкл — сводка не отправляется.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramHourly"><span class="switchSlider"></span></label>
       </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Собирать часовую статистику</div>
+          <div class="sub">Вкл — расчёт винрейта по часам. Выкл — останавливает сбор и часовую сводку, даже при разрешённой отправке.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setHourlyStats"><span class="switchSlider"></span></label>
+      </div>
     </div></details>
-    <div class="setSection">Деньги и контроль</div>
-    <details class="settingsGroup" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">💰 Совет по выводу прибыли</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--m-cfl);"><summary class="settingsGroupTitle">🛡 Сторож: живые сделки против бэктеста</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Сторож торговли и статистики</div>
+          <div class="sub hintx">Вкл — сравнение виртуальных сделок с историей раз в 30 минут и проверка защитных стопов Binance раз в 2 минуты; подтверждённые проблемы — предупреждение в Telegram. Выкл — автоматические проверки и предупреждения сторожа прекращаются. Бот не закрывает позиции по результатам этих проверок.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setWatchEnabled"><span class="switchSlider"></span></label>
+      </div>
+      <div id="watchStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">💰 Совет по выводу прибыли</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Совет в Telegram 1-го числа</div>
-          <div class="sub hintx">раз в месяц — сколько лучше вывести с Binance: ниже порога ничего (баланс растёт), выше — доля новой прибыли (сверх прошлого максимума счёта; после плохого месяца — 0), с баланса от «минимума с» — не меньше «минимума». Ваши выводы и пополнения бот видит по переводам Binance и не считает их прибылью или убытком. Бот сам ничего не выводит. На истории (год, вся связка): со старта $5k выведено бы $217k, на счёте $489k (без вывода $1.22M); со старта $20k — $535k и $1.26M ($2.56M).</div>
+          <div class="sub hintx">Вкл — раз в месяц бот рассчитает рекомендуемую сумму вывода по новой прибыли Binance и порогам ниже. Сам деньги не выводит. Выкл — совет не приходит.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setWdEnabled"><span class="switchSlider"></span></label>
       </div>
@@ -50487,7 +50710,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <input type="number" id="setWdFloorBal" min="0" step="1000" placeholder="25000" style="width:90px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 6px;border-radius:var(--r-xs);font-size:var(--fs);"></div>
       <div id="wdStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">📊 Итоги месяца: план и факт</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">📊 Итоги месяца: план и факт</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Итоги месяца в Telegram 1-го числа</div>
@@ -50497,34 +50720,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       </div>
       <div id="reportStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;white-space:pre-line;">—</div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-cfl);"><summary class="settingsGroupTitle">🛡 Сторож: живые сделки против бэктеста</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Предупреждать в Telegram</div>
-          <div class="sub hintx">раз в 30 минут: отдельно виртуальная стратегия (по хронологии бэктеста, если есть сопоставимый архив) и записанные исходы попыток входа. Сравнение по календарным периодам учитывает серии коррелированных сделок. Недостаток данных не считается нормой. Повторные аномалии — предупреждение, без вмешательства в торговлю. Отдельно раз в 2 минуты проверяются реальные защитные стопы Binance; тревога только после двух согласующихся проверок. Ошибка связи не означает отсутствие стопа.</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setWatchEnabled"><span class="switchSlider"></span></label>
-      </div>
-      <div id="watchStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
-    </div></details>
-    <div class="setSection">Система</div>
-    <details class="settingsGroup" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">🔄 Обновление и источник данных</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Автообновление с GitHub</div>
-          <div class="sub">каждые 10 минут бот смотрит, нет ли новой версии; если есть — сам делает /update и перезапускается (сообщение в Telegram)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setAutoUpdate"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Сигналы по свечам Binance</div>
-          <div class="sub">модели (📐 EMA, P/R, 🧠 Нейро, 🌊 Каскад, 🧱 SMC, 🎯 зоны, 📈 пробой, ⚡ лимитки) учились на свечах Binance — по ним и считаются сигналы; входы, лимитки, стопы и учёт сделок — на Gate. Монета, которой нет на Binance, или Binance не отвечает — свечи Gate</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setResearchBinance"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">💾 Резервная копия</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">💾 Резервная копия</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Раз в сутки — архив в Telegram</div>
@@ -50536,11 +50732,28 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <button type="button" id="backupNowBtn" onclick="backupNow()">Отправить</button></div>
       <div id="backupStatus" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">🗓 Возраст моделей и переобучение</summary><div class="settingsGroupBody">
-      <div class="sub hintx" style="padding:4px 2px;">P/R переобучается сама 3-го числа каждого месяца на машине GitHub (GitHub Actions, не зависит от подписки): новая модель попадает в бота, только если прошла все проверки, иначе остаётся старая. Остальные модели — запланированная задача в claude.ai 5 января, в бота — только после вашего «да» (порядок — RETRAIN.md в репозитории). Если модель устарела (задача не запустилась — например, закончилась подписка), бот пишет в Telegram не чаще раза в 3 дня.</div>
+    <div class="setSection" data-settings-section="system"><strong>Система</strong><span>Обновления, источник данных, модели и нагрузка.</span></div>
+    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">🔄 Обновление и данные</summary><div class="settingsGroupBody">
+      <div class="settingRow">
+        <div>
+          <div class="label">Автообновление с GitHub</div>
+          <div class="sub">Вкл — проверка версии каждые 10 минут, при новой версии бот загрузит её и перезапустится. Выкл — обновление только вручную. Коммит с той же версией сам по себе не вызывает перезапуск.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setAutoUpdate"><span class="switchSlider"></span></label>
+      </div>
+      <div class="settingRow">
+        <div>
+          <div class="label">Источник свечей: Binance</div>
+          <div class="sub">Вкл — для поддерживаемых сканеров предпочтительны свечи Binance. Выкл — прежний источник; отдельные биржевые модули могут требовать Binance независимо от этой настройки. Не выбирает биржу исполнения ордеров.</div>
+        </div>
+        <label class="switch"><input type="checkbox" id="setResearchBinance"><span class="switchSlider"></span></label>
+      </div>
+    </div></details>
+    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">🗓 Возраст моделей и переобучение</summary><div class="settingsGroupBody">
+      <div class="sub hintx" style="padding:4px 2px;">Показывает дату обучения и следующий срок. P/R обучается ежемесячно; годовые модели — по расписанию проекта. Переобучение не является обычной перезагрузкой бота. Статус зависит от фактически опубликованной модели и отчёта.</div>
       <div id="modelAge" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
     </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">⚙️ Производительность</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">⚙️ Производительность</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="name">Процессы для расчёта бэктестов (Neuro, P/R)</div>
@@ -50555,23 +50768,14 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         </div>
         <input type="number" id="setCalcWorkersBoost" min="0" max="8" step="1" style="width:60px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
       </div>
-      <div class="settingRow">
-        <div>
-          <div class="name">Фильтр Neuro в бэктесте P/R</div>
-          <div class="sub">для каждой монеты подбирается одно условие Neuro («убрать X» / «только X») — только по обучающей части; проверочная решает, принять ли его. Принятый фильтр применяется и к живым сигналам (отсеянный сигнал записывается с пометкой 🧪 и не торгуется). Действует со следующего бэктеста</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setNeuroTradeFilter"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Часовая статистика (сбор)</div>
-          <div class="sub">сам сбор часовой статистики винрейта — выключение здесь остановит и подсчёт, и телеграм-алерт ниже, даже если он включён</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setHourlyStats"><span class="switchSlider"></span></label>
-      </div>
     </div></details>
-    <div class="setSection">Оформление</div>
-    <details class="settingsGroup" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🎨 Оформление</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">↻ История перезапусков</summary><div class="settingsGroupBody">
+      <div class="settingsNote">Причина фиксируется при каждом старте, когда она известна. Аварийное завершение без подтверждённой причины не выдаётся за зависание или обновление. История хранится на устройстве.</div>
+      <div id="settingsRestartHistory" class="settingsHistory" role="status">Загрузка…</div>
+      <div class="settingsNote"><button type="button" class="settingsLink" id="settingsRestartRefresh">Обновить историю</button></div>
+    </div></details>
+    <div class="setSection" data-settings-section="appearance"><strong>Интерфейс</strong><span>Настройки этой страницы и устройства.</span></div>
+    <details class="settingsGroup" data-settings-section="appearance" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🎨 Оформление</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="name">Тема</div>
@@ -50584,7 +50788,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="name">Liquid Glass</div>
-          <div class="sub">полупрозрачные «стеклянные» панели и карточки с бликами поверх цветного фона. Выкл — прежний тёмный вид. Хранится на этом устройстве</div>
+          <div class="sub">полупрозрачные «стеклянные» панели и карточки с бликами поверх цветного фона. Выкл — непрозрачные панели в выбранной теме. Хранится на этом устройстве</div>
         </div>
         <label class="switch"><input type="checkbox" id="setGlassTheme" onchange="setGlassTheme(this.checked)"><span class="switchSlider"></span></label>
       </div>
@@ -50596,182 +50800,8 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setAutoSs" onchange="setAutoScreensaver(this.checked)"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <div class="setSection">Остальные модули</div>
-    <details class="settingsGroup" style="--mod-color:var(--m-zones);"><summary class="settingsGroupTitle">🎯 Зоны</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Свой тейк, % от входа</div>
-          <div class="sub">пусто — тейк подбирает обучение (сначала +4%)</div>
-        </div>
-        <input type="number" id="setZonesTpPct" min="0.1" max="200" step="0.5" placeholder="авто" style="width:70px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Сколько дней ждать зону</div>
-          <div class="sub">если цена не дошла до зоны за столько дней после поста — в архив (пробитая зона закрывается сразу)</div>
-        </div>
-        <input type="number" id="setZonesMaxDays" min="1" max="90" step="1" style="width:70px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🔎 Наш поиск зон</div>
-          <div class="sub">раз в час проверяет 40 самых ликвидных монет Gate по часовым свечам и присылает зоны, от которых ждёт реакции; учится на постах паблика (каждый пост — проверка: нашли бы мы эту зону сами)</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setZonesOwnScan"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">🎯 Сильные зоны</div>
-          <div class="sub">раз в час проверяет 120 самых ликвидных монет: зоны находит так же, как наш поиск, а оценивает модель, обученная на 6 годах истории 127 монет (миллион зон, каждая проверена лесенкой). Берёт ~5% лучших — на истории это 7–12 сделок в неделю, в плюсе каждый год</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setZonesZm"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeZones"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTelegramZones"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--neuro);"><summary class="settingsGroupTitle">🧠 Neuro</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Работа (каждый час — 120 монет)</div>
-          <div class="sub">модель, обученная на 6 годах истории 127 монет: в начале каждого часа оценивает только что закрытую свечу по 89 параметрам; выключение останавливает сигналы и учёт сделок</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setNeuro"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow" style="display:none;">
-        <div>
-          <div class="name">Neuro: дополнительные условия (12)</div>
-          <div class="sub">ликвидации, long/short толпы, OI+цена, изменение фандинга, премия к индексу, открытие недели/месяца, хай/лоу прошлого дня, сжатие, серия 5+, сила к BTC, круглые уровни — действует со следующего майнинга; выключите, чтобы сравнить с прежним набором</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setNeuroExtra"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeNeuro"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTelegramNeuro"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-rbx);"><summary class="settingsGroupTitle">📈 Пробой диапазона</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Работа (день и 12ч — 120 монет)</div>
-          <div class="sub">после закрытия свечи: монета шла в узком коридоре (день — 20 свечей, 12ч — 30) и закрылась за ним по своему тренду (EMA200) — вход; стоп 1.5 ATR, выход по 20-свечному минимуму / максимуму; не больше 6 сделок в одну сторону на каждом графике</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setRbx"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Четверть на +1R</div>
-          <div class="sub">на +1R закрыть четверть позиции и перенести стоп в безубыток, остаток — по тренду. Винрейт 54% вместо 33%, стопов подряд до 14 вместо 26, рост депозита при той же просадке — как без неё. Действует на новые сделки</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setRbxPart"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeRbx"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgRbx"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-rbs);"><summary class="settingsGroupTitle">🚀 Пробой 4ч</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Работа (4ч — 127 монет, виртуально)</div>
-          <div class="sub">на закрытии каждой 4ч-свечи: пробои узкого коридора по тренду, модель берёт оцененные выше +0.8R (~4 в неделю); вход на открытии следующей свечи, стоп 1.5 ATR, тейк 2R, выход через 48 ч. Пока без реальных сделок</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setRbs"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgRbs"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--m-cas);"><summary class="settingsGroupTitle">🌊 Каскад EMA</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Работа (1ч — 120 монет)</div>
-          <div class="sub">в начале часа: свеча закрылась за всем каскадом EMA 5/10/14/20/28 и модель оценила пробой выше порога — вход; стоп за экстремумом 24 свечей, тейк 2R, выход через 48 ч; не больше 12 сделок в одну сторону</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setCas"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Торговля на бирже</div>
-          <div class="sub">реальные сделки этого модуля; выключено — только виртуальный учёт. Тот же переключатель, что в «Торговля на бирже → Какие модули торгуют»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setAutotradeCas"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">Уведомления в Telegram</div>
-          <div class="sub">сигналы и сделки этого модуля. Тот же переключатель, что в разделе «Уведомления»</div>
-        </div>
-        <label class="switch"><input type="checkbox" data-mirror="setTgCas"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-    <details class="settingsGroup" style="--mod-color:var(--snr);display:none;"><summary class="settingsGroupTitle">S/R Zones (Flux Charts)</summary><div class="settingsGroupBody">
-      <div class="settingRow">
-        <div>
-          <div class="label">Работа (бэктест + живые сигналы)</div>
-          <div class="sub">зоны поддержки/сопротивления по pivot high/low (порт индикатора Flux Charts), отскок от неповреждённого уровня — вход, стоп и тейк подбираются перебором по таймфрейму/pivot/силе/RR с проверкой на train/test</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setSnr"><span class="switchSlider"></span></label>
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Сколько монет держать в топе</div>
-          <div class="sub">бэктест проверяет всю вселенную каждый цикл — здесь только сколько лучших по TEST avg P&L остаются активными (торгуются)</div>
-        </div>
-        <input type="number" id="setSnrTopN" min="1" max="30" step="1" style="width:60px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Сколько монет отображать</div>
-          <div class="sub">не меньше числа выше — торгуются только лучшие по числу выше, остальные показываются серым как справочные</div>
-        </div>
-        <input type="number" id="setSnrDisplayN" min="1" max="30" step="1" style="width:60px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
-      </div>
-      <div class="settingRow">
-        <div>
-          <div class="label">↳ Автоторговля: только лучшая карточка</div>
-          <div class="sub">торговать только ОДНУ монету — первую карточку (лучший средний R на проверочной части после комиссий). Остальные активные монеты продолжают давать сигналы и уведомления, но автоторговля по ним не открывает сделки</div>
-        </div>
-        <label class="switch"><input type="checkbox" id="setSnrSingleBest"><span class="switchSlider"></span></label>
-      </div>
-    </div></details>
-
-    <div class="dim hint-block" style="font-size:var(--fs);margin-top:16px;">Изменения применяются сразу, без перезапуска, и сохраняются на диск. Здесь только общие переключатели — детальные параметры (RR, буферы, пороги фильтров) настраиваются через переменные окружения при запуске.</div>
+    <div id="settingsEmpty" class="settingsNote" hidden>Ничего не найдено. Попробуйте другое слово.</div>
+    <div class="dim hint-block" style="font-size:var(--fs);margin:16px 0;">Настройки применяются сразу после подтверждения сервером и сохраняются на диск. Тема и оформление хранятся на этом устройстве. Изменение разрешения не означает, что позиция открылась или закрылась.</div>
   </div>
 </div>
 
@@ -56547,7 +56577,11 @@ function applySettingsToInputs(s, resolved = new Set()) {
     ? (s.telegram_queue_ready === false ? '⚠️ Для надёжной очереди уведомлений нужен числовой ID чата и действительный токен бота' : 'токен найден')
     : 'токен не найден — уведомления не уйдут, даже если включено';
   updateHeaderButtonVisibility(s);
-  syncMirrors();
+  const zoneDefault = document.getElementById('settingsZonesDefault');
+  if (zoneDefault && Number.isFinite(s.autotrade_risk_pct)) { zoneDefault.textContent = `По умолчанию: общий риск ${s.autotrade_risk_pct}%`; document.getElementById('setRiskPctZones').placeholder = String(s.autotrade_risk_pct); }
+  if (typeof s.bn_others === 'boolean') for (const [id,bn,gate] of [['setRiskPctPrv',3.75,.5],['setRiskPctSmc',3.125,.25],['setRiskPctEmw',3.75,.5],['setRiskPctHtf',2.5,.25],['setRiskPctCfl',2,.25]]) { document.getElementById(id).placeholder = String(s.bn_others?bn:gate); }
+  settingsConfirmed = true;
+  syncSettingsIndicators();
 }
 async function _settingsRead(resolved) {
   const {status, data:s} = await _uiReadJson('/api/settings', new AbortController());
@@ -56758,81 +56792,112 @@ function updateHeaderButtonVisibility(s) {
 })();
 loadSettings();
 
-// v0.99.259 — per direct user request ("глянь на дизайн меню настроек,
-// может как-то можно улучшить наглядность"): mark every "↳"-prefixed
-// sub-setting row so it can be visually subordinated (indent + muted
-// label) under its own group's main toggle. Runs once — the settings
-// markup itself doesn't change after load.
-document.querySelectorAll('#settingsBody .settingRow .label').forEach(lbl => {
-  const t = lbl.textContent.trim();
-  if (t.startsWith('↳↳')) {
-    lbl.closest('.settingRow').classList.add('subRow', 'subRow2');
-  } else if (t.startsWith('↳')) {
-    lbl.closest('.settingRow').classList.add('subRow');
-  }
-});
-
-// Search-as-you-type filter across every settings row's label+sub text.
-// A group with no matching row (and no non-empty query) hides entirely;
-// a group with at least one match auto-expands so the match is visible
-// without an extra click.
+// v0.99.812 — one canonical control, category navigation and global search.
 const settingsSearchInput = document.getElementById('settingsSearch');
-if (settingsSearchInput) {
-  settingsSearchInput.oninput = () => {
-    const q = settingsSearchInput.value.trim().toLowerCase();
-    document.querySelectorAll('#settingsBody > details.settingsGroup').forEach(group => {
-      let anyMatch = false;
-      const inTitle = !!q && (group.querySelector('summary')?.textContent || '').toLowerCase().includes(q);   // v0.99.793 — the group's own name too
-      group.querySelectorAll('.settingRow').forEach(row => {
-        const text = row.textContent.toLowerCase();
-        const match = !q || inTitle || text.includes(q);
-        row.classList.toggle('searchHidden', !match);
-        if (match) anyMatch = true;
-      });
-      if (inTitle) anyMatch = true;
-      group.classList.toggle('searchHidden', !anyMatch);
-      if (q && anyMatch) group.open = true;
-    });
-    // v0.99.793 — a section label stays only while a group under it does
-    document.querySelectorAll('#settingsBody > .setSection').forEach(sec => {
-      let any = false;
-      for (let el = sec.nextElementSibling; el && !el.classList.contains('setSection'); el = el.nextElementSibling) {
-        if (el.classList.contains('settingsGroup') && !el.classList.contains('searchHidden') && el.style.display !== 'none') any = true;
-      }
-      sec.classList.toggle('searchHidden', !any);
-    });
-  };
-}
-// v0.99.793 — a setting lives in one place; a module's card (and «Сервисные сообщения») shows its switch as a mirror: the same
-// setting, changed from either place
-function syncMirrors() {
-  document.querySelectorAll('#settingsBody input[data-mirror]').forEach(m => {
-    const o = document.getElementById(m.dataset.mirror);
-    if (o) { m.checked = o.checked; m.disabled = o.disabled; }
-  });
-}
-(function() {
-  const body = document.getElementById('settingsBody');
-  if (!body) return;
-  body.addEventListener('change', e => {
-    const t = e.target;
-    if (t && t.dataset && t.dataset.mirror) {
-      const o = document.getElementById(t.dataset.mirror);
-      if (o && !o.disabled) { o.checked = t.checked; o.dispatchEvent(new Event('change', {bubbles: true})); }
+let settingsCategory = 'modules', settingsSearchActive = false, settingsOpenBeforeSearch = null, settingsConfirmed = false;
+const settingsBody = document.getElementById('settingsBody');
+const settingsGroups = [...settingsBody.querySelectorAll(':scope > details.settingsGroup')];
+const settingsSections = [...settingsBody.querySelectorAll(':scope > .setSection')];
+const settingsNav = [...document.querySelectorAll('#settingsNav button')];
+const settingsNormalize = value => String(value || '').toLowerCase().replace(/ё/g,'е');
+const settingsWords = (value, words) => words.every(word => settingsNormalize(value).includes(word));
+function settingsFilter() {
+  const q = settingsNormalize(settingsSearchInput.value).trim();
+  const words = q.split(/\s+/).filter(Boolean);
+  if (q && !settingsSearchActive) settingsOpenBeforeSearch = new Map(settingsGroups.map(g=>[g,g.open]));
+  if (!q && settingsSearchActive && settingsOpenBeforeSearch) {
+    settingsOpenBeforeSearch.forEach((open,g)=>{g.open=open;}); settingsOpenBeforeSearch=null;
+  }
+  settingsSearchActive = !!q;
+  let visibleGroups=0;
+  for (const group of settingsGroups) {
+    const section=group.dataset.settingsSection;
+    const sec=settingsSections.find(e=>e.dataset.settingsSection===section);
+    const title=group.querySelector('summary')?.textContent || '';
+    const titleMatch=!!q && settingsWords(title+' '+(sec?.textContent||''),words);
+    const hiddenLegacy=group.style.display==='none';
+    let hits=0;
+    for (const row of group.querySelectorAll('.settingRow,.riskField')) {
+      if (row.style.display==='none') { row.classList.remove('searchHidden'); continue; }
+      const control=[...row.querySelectorAll('input,select')].map(e=>[e.placeholder,e.title,e.getAttribute('aria-label')].filter(Boolean).join(' ')).join(' ');
+      const match=!q||titleMatch||settingsWords(title+' '+row.textContent+' '+control,words);
+      row.classList.toggle('searchHidden',!match); if(match)hits++;
     }
-    syncMirrors();
+    const match=!q || titleMatch || hits>0 || settingsWords(group.textContent,words) && !group.querySelector('.settingRow,.riskField');
+    group.classList.toggle('searchHidden',!match);
+    group.classList.toggle('categoryHidden',!q && settingsCategory!=='all' && section!==settingsCategory);
+    if(!hiddenLegacy && match && (q || settingsCategory==='all'||section===settingsCategory)){
+      visibleGroups++; if(q)group.open=true;
+    }
+  }
+  for (const sec of settingsSections) {
+    const visible=settingsGroups.some(g=>g.dataset.settingsSection===sec.dataset.settingsSection && g.style.display!=='none' && !g.classList.contains('searchHidden') && !g.classList.contains('categoryHidden'));
+    sec.classList.toggle('categoryHidden',!visible);
+  }
+  settingsNav.forEach(b=>b.setAttribute('aria-pressed',String(!q && b.dataset.settingsNav===settingsCategory)));
+  const info=document.getElementById('settingsFindInfo'); info.hidden=!q; info.textContent=q?`Поиск во всех разделах · групп: ${visibleGroups}`:'';
+  document.getElementById('settingsEmpty').hidden=visibleGroups!==0;
+}
+settingsSearchInput.oninput=settingsFilter;
+function settingsSelectCategory(category) {
+  settingsCategory=category; settingsSearchInput.value=''; settingsFilter();
+  settingsBody.scrollTop=0;
+}
+settingsNav.forEach(b=>b.addEventListener('click',()=>settingsSelectCategory(b.dataset.settingsNav)));
+// Bind an accessible name to the existing controls; no change to save semantics.
+settingsBody.querySelectorAll('.settingRow').forEach((row,idx)=>{
+  const title=row.querySelector('.label,.name'), sub=row.querySelector('.sub');
+  if(!title)return;
+  if(sub && !sub.id)sub.id='settingsHelp'+idx;
+  row.querySelectorAll('input,select').forEach(input=>{
+    if(!input.getAttribute('aria-label'))input.setAttribute('aria-label',title.textContent.trim());
+    if(sub)input.setAttribute('aria-describedby',sub.id);
   });
-  body.addEventListener('click', e => {   // a row's explanation: two lines, a tap opens the rest
-    const sub = e.target.closest && e.target.closest('.settingRow .sub');
-    if (sub && !e.target.closest('a, button, input, select')) sub.classList.toggle('open');
-  });
-})();
-
+});
+function syncSettingsIndicators() {
+  for (const group of settingsGroups) {
+    if(!group.dataset.summaryInputs)continue;
+    let state=group.querySelector('.settingGroupState');
+    if(!state){state=document.createElement('span');state.className='settingGroupState';group.querySelector('summary').append(state);}
+    const inputs=group.dataset.summaryInputs.split(' ').map(id=>document.getElementById(id)).filter(Boolean);
+    const count=inputs.filter(input=>input.checked).length;
+    state.textContent=!settingsConfirmed?'—':(inputs.length===1?(count?'Скан вкл':'Скан выкл'):`Поиск ${count}/${inputs.length}`);
+    state.classList.toggle('enabled',settingsConfirmed&&count>0);
+  }
+}
+settingsBody.addEventListener('click',e=>{
+  const b=e.target.closest('[data-settings-go]');
+  if(b){settingsModal.classList.remove('open');document.querySelector('.tab[data-tab="'+b.dataset.settingsGo+'"]').click();}
+});
+settingsFilter();
+async function loadRestartHistory() {
+  const el=document.getElementById('settingsRestartHistory');
+  if(!el)return;
+  try {
+    const ctl=new AbortController();
+    const {status,data:d}=await _uiReadJson('/api/restarts',ctl,8000);
+    if(status<200||status>=300||!d||!Array.isArray(d.history))throw new Error(d?.error||'Нет данных');
+    el.replaceChildren();
+    if(d.error){const warning=document.createElement('div');warning.className='warnTxt';warning.textContent=d.error;el.append(warning);}
+    if(!d.history.length){if(!d.error)el.textContent='История ещё не накоплена.';return;}
+    for(const r of d.history.slice(0,30)){
+      const item=document.createElement('div');item.className='settingsHistoryEntry';
+      const label=document.createElement('strong');label.textContent=(r.label||'Причина неизвестна') + (r.confirmed===false && r.reason!=='initial'?' · не подтверждена':'');
+      const date=document.createElement('div');date.textContent=(Number.isFinite(r.t)?new Date(r.t*1000).toLocaleString('ru-RU'):'Время неизвестно')+(r.version?' · v'+r.version:'')+(r.previous_version && r.previous_version!==r.version?' (была v'+r.previous_version+')':'')+(Number.isFinite(r.elapsed_sec)?' · '+r.elapsed_sec+' с':'');
+      item.append(label,date);
+      if(r.detail){const detail=document.createElement('div');detail.textContent=r.detail;item.append(detail);}
+      el.append(item);
+    }
+  } catch(e){el.textContent='Не удалось прочитать историю перезапусков. '+(e?.message||'');}
+}
+document.getElementById('settingsRestartRefresh').onclick=loadRestartHistory;
+const restartGroup=document.getElementById('settingsRestartHistory').closest('details');
+restartGroup.addEventListener('toggle',()=>{if(restartGroup.open)loadRestartHistory();});
 document.getElementById('settingsBtn').onclick = async () => {
-  // every section starts collapsed (and the search is cleared) on each opening
-  if (settingsSearchInput && settingsSearchInput.value) { settingsSearchInput.value = ''; settingsSearchInput.oninput(); }
+  // Open clean navigation; retain the selected category for quick return.
+  settingsSearchInput.value=''; settingsFilter();
   document.querySelectorAll('#settingsBody details').forEach(d => { d.open = false; });
-  const sb = document.getElementById('settingsBody'); if (sb) sb.scrollTop = 0;
+  settingsBody.scrollTop=0;
   settingsModal.classList.add('open');
   await loadSettings();
   await refreshGateApiStatus();
@@ -56842,9 +56907,8 @@ document.getElementById('settingsCloseBtn').onclick = () => settingsModal.classL
 
 async function _settingsOnChange(input, key, value) {
   input.disabled = true;
-  syncMirrors();
   try { await _settingsWrite({[key]: value}); }
-  finally { input.disabled = false; syncMirrors(); }
+  finally { input.disabled = false; syncSettingsIndicators(); }
 }
 for (const key in setInputs) {
   setInputs[key].onchange = e => _settingsOnChange(e.target, key, e.target.checked);
