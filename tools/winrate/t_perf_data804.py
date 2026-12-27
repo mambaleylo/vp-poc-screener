@@ -33,10 +33,10 @@ def rows(symbol,interval,start,end,limit):
         assert release.wait(4)
     return [mkrow(i*S) for i in range(max(1,(start+S-1)//S),min(7000,end//S+1))][:limit]
 tl=threading.local()
-g=pick('_bnc_miss_active','_bnc_slice','_bnc_window','_bnc_add','_bnc_read','bn_closed',
+g=pick('_bnc_miss_active','_bnc_slice','_bnc_window','_bnc_add','_bnc_gap_due','_bnc_repair','_bnc_read','bn_closed',
        _BNC={},_bnc_lock=threading.Lock(),_bnc_key_locks={},_bnc_history={},_bnc_get=rows,
        _http_is_live=lambda:getattr(tl,'is_live',False),
-       array=array,bisect=bisect,threading=threading,time=SimpleNamespace(time=lambda:now),log_error=lambda s:None)
+       array=array,bisect=bisect,math=math,threading=threading,time=SimpleNamespace(time=lambda:now),log_error=lambda s:None)
 answers=[]
 workers=[threading.Thread(target=lambda:answers.append(g['bn_closed']('AAA_USDT','1h',S,100,now))) for _ in range(2)]
 for t in workers:t.start()

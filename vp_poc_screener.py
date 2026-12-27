@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.816"
+APP_VERSION = "0.99.817"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -175,28 +175,78 @@ def state_saver(path_name):
 
 
 def state_write(path, data):
-    """the state (a JSON string / an object) -> the file, safely; an error is the caller's to log"""
-    if not isinstance(data, str):
+    """Atomic state replacement with a validated, flushed previous snapshot."""
+    import errno
+    if isinstance(data, str):
+        if not isinstance(json.loads(data), dict):
+            raise ValueError("not a JSON state object")
+    else:
+        if not isinstance(data,dict):
+            raise ValueError("not a JSON state object")
         data = json.dumps(data)
     with _state_lock(path):
+        path=os.fspath(path)
+        # Only skip re-parsing the predecessor if this process previously
+        # wrote valid JSON and the file identity has not changed externally.
+        trusted=_STATE_IO.setdefault("trusted",{})
+        bad_seen=_STATE_IO.setdefault("bad_seen",{})
+        def stamp(st):
+            return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
         tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        bak_tmp=tmp+".bak"
         try:
             with open(tmp, "w") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            try:   # the file being replaced (a whole one: it ends as JSON does) stays as .bak
-                with open(path, "rb") as f:
-                    f.seek(-1, 2)
-                    whole = f.read(1) in (b"}", b"]", b"\n")
-                if whole:
-                    shutil.copyfile(path, tmp + ".bak")
-                    os.replace(tmp + ".bak", path + ".bak")
+                written=stamp(os.fstat(f.fileno()))
+            try:
+                with open(path,"rb") as src, open(bak_tmp,"wb") as dst:
+                    before=stamp(os.fstat(src.fileno()))
+                    shutil.copyfileobj(src,dst)
+                    after=stamp(os.fstat(src.fileno()))
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if before!=after or stamp(os.stat(path))!=after:
+                    raise OSError("state changed while copying backup")
+                valid=trusted.get(path)==before
+                if not valid:
+                    try:
+                        with open(bak_tmp,"rb") as f:
+                            valid=isinstance(json.load(f),dict)
+                    except (ValueError,UnicodeError,RecursionError):
+                        valid=False
+                if valid:
+                    os.replace(bak_tmp,path+".bak")
+                else:
+                    # Keep the damaged predecessor for diagnosis, never
+                    # replace the only known-good .bak with invalid JSON.
+                    if bad_seen.get(path)!=before:
+                        os.replace(bak_tmp,f"{path}.bad-{time.time_ns()}")
+                        bad_seen[path]=before
             except OSError:
+                # A failed backup attempt leaves any existing .bak alone.
                 pass
-            os.replace(tmp, path)
+            os.replace(tmp,path)
+            current=stamp(os.stat(path))
+            if current[:4]==written[:4]:
+                trusted[path]=current  # rename can change ctime
+            else:
+                trusted.pop(path,None)
+            # On filesystems supporting directory fsync, make the rename
+            # durable as well as the file contents. Ignore only unsupported
+            # operations; a genuine I/O failure remains a failed save.
+            try:
+                fd=os.open(os.path.dirname(os.path.abspath(path)),os.O_RDONLY|getattr(os,"O_DIRECTORY",0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            except OSError as e:
+                if e.errno not in (errno.EINVAL,errno.ENOTSUP,errno.EOPNOTSUPP,errno.EBADF):
+                    raise
         finally:
-            for x in (tmp, tmp + ".bak"):
+            for x in (tmp,bak_tmp):
                 try:
                     os.remove(x)
                 except OSError:
@@ -32570,24 +32620,87 @@ def _bnc_window(symbol, interval, sec, n, now, known):
 
 
 def _bnc_add(c, rows, sec, now, keep):
-    """Build a privately owned snapshot. Parse the entire row before appending
-    so an invalid field cannot leave columns of different lengths."""
+    """Private snapshot; insert only actual closed, validated exchange bars."""
     cols = [array.array(col.typecode, col) for col in c["cols"]]
     T = cols[0]
     scl = c["scl"]
     for k in rows:
-        t = int(k[0]) // 1000
-        if t + sec > now or (T and t <= T[-1]):
-            continue
-        vals = (t, float(k[1]) / scl, float(k[2]) / scl, float(k[3]) / scl, float(k[4]) / scl, float(k[7]))
-        for col, v in zip(cols, vals):
-            col.append(v)
+        ms=int(k[0])
+        t=ms//1000
+        if t+sec>now:
+            continue  # forming candle
+        if ms!=t*1000 or t%sec:
+            raise ValueError("off-grid Binance candle")
+        j=len(T) if not T or t>T[-1] else bisect.bisect_left(T,t)
+        if j<len(T) and T[j]==t:
+            continue  # immutable confirmed candle
+        vals=(t,float(k[1])/scl,float(k[2])/scl,float(k[3])/scl,float(k[4])/scl,float(k[7]))
+        _,o,h,l,cl,v=vals
+        if (not all(math.isfinite(z) for z in vals[1:]) or min(o,h,l,cl)<=0 or v<0
+                or h<max(o,cl,l) or l>min(o,cl,h)):
+            raise ValueError("invalid Binance OHLCV")
+        if j==len(T):
+            for col,z in zip(cols,vals):
+                col.append(z)
+        else:
+            # Bounded hole repair: don't drop older returned rows just because
+            # newer candles are already cached.
+            for col,z in zip(cols,vals):
+                col.insert(j,z)
     full = c["full"]
     if len(T) > keep + 300:
         for col in cols:
             del col[:len(col) - keep]
-        full = False  # a trimmed cache is no longer the full exchange history
-    return dict(c, cols=cols, n=keep, full=full)
+        full = False
+    gaps=[(a+sec,b-sec) for a,b in zip(T,T[1:]) if b-a>sec]
+    return dict(c,cols=cols,n=keep,full=full,gaps=gaps)
+
+
+def _bnc_gap_due(c,sec,n,now):
+    """A bounded exact missing range within this consumer's closed window."""
+    if not c or not c.get("gaps") or time.time()<c.get("repair_next",0):
+        return None
+    T=c["cols"][0]
+    j=bisect.bisect_right(T,int(now)-sec)
+    if not j or T[j-1]+2*sec<=now:
+        return None  # first refresh the newest closed bar
+    lo=T[max(0,j-n)]
+    hi=T[j-1]
+    clock=time.time()
+    attempted=c.get("repair_attempted") or {}
+    for a,b in reversed(c["gaps"]):
+        if a<=lo or b>=hi:
+            continue
+        # Fetch at most 128 missing bars; no large rebuild or synthetic candles.
+        span=(max(a,b-127*sec),b)
+        if attempted.get(span,0)<=clock:
+            return span
+    return None
+
+
+def _bnc_repair(c,interval,sec,n,now):
+    """Repair one known internal hole using only the exchange's actual rows.
+    Keep prior immutable columns and bounded cooldown even on a timeout."""
+    span=_bnc_gap_due(c,sec,n,now)
+    if span is None:
+        return c
+    a,b=span
+    clock=time.time()
+    attempts={k:v for k,v in (c.get("repair_attempted") or {}).items() if v>clock}
+    attempts[span]=clock+900
+    while len(attempts)>16:
+        attempts.pop(next(iter(attempts)))
+    out=dict(c,repair_next=clock+120,repair_attempted=attempts)
+    try:
+        rows=_bnc_get(c["bsym"],interval,a,b,(b-a)//sec+1)
+        if not isinstance(rows,list) or not rows:
+            return out
+        rows=[r for r in rows if a<=int(r[0])//1000<=b]
+        if rows:
+            out=_bnc_add(out,rows,sec,now,max(n,c.get("n",0)))
+    except Exception as e:
+        log_error(f"binance candle gap {c['bsym']} {interval}: {e}")
+    return out
 
 
 def _bnc_read(key, symbol, interval, sec, n, now, publish=True):
@@ -32601,12 +32714,17 @@ def _bnc_read(key, symbol, interval, sec, n, now, publish=True):
     for cached in (known, hist):
         hit = _bnc_slice(cached, sec, n, now)
         if hit is not None:
-            if publish and n > cached.get("n", 0):
+            repaired=cached
+            if publish and not _http_is_live() and _bnc_gap_due(cached,sec,n,now) is not None:
+                repaired=_bnc_repair(cached,interval,sec,n,now)
+                hit=_bnc_slice(repaired,sec,n,now) or hit
+            if publish and (repaired is not cached or n>cached.get("n",0)):
+                updated=dict(repaired,n=max(n,repaired.get("n",0)))
                 with _bnc_lock:
                     if cached is known:
-                        _BNC[key] = dict(cached, n=n)
+                        _BNC[key]=updated
                     else:
-                        _bnc_history[hkey] = dict(cached, n=n)
+                        _bnc_history[hkey]=updated
             return hit
     try:
         T = known["cols"][0] if known else ()
@@ -32637,6 +32755,8 @@ def _bnc_read(key, symbol, interval, sec, n, now, publish=True):
                 # callers that walk earlier closed candles, not a fresh hit.
                 return _bnc_slice(c, sec, n, now, fresh=False)
         c = _bnc_add(c, rows, sec, now, keep)
+        if publish and not _http_is_live() and _bnc_gap_due(c,sec,n,now) is not None:
+            c=_bnc_repair(c,interval,sec,n,now)
         result = _bnc_slice(c, sec, n, now, fresh=False)
         if result is None:
             return None  # not enough closed history
@@ -32669,7 +32789,10 @@ def bn_closed(symbol, interval, sec, n, now):
         if cached and n <= cached.get("n", 0):
             hit = _bnc_slice(cached, sec, n, now)
             if hit is not None:
-                return hit
+                # Live readers never wait for background hole repair.
+                if _http_is_live() or _bnc_gap_due(cached,sec,n,now) is None:
+                    return hit
+                break
     if lock is None:
         with _bnc_lock:
             lock = _bnc_key_locks.setdefault(key, threading.Lock())
@@ -38581,6 +38704,14 @@ def cfl_flt_ok(r, f):
     return True
 
 
+def _cfl_closed_ok(bars,sec,t_close):
+    if not bars or len(bars)<6 or any(len(col)!=len(bars[0]) for col in bars):
+        return False
+    target=int(t_close)//sec*sec-sec
+    T=[t for t in bars[0] if t<=target]
+    return bool(T and T[-1]==target and all(b-a==sec for a,b in zip(T,T[1:])))
+
+
 def cfl_scan(t_close):
     """at a 4h close (00:00 also the daily): every bot coin's classic events of that close -> scored, the rolling threshold,
     the ones above it opened (virtual) against the signal at the next hour's open"""
@@ -38598,17 +38729,32 @@ def cfl_scan(t_close):
     drought = thr2 is not None and (last_in == 0 or t_close - last_in >= dd_ * 86400)
     thr_eff = thr2 if drought and thr is not None and thr2 < thr else thr
     thr_set = set(m.get("thr_coins") or m.get("coins") or [])
-    btc1 = cfl_klines("BTCUSDT", "1h", CFL_W1 + 10); btcd = cfl_klines("BTCUSDT", "1d", CFL_WD + 2)
     universe=list(dict.fromkeys(m.get("coins") or []))
+    previous=_CFL.get("scan") or {}
+    retry=previous.get("bar")==t_close and previous.get("reference_failed") is True
+    try:
+        btc1=cfl_klines("BTCUSDT","1h",CFL_W1+10)
+        btcd=cfl_klines("BTCUSDT","1d",CFL_WD+2)
+        ref_ok=_cfl_closed_ok(btc1,3600,t_close) and _cfl_closed_ok(btcd,86400,t_close)
+    except Exception:
+        ref_ok=False
+    if not ref_ok:
+        with _cfl_lock:
+            scan={"t":int(time.time()),"bar":t_close,"coins":0,"events":0,"cands":0,"opened":0,"errs":0,"near":[],
+                  "thr":thr,"thr2":thr2,"drought":bool(drought),"reference_failed":True,
+                  "missed_reasons":dict.fromkeys(universe,"reference_btc")}
+            _CFL["scan"]=_scan_merge(previous,scan,False,universe,universe,("coins","events","cands","opened"))
+        cfl_save()
+        return  # no threshold samples or orders; safe to retry without duplicates
     cands,coins,evn,errs,missed=[],0,0,0,[]
     reasons={}
     for bsym in universe:
         heartbeat("cfl_loop")
         try:
             h4 = cfl_klines(bsym, "4h", CFL_W4 + 1); d1 = cfl_klines(bsym, "1d", CFL_WD + 2)
-            if not h4[0] or not d1[0] or h4[0][-1]+14400<t_close or d1[0][-1]+86400<t_close:
+            if not (_cfl_closed_ok(h4,14400,t_close) and _cfl_closed_ok(d1,86400,t_close)):
                 missed.append(bsym)
-                reasons[bsym]="data"
+                reasons[bsym]="4h_gap" if not _cfl_closed_ok(h4,14400,t_close) else "1d_gap"
                 continue
             with _cfl_lock:
                 first = _CFL["first"].get(bsym)
@@ -38624,16 +38770,26 @@ def cfl_scan(t_close):
                 time.sleep(0.3)
                 continue
             h1 = cfl_klines(bsym, "1h", CFL_W1)
+            if not _cfl_closed_ok(h1,3600,t_close):
+                missed.append(bsym); reasons[bsym]="1h_gap"
+                continue
+            local_scores,local_cands=[],[]
             oi = cfl_oi(bsym); fund = cfl_funding(bsym)
             for fam, s, f in cfl_coin_events(bsym, t_close, m, h1, h4, d1, btc1, btcd, oi, fund, first):
-                sc = cfl_score(m, f); evn += 1
-                if bsym in thr_set:   # v0.99.776 — the threshold of the trained coins' scores (the 83 more only traded)
-                    cfl_add_score((t_close - 3600) // 86400, sc)
+                sc = cfl_score(m, f)
+                local_scores.append(sc)
                 fill = next((o for t, o in zip(h1[0], h1[1]) if t == t_close), None)
                 live = h1[4][-1] if h1[0] and h1[0][-1] == t_close else None   # the forming hour's last price
                 if (thr_eff is not None and sc >= thr_eff and t_close - first >= int(r.get("min_age_d", 90)) * 86400
                         and (not r.get("side") or -s == int(r["side"])) and cfl_flt_ok(r, f)):   # v0.99.740 — the trade's side (longs only: against the short signals); v0.99.781 — the filters
-                    cands.append({"bsym": bsym, "fam": CFL_FAMS[fam], "S": s, "score": round(sc, 4), "datr": round(f[2], 4), "fill": fill, "live": live})
+                    local_cands.append({"bsym": bsym, "fam": CFL_FAMS[fam], "S": s, "score": round(sc, 4), "datr": round(f[2], 4), "fill": fill, "live": None if retry else live,"retry":retry})
+            # A failure on the second event must not commit the first event
+            # as a threshold observation or a tradable candidate.
+            if bsym in thr_set:
+                for sc in local_scores:
+                    cfl_add_score((t_close - 3600) // 86400, sc)
+            evn += len(local_scores)
+            cands.extend(local_cands)
             time.sleep(0.8)
         except Exception as e:
             missed.append(bsym)
@@ -38651,7 +38807,7 @@ def cfl_scan(t_close):
     with _cfl_lock:
         _CFL["scan"] = {"t": int(time.time()), "bar": t_close, "coins":len(universe)-len(missed), "events": evn, "thr": round(thr, 4) if thr is not None else None,
                         "thr2": round(thr2, 4) if thr2 is not None else None, "drought": bool(drought),
-                        "cands":len(cands),"opened":opened,"errs":errs,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,"missed_reasons":reasons,
+                        "cands":len(cands),"opened":opened,"errs":errs,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,"missed_reasons":reasons,"reference_failed":False,
                         "near": [{"symbol": _bn_gate_sym(c["bsym"])[0], "fam": c["fam"], "side": -c["S"], "score": c["score"]} for c in cands[:8]]}
         _CFL["last_bar"] = t_close
         cut = str(int(t_close // 86400) - 220)
@@ -38701,7 +38857,7 @@ def cfl_open(c, t_close, m):
     live = c["live"] / scl if c.get("live") else None
     if tr.get("entry") and live and abs(live - tr["entry"]) > abs(tr["entry"] - tr["sl"]):   # the price a whole R away from the open already
         tr["late"] = round(abs(live - tr["entry"]) / abs(tr["entry"] - tr["sl"]), 2)
-    if time.time() - t_close > 15 * 60:   # the scan of an old close (the bot was off): the record only
+    if c.get("retry") or time.time() - t_close > 15 * 60:   # the scan of an old close (the bot was off): the record only
         tr["rt"] = True
     tr["ex"]="binance" if bn_routed("cfl") else "gate"
     want=bool(AUTOTRADE_ENABLED_CFL and live and tr.get("entry") and not tr.get("late") and not tr.get("rt"))
@@ -38710,6 +38866,11 @@ def cfl_open(c, t_close, m):
         if any(t["id"]==tr["id"] for t in _CFL["trades"]):return False
         _CFL["trades"].append(tr)
     saved=cfl_save()
+    if not saved:
+        with _cfl_lock:
+            tr.pop("entry_pending",None)
+            tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Не удалось сохранить сигнал; ордер не отправлен"})
+        return False
     if want and saved:   # v0.99.740 — the real trade at the market
         try:
             hx = float(tr.get("hx") or 1.0)
@@ -38748,7 +38909,10 @@ def _cfl_finish(t,outcome):
     with _cfl_lock:
         t.update(outcome);t.pop("close_pending",None);t.pop("entry_pending",None)
     if not cfl_save():return False
-    notify_trade_result("cfl",t["symbol"],t["direction"],t["entry"],outcome["exit"],outcome["result"],outcome["r"],real=bool(t.get("real")),note=f"против: {cfl_fam_ru(t['fam'])}")
+    if outcome.get("r") is not None:
+        notify_trade_result("cfl",t["symbol"],t["direction"],t["entry"],outcome["exit"],outcome["result"],outcome["r"],real=bool(t.get("real")),note=f"против: {cfl_fam_ru(t['fam'])}")
+    else:
+        log_error(f"cfl {t['symbol']}: выход по сроку подтверждён, история свечей неполная; результат R неизвестен")
     return True
 
 
@@ -38767,8 +38931,22 @@ def cfl_settle(now=None):
             if t.get("close_pending"):
                 if not _cfl_finish(t,t["close_pending"]):continue
                 changed=True;continue
-            h = cfl_klines(t["bsym"], "1h", min(1500, int((now - t["t_in"]) // 3600) + 3))
-            cs = [(tt, o / t["scl"], hh / t["scl"], ll / t["scl"], cc / t["scl"]) for tt, o, hh, ll, cc in zip(*h[:5]) if tt >= t["t_in"] and tt + 3600 <= now]
+            try:
+                h=cfl_klines(t["bsym"],"1h",min(1500,int((now-t["t_in"])//3600)+3))
+                cs=[(tt,o/t["scl"],hh/t["scl"],ll/t["scl"],cc/t["scl"]) for tt,o,hh,ll,cc in zip(*h[:5]) if tt>=t["t_in"] and tt+3600<=now]
+            except Exception:
+                cs=[]
+            for i,c in enumerate(cs):
+                if c[0]!=t["t_in"]+i*3600:
+                    cs=cs[:i]
+                    break
+            hold=int(t.get("hold") or 72)
+            if len(cs)<hold and now>=t["t_in"]+hold*3600 and (t.get("real") or bno_has_trade("cfl",t)):
+                # Not a speculative stop from gapped candles: only the normal
+                # time deadline of an owned real position, confirmed by venue.
+                if _cfl_finish(t,{"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(now),"r":None}):
+                    changed=True
+                continue
             if t.get("entry") is None:
                 o0 = next((o for tt, o, *_ in cs if tt == t["t_in"]), None)
                 if o0 is None:
@@ -38799,13 +38977,16 @@ def cfl_loop():
     except Exception as e:
         log_error(f"cfl_loop model: {e}")
     last_settle = None
+    scan_try=0
     while True:
         heartbeat("cfl_loop")
         try:
             now=time.time()
             if CFL_ENABLED:
                 b=int(now//14400*14400)
-                if b!=_CFL.get("last_bar") and now-b>=60:cfl_scan(b)
+                if b!=_CFL.get("last_bar") and now-b>=60 and now-scan_try>=120 and _scan_due(_CFL.get("scan"),b,"bar",now):
+                    scan_try=now
+                    cfl_scan(b)
             with _cfl_lock:
                 managing=any(t.get("status")=="OPEN" and (t.get("real") or t.get("entry_pending") or t.get("close_pending")) for t in _CFL["trades"])
                 retry=any(t.get("close_pending") for t in _CFL["trades"])
@@ -45799,11 +45980,6 @@ def rbx_save():
         with _rbx_lock:
             data = json.dumps({"trades": _strategy_trade_tail(_RBX["trades"], 600), "scan": _RBX["scan"], "watch": _RBX["watch"]})
         state_write(RBX_STATE_FILE, data)
-        fd = os.open(os.path.dirname(os.path.abspath(RBX_STATE_FILE)), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
         return True
     except Exception as e:
         log_error(f"rbx state save: {e}")
