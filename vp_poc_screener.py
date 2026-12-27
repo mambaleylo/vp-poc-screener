@@ -8463,7 +8463,10 @@ def stall_restart_check(stalled, now=None, restart=None):
     x = hung[0]
     tg_outbox_push(f"🔁 Зависание: {x['label']} — нет отклика {x['silent_min']} мин. Перезапускаю бота сам (не чаще раза в "
                    f"{STALL_RESTART_GAP_SEC // 3600} ч). Стопы и тейки на бирже стоят, после запуска бот сверит позиции.")
-    (restart or self_restart)("stall", 3)
+    if restart is not None:
+        restart("stall", 3)  # legacy injected callback contract
+    else:
+        self_restart("stall", 3, detail=x["name"])
     return x["name"]
 
 
@@ -29747,7 +29750,7 @@ def api_self_update():
         return jsonify({"ok": False, "error": str(e)}), 502
     same = new_version == APP_VERSION
     if not same:   # v0.99.561 — the same version: nothing to restart for
-        self_restart("update", 1.5)
+        self_restart("update", 1.5, detail="web")
     else:
         start_update_retry()   # v0.99.600
     return jsonify({"ok": True, "old_version": APP_VERSION, "new_version": new_version, "same": same})
@@ -29755,6 +29758,177 @@ def api_self_update():
 
 RESTART_NOTE_FILE = os.environ.get("VP_RESTART_NOTE_FILE", "vp_restart_note.json")
 _PROC_START = time.time()
+
+
+# Last 30 observed starts. A planned reason is trusted only when the exec
+# carries the matching one-use token (same PID). A failed / deferred restart
+# must not later be mistaken for the cause of an unrelated stop.
+RESTART_HISTORY_FILE = os.environ.get("VP_RESTART_HISTORY_FILE", "vp_restart_history.json")
+RESTART_HISTORY_LIMIT = 30
+_RESTART_EXEC_ENV = "_VP_RESTART_EXEC_TOKEN"
+_RESTART_EXEC_TOKEN = os.environ.pop(_RESTART_EXEC_ENV, "")
+_restart_history = []
+_restart_history_error = None
+_restart_history_recorded = False
+
+
+def _restart_json_read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read(262145)
+        if len(raw) > 262144:
+            raise ValueError("restart journal too large")
+        return json.loads(raw)
+    except FileNotFoundError:
+        return None
+
+
+def _restart_json_write(path, data):
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".vp-restart-", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _restart_write_note(why, detail=None, token=None):
+    try:
+        _restart_json_write(RESTART_NOTE_FILE, {"t": time.time(), "old": APP_VERSION,
+                            "why": why, "detail": detail, "token": token, "pid": os.getpid(),
+                            "start": _PROC_START})
+        return True
+    except Exception:
+        log_error("restart note: не удалось сохранить причину")
+        return False
+
+
+def _restart_good_version(v):
+    return v if isinstance(v, str) and re.fullmatch(r"[0-9.]{1,24}", v) else None
+
+
+def _restart_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _restart_start_record():
+    """Record one start after old instances have stopped. Never infer a crash
+    or Android termination solely from a missing marker / same version."""
+    global _restart_history, _restart_history_error, _restart_history_recorded
+    if _restart_history_recorded:
+        return _restart_history[0] if _restart_history else None
+    _restart_history_recorded = True
+    history_ok = True
+    previous = []
+    try:
+        raw = _restart_json_read(RESTART_HISTORY_FILE)
+        if raw is not None:
+            if not isinstance(raw, list) or any(not isinstance(x, dict) or not _restart_number(x.get("t"))
+                                                or not isinstance(x.get("label"), str) for x in raw):
+                raise ValueError("invalid restart journal")
+            previous = raw[:RESTART_HISTORY_LIMIT]
+    except Exception:
+        history_ok = False
+        _restart_history_error = "История на диске недоступна; прежний файл не изменён."
+        log_error("restart history: не удалось прочитать журнал")
+
+    note = {}
+    note_exists = False
+    try:
+        raw = _restart_json_read(RESTART_NOTE_FILE)
+        if isinstance(raw, dict):
+            note, note_exists = raw, True
+        if raw is not None:
+            os.unlink(RESTART_NOTE_FILE)
+    except Exception:
+        log_error("restart note: не удалось прочитать или удалить маркер")
+
+    rolled = _boot_read().get("rolled") or {}
+    rolled = rolled if isinstance(rolled, dict) else {}
+    prev = previous[0] if previous else {}
+    happened_before = not history_ok or bool(previous) or note_exists
+    old = _restart_good_version(prev.get("version"))
+    started = float(_PROC_START)
+    nt = note.get("t")
+    elapsed = None
+    if _restart_number(nt) and 0 <= started - nt <= 86400 * 365:
+        elapsed = int(started - nt)
+    keepalive = bool(_under_keepalive())
+    entry = {"t": started, "version": APP_VERSION, "previous_version": old,
+             "reason": "unknown" if happened_before else "initial",
+             "label": "Причина неизвестна" if happened_before else "Первый запуск в журнале",
+             "detail": ("Запущен через автозапуск; причина остановки не подтверждена" if keepalive else
+                        "Причина предыдущей остановки не подтверждена") if happened_before else
+                       "Предыдущие запуски не записывались",
+             "confirmed": False, "keepalive": keepalive, "elapsed_sec": None}
+
+    # boot_guard's rollback is positive evidence, unlike a plain version change.
+    if (not rolled.get("told") and rolled.get("to") == APP_VERSION and
+            _restart_number(rolled.get("t")) and 0 <= started - rolled["t"] <= BOOT_UPD_SEC):
+        entry.update(reason="rollback", label="Откат неудачного обновления", confirmed=True,
+                     previous_version=_restart_good_version(rolled.get("from")), detail=None)
+    elif (_RESTART_EXEC_TOKEN and note.get("token") == _RESTART_EXEC_TOKEN and
+            note.get("pid") == os.getpid()):
+        why = note.get("why")
+        detail = note.get("detail")
+        detail = detail if isinstance(detail, str) else None
+        if why == "update":
+            entry.update(reason="update", label="Обновление", confirmed=True,
+                         detail={"auto": "Автообновление GitHub", "web": "Обновление из сайта",
+                                 "telegram": "Команда /update", "retry": "Повторная проверка GitHub"}.get(detail))
+        elif why == "restart":
+            entry.update(reason="manual", label="Ручной перезапуск", confirmed=True, detail=None)
+        elif why == "stall":
+            loop = detail if detail in STALL_RESTART_LOOPS else None
+            entry.update(reason="watchdog", label="Сторож зависаний", confirmed=True,
+                         detail=LOOP_LABELS.get(loop, loop) if loop else None)
+        if entry["confirmed"]:
+            entry.update(previous_version=_restart_good_version(note.get("old")), elapsed_sec=elapsed)
+    elif (note.get("why") == "signal" and prev and note.get("start") == prev.get("t")
+          and elapsed is not None):
+        # SIGTERM was actually received; the source of the signal is unknown.
+        entry.update(reason="signal", label="Остановка по SIGTERM", detail=("Инициатор остановки неизвестен; запущен через автозапуск" if keepalive else
+                             "Инициатор остановки неизвестен"), confirmed=False, elapsed_sec=elapsed)
+    elif note_exists and "token" not in note:
+        # Legacy releases wrote at scheduling time, not when exec ran.
+        old_note = _restart_good_version(note.get("old"))
+        if note.get("why") == "update" and old_note and old_note != APP_VERSION:
+            entry.update(previous_version=old_note, detail="Версия изменилась; есть старый маркер запроса обновления")
+        else:
+            entry["detail"] = "Есть старый маркер запроса перезапуска, но причина не подтверждена"
+
+    _restart_history = ([entry] + previous)[:RESTART_HISTORY_LIMIT]
+    if history_ok:
+        try:
+            _restart_json_write(RESTART_HISTORY_FILE, _restart_history)
+        except Exception:
+            _restart_history_error = "Не удалось записать историю на диск."
+            log_error("restart history: не удалось сохранить журнал")
+    return entry
+
+
+def restart_history_status_text():
+    if not _restart_history:
+        return "Последний запуск: история пока не записана"
+    x = _restart_history[0]
+    when = time.strftime("%d.%m %H:%M", time.localtime(x["t"]))
+    desc = x["label"] + (": " + x["detail"] if x.get("detail") else "")
+    return f"Запуск {when}: {desc}" + (" (история не сохранена)" if _restart_history_error else "")
+
+
+@app.route("/api/restarts")
+def api_restarts():
+    history = list(_restart_history)
+    return jsonify({"ok": _restart_history_error is None, "limit": RESTART_HISTORY_LIMIT,
+                    "current": history[0] if history else None, "history": history,
+                    "error": _restart_history_error})
 
 
 # v0.99.700 — the user: "ожидания по доходу добавь тоже куда нибудь тонкой строкой, может под шапку, типа связка индикаторов
@@ -29908,7 +30082,7 @@ def start_update_retry():
                 if nv != APP_VERSION:
                     tg_outbox_push(f"🔄 GitHub отдал новую версию: v{APP_VERSION} → v{nv}, перезапускаю…")
                     zones_save()
-                    self_restart("update", 3)
+                    self_restart("update", 3, detail="retry")
                     return
             tg_outbox_push(f"ℹ️ За {UPDATE_RETRY_MAX_SEC // 60} мин новой версии на GitHub не появилось — перестал проверять. "
                            f"/update — проверить снова.")
@@ -29945,7 +30119,7 @@ def auto_update_check():
         return None
     tg_outbox_push(f"🔄 Автообновление: на GitHub новая версия v{APP_VERSION} → v{nv}, перезапускаю…")
     zones_save()
-    self_restart("update", 3)
+    self_restart("update", 3, detail="auto")
     return nv
 
 
@@ -30008,20 +30182,17 @@ def _on_sigterm(signum, frame):
             # remain for reconciliation; do not wait forever on a stuck operation's locks.
             boot_clear()
     finally:
-        os._exit(0)
+        try:
+            _restart_write_note("signal")  # after the state flush; initiator unknown
+        finally:
+            os._exit(0)
 
 
-def self_restart(why, delay=1.5):
+def self_restart(why, delay=1.5, detail=None):
     """Restart this same process (same arguments and environment); the next
     start reports itself in Telegram (RESTART_NOTE_FILE)."""
     if not _SELF_RESTART_SCHEDULE.acquire(blocking=False):
         return
-    try:
-        with open(RESTART_NOTE_FILE, "w") as f:
-            json.dump({"t": time.time(), "old": APP_VERSION, "why": why}, f)
-    except OSError:
-        pass
-
     def _restart():
         _SELF_RESTART_LOCK.acquire()
         try:
@@ -30055,7 +30226,18 @@ def self_restart(why, delay=1.5):
                         os.set_inheritable(fd, False)
                     except OSError:
                         pass
-            os.execv(sys.executable, [sys.executable] + sys.argv)
+            try:  # diagnostics must never prevent a previously approved restart
+                token = os.urandom(16).hex()
+                if _restart_write_note(why, detail, token):
+                    os.environ[_RESTART_EXEC_ENV] = token
+            except Exception:
+                pass
+            try:
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+            finally:
+                # Failed exec returns to this process; no subsequent startup may
+                # mistake its marker for a confirmed planned restart.
+                os.environ.pop(_RESTART_EXEC_ENV, None)
         finally:
             # Successful exec does not return. An error must not strand the live process.
             _exchange_resume()
@@ -30069,7 +30251,12 @@ def self_restart(why, delay=1.5):
 
 
 def restart_note_on_start():
-    """After a restart from the button or a Telegram command: 'back in work'."""
+    """Record every observed startup and notify after a restart."""
+    entry = None
+    try:
+        entry = _restart_start_record()  # before boot_guard's rollback marker is marked told
+    except Exception as e:
+        log_error(f"restart history: {e}")
     try:   # v0.99.791 — the boot guard put the old version back: told once
         b = _boot_read(); r_ = b.get("rolled")
         if r_ and not r_.get("told"):
@@ -30080,16 +30267,13 @@ def restart_note_on_start():
     except Exception as e:
         log_error(f"boot guard note: {e}")
     try:
-        if not os.path.exists(RESTART_NOTE_FILE):
-            return
-        with open(RESTART_NOTE_FILE) as f:
-            d = json.load(f)
-        os.remove(RESTART_NOTE_FILE)
-        took = int(time.time() - d.get("t", time.time()))
-        old = d.get("old")
-        tg_outbox_push(f"✅ Бот снова в работе: v{APP_VERSION}"
-                       + (f" (было v{old})" if old and old != APP_VERSION else " (версия та же)")
-                       + f", перезапуск занял {took} с")
+        if entry and entry["reason"] != "initial":
+            old = entry.get("previous_version")
+            took = entry.get("elapsed_sec")
+            tg_outbox_push(f"✅ Бот снова в работе: v{APP_VERSION}"
+                           + (f" (было v{old})" if old and old != APP_VERSION else " (версия та же)" if old else "")
+                           + (f", до запуска {took} с" if took is not None else "")
+                           + ". " + restart_history_status_text(), plain=True)
     except Exception as e:
         log_error(f"restart note: {e}")
 
@@ -30110,6 +30294,7 @@ def bot_status_text():
             f"Автоторговля: Neuro {on(AUTOTRADE_ENABLED_NEURO)} · S/R {on(AUTOTRADE_ENABLED_SNR)} · "
             f"P/R {on(AUTOTRADE_ENABLED_PRV)} · Зоны {on(AUTOTRADE_ENABLED_ZONES)}"
             f"{' · бумажная (dry-run)' if AUTOTRADE_DRY_RUN else ''}"
+            + "\n" + restart_history_status_text()
             + (f"\nв очереди на отправку: {queued}" if queued else "")
             + (f"\nудержано сообщений для другой/непроверенной настройки Telegram: {held}" if held else ""))
 
@@ -30532,7 +30717,7 @@ def bot_command(txt, msg_t=None):
             return True
         tg_outbox_push(f"🔄 Обновление v{APP_VERSION} → v{nv}, перезапускаю…")
         zones_save()
-        self_restart("update", 3)
+        self_restart("update", 3, detail="telegram")
     else:
         return False
     return True
