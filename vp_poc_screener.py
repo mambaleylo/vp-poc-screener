@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.821"
+APP_VERSION = "0.99.822"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -29804,6 +29804,190 @@ def lab_sanitize(x):
     return x
 
 
+# New modules use the explicit local research schema below, not a recursive
+# sanitization of their private ledgers. No state loading, exchange queries or
+# IDs/quantities are needed to construct/export these observations.
+_LAB_SIGNAL_RESULTS = ("WIN","LOSS","BREAKEVEN","FAILED","TIME_EXIT","NO_FILL","NO_DATA",
+                       "NO_TRADE","STOP_CLOSE","EXCHANGE_EXIT","LEVEL_EXIT","AUTHOR_EXIT","TREND_END")
+_LAB_SIGNAL_STATES = {"OPEN":"OPEN","PENDING":"PENDING","CLOSED":"CLOSED","EXPIRED":"EXPIRED",
+                      "watch":"WATCH","in_trade":"OPEN","closed":"CLOSED","old":"HISTORY",
+                      "expired":"EXPIRED","broken":"BROKEN","skipped":"SKIPPED","train":"HISTORY",
+                      "hist_wait":"HISTORY"}
+
+
+def _lab_signal_number(value, positive=False):
+    if type(value) not in (int,float) or not -1e100 < value < 1e100 or not math.isfinite(value) or (positive and value<=0):
+        return None
+    return value
+
+
+def _lab_signal_time(value):
+    n=_lab_signal_number(value,positive=True)
+    return int(n) if n is not None and n<4102444800 else None
+
+
+def _lab_signal_version(value):
+    return value if type(value) is int and 0<value<=1000000 else None
+
+
+def _lab_signal_enum(value, allowed):
+    return value if isinstance(value,str) and value in allowed else None
+
+
+def _lab_signal_execution(module,t,linked):
+    # "confirmed_entry" means local evidence of execution, never a current
+    # exchange position. A real flag alone is insufficient for old records.
+    ex=_lab_signal_enum(t.get("ex"),("binance","gate"))
+    a=t.get("autotrade")
+    at=a.get("status") if isinstance(a,dict) else None
+    uncertain=t.get("entry_pending") or t.get("close_pending") or at in ("ERROR","PENDING","UNKNOWN","OPENED","OPENED_TP_SL_FAILED")
+    if module=="rbs":
+        return "virtual" if not (t.get("real") or uncertain) else "unknown", None, None, None
+    if module=="zm":
+        r=t.get("real")
+        if isinstance(r,dict):
+            ex=_lab_signal_enum(r.get("ex"),("binance","gate"))
+            legs=r.get("legs")
+            if ex=="binance" and isinstance(legs,list) and any(isinstance(l,dict) and l.get("id") and
+                       _lab_signal_number(l.get("filled"),positive=True) is not None for l in legs):
+                # The ledger may use its planned limit as an avgPrice fallback.
+                return "confirmed_entry",ex,None,None
+            if ex=="binance" and not r.get("done") and isinstance(legs,list) and any(
+                       isinstance(l,dict) and l.get("id") and not l.get("done") for l in legs):
+                return "order_recorded",ex,None,None
+            return "unknown",ex,None,None
+        return ("unknown" if r or uncertain or t.get("autotrade_fired") else "virtual"),ex,None,None
+    ep=_lab_signal_number(t.get("entry_real"),positive=True)
+    et=_lab_signal_time(t.get("entry_real_t"))
+    oid=t.get("entry_order_id")
+    if ex=="binance" and t.get("real") and oid and t.get("entry_facts_oid") and str(oid)==str(t["entry_facts_oid"]) and ep is not None and et:
+        return "confirmed_entry",ex,ep,et
+    # BNO confirmation can arrive before the strategy state has copied it.
+    if linked and ex!="gate":
+        return "confirmed_entry","binance",linked[0],linked[1]
+    if t.get("real") or uncertain:
+        return "unknown",ex,None,None
+    return "virtual",ex,None,None
+
+
+def _lab_signal_row(module,t,z=None,linked=None):
+    if not isinstance(t,dict):
+        return None
+    z=z or {}
+    symbol=z.get("symbol") if module=="zm" else t.get("symbol")
+    # The only unconstrained text field is a public instrument name in the
+    # bot's canonical _USDT format; never copy descriptions or error strings.
+    if not isinstance(symbol,str) or not re.fullmatch(r"[A-Z0-9]{1,22}_USDT",symbol):
+        return None
+    side=z.get("side") if module=="zm" else t.get("side")
+    if side in (1,"long","LONG") and side is not True:side="LONG"
+    elif side in (-1,"short","SHORT"):side="SHORT"
+    else:return None
+    st=t.get("status") or z.get("status")
+    if not isinstance(st,str) or st not in _LAB_SIGNAL_STATES:
+        return None
+    t_signal=_lab_signal_time(z.get("post_time") if module=="zm" else t.get({"neuro":"hour","cas":"hour","rbx":"day","rbs":"t_in"}[module]))
+    if t_signal is None:
+        return None
+    at=t.get("r_basis")
+    zr=z.get("result")
+    zr=zr if isinstance(zr,dict) else {}
+    r=_lab_signal_number(t.get("pnl_r") if module=="zm" else t.get("r"))
+    if module=="zm" and r is None:r=_lab_signal_number(zr.get("r"))
+    result=_lab_signal_enum(t.get("result") or zr.get("result"),_LAB_SIGNAL_RESULTS)
+    execution,ex,fill,fill_t=_lab_signal_execution(module,t,linked)
+    if module in ("neuro","cas"):
+        chart="1h"
+    elif module=="rbx":
+        chart=_lab_signal_enum(t.get("chart") or "1d",("1d","12h"))
+    else:
+        chart="4h" if module=="rbs" else None
+    version=_lab_signal_version(z.get("zm_ver") if module=="zm" else (t.get("lab_model_ver") or t.get("rv")))
+    # No numeric result is presented as exchange PnL. In particular, old
+    # real=True records can have paper results and RBX chart-estimated R.
+    basis=("none" if r is None else "chart_estimate" if at=="actual_entry_chart_estimate" else
+           "paper_on_confirmed_entry" if module=="zm" and execution=="confirmed_entry" else
+           "virtual_candles" if execution=="virtual" and not at else "unverified")
+    row={"symbol":symbol,"side":side,"signal_t":t_signal,"chart":chart,
+         "status":_LAB_SIGNAL_STATES[st],"execution":execution,"venue":ex,
+         "model_ver":None if module=="rbx" else version,"rule_ver":version if module=="rbx" else None,
+         "signal_entry":_lab_signal_number(t.get("px"),positive=True),
+         "paper_entry":_lab_signal_number(t.get("paper_entry"),positive=True),
+         "entry":_lab_signal_number(t.get("entry"),positive=True),
+         "entry_limit":_lab_signal_number(t.get("lv"),positive=True) if t.get("lim_atr") else None,
+         "stop":_lab_signal_number(t.get("sl"),positive=True),
+         "take":_lab_signal_number(t.get("tp"),positive=True),
+         "result":result,"r":r,"r_basis":basis,
+         "exit":_lab_signal_number(t.get("exit_price") if module=="zm" else t.get("exit"),positive=True),
+         "closed_t":_lab_signal_time(t.get("exit_time") if module=="zm" else t.get("t_out")),
+         "confirmed_entry":fill,"confirmed_entry_t":fill_t}
+    if module in ("neuro","cas"):
+        row["take_r"]=_lab_signal_number(t.get("take_r"),positive=True)
+    if module=="rbx":
+        row["take_kind"]="dynamic_chart_exit"
+        row["partial_take_r"]=_lab_signal_number(t.get("part_r"),positive=True) if t.get("part") else None
+    if module=="zm":
+        levels=z.get("levels")
+        # Strong zones are one-entry signals; a zone not yet armed still has
+        # levels/model metadata, but do not invent absent SL/TP/entry prices.
+        row["zone_levels"]=[n for v in levels[:8] if (n:=_lab_signal_number(v,positive=True)) is not None] if isinstance(levels,list) else []
+        legs=t.get("legs")
+        limits=[n for l in legs[:8] if isinstance(l,dict) and (n:=_lab_signal_number(l.get("lim"),positive=True)) is not None] if isinstance(legs,list) else []
+        row["entry_limits"]=limits
+        row["take_r"]=_lab_signal_number(t.get("tp_r") or z.get("zm_tpr"),positive=True)
+    return row
+
+
+def lab_signal_observations():
+    # No nested strategy/BNO lock acquisition: these are non-atomic local
+    # snapshots. Under each lock copy only the allowlisted output values.
+    bno_facts={}
+    with _bno_lock:
+        if _BNO.get("loaded") and not _BNO.get("load_error"):
+            for sym,rec in _BNO.get("pos",{}).items():
+                if not isinstance(rec,dict) or rec.get("mode") not in ("neuro","cas","rbx") or not rec.get("trade_id"):
+                    continue
+                if rec.get("entry_id") and rec.get("entry_px_verified") and rec.get("entry_time_verified") and not rec.get("pending"):
+                    entry=_lab_signal_number(rec.get("entry"),positive=True)
+                    scl=_lab_signal_number(rec.get("scl"),positive=True)
+                    when=_lab_signal_time(rec.get("entry_t"))
+                    side=rec.get("side")
+                    if entry is not None and scl is not None and when and side in (-1,1) and isinstance(rec.get("trade_id"),str):
+                        price=_lab_signal_number(entry/scl,positive=True)
+                        if price is not None:bno_facts[(rec["mode"],sym,rec["trade_id"],side)]=(price,when)
+    modules={}
+    def add(module,ready):
+        d={"state":"local_snapshot" if ready else "unavailable","rows":[],"omitted":0}
+        if module=="rbs":d["virtual_only"]=True
+        modules[module]=d
+        return d
+    with _zones_lock:
+        d=add("zm",_zones_ready and not ZONES.get("load_error"))
+        if d["state"]=="local_snapshot":
+            zs=[z for z in ZONES["zones"] if isinstance(z,dict) and z.get("zm") and z.get("status")!="deleted"]
+            leads={z.get("id"):z for z in zs if isinstance(z.get("id"),str)}
+            seen=set()
+            for z in zs:
+                lead=leads.get(z.get("lead"),z) if isinstance(z.get("lead"),str) else z
+                if id(lead) in seen:continue
+                seen.add(id(lead))
+                row=_lab_signal_row("zm",lead.get("trade") or {},lead)
+                if row is None:d["omitted"]+=1
+                else:d["rows"].append(row)
+    for module,store,lock in (("neuro",_NX,_nx_lock),("cas",_CAS,_cas_lock),("rbx",_RBX,_rbx_lock),("rbs",_RBS,_rbs_lock)):
+        with lock:
+            d=add(module,store.get("loaded") and not store.get("load_error"))
+            if d["state"]!="local_snapshot":continue
+            for t in store.get("trades",[]):
+                linked=None
+                if isinstance(t,dict) and isinstance(t.get("symbol"),str) and isinstance(t.get("id"),str) and t.get("side") in (-1,1):
+                    linked=bno_facts.get((module,t.get("symbol"),t.get("id"),t.get("side")))
+                row=_lab_signal_row(module,t,linked=linked)
+                if row is None:d["omitted"]+=1
+                else:d["rows"].append(row)
+    return {"schema":1,"source":"local_signal_state","modules":modules}
+
+
 def lab_export_build():
     files = {}
     for path in (DLM_STATE_FILE, PRX_STATE_FILE, SMC_STATE_FILE, EMX_STATE_FILE, HTF_STATE_FILE, CFL_STATE_FILE, BNO_FILE):   # v0.99.736 — 📏 HTF too; v0.99.739 — 🔄
@@ -29823,7 +30007,7 @@ def lab_export_build():
                 errs["log"] = [ln[:400] for ln in f.read().decode("utf-8", "replace").splitlines() if ln.startswith("[ERR]")][-600:]
     except Exception as e:
         log_error(f"lab export log: {e}")
-    out = {"ver": APP_VERSION, "made": int(time.time()), "binance": bool(DLM_BINANCE), "files": files, "errors": lab_sanitize(errs)}
+    out = {"ver": APP_VERSION, "made": int(time.time()), "binance": bool(DLM_BINANCE), "files": files, "errors": lab_sanitize(errs), "observations": lab_signal_observations()}
     try:   # v0.99.745 — Binance's leverage brackets of every USDⓈ-M coin (one request) and the account's cap: the lab's money
         # by the real leverage a coin allows (the user: "у некоторых монет попросту такого может не быть") — public numbers
         if BINANCE_API_KEY and BINANCE_API_SECRET:
@@ -29880,7 +30064,8 @@ def lab_upload():
     if p.status_code not in (200, 201):
         raise why(p, "запись")
     n = {k: len(v.get("trades") or v.get("pos") or []) for k, v in data["files"].items() if isinstance(v, dict)}
-    _LAB["last"] = {"t": int(time.time()), "kb": round(len(gz) / 1024), "n": n}
+    obs = {k: {"state": v["state"], "n":len(v["rows"]), "omitted":v["omitted"]} for k,v in data["observations"]["modules"].items()}
+    _LAB["last"] = {"t": int(time.time()), "kb": round(len(gz) / 1024), "n": n, "observations":obs}
     return dict(_LAB["last"], url=f"https://github.com/{LAB_REPO}/blob/{LAB_BRANCH}/{LAB_PATH}")
 
 
@@ -34974,6 +35159,7 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
           "risk": risk, "entry": None, "sl": sl, "tp": tp, "px": px, "until": t_hour + int(rule["hold_h"]) * 3600,
           "hold": int(rule["hold_h"]), "take_r": float(rule["take_r"]),
           "status": "OPEN", "result": None, "r": None, "exit": None, "t_out": None, "real": False, "atr": c["atr"]}
+    tr["lab_model_ver"] = m.get("ver")
     lim = float(rule.get("entry_lim_atr") or 0)
     if lim:   # v0.99.663 — the entry by a limit lim ATR better than the hour's open, waiting entry_wait hours
         anchor = None
@@ -37203,6 +37389,7 @@ def cas_open(m, c, t_hour, live_px=None):
           "part_r": pr, "part_f": pf, "part_done": False, "part": False,
           "until": t_hour + hold * 3600, "status": "OPEN", "result": None, "r": None, "exit": None, "t_out": None, "real": False,
           "rv": CAS_MODEL_VER, "ex": "binance" if bn_routed("cas") else "gate"}
+    tr["lab_model_ver"] = m.get("ver")
     eligible = bool(AUTOTRADE_ENABLED_CAS and live_px)
     tr["ex"] = "binance" if bn_routed("cas") else "gate"
     if eligible and tr["ex"] == "binance":
@@ -54586,7 +54773,7 @@ async function labTokenUi() {
   if (st) await labSetToken(st);
 }
 function labUploadConfirmation(st) {
-  return `Выгрузить архив в ПУБЛИЧНЫЙ GitHub ${st.repo}, ветка ${st.branch}?\\n\\nВ архив входят: записи сделок ⚡, P/R, SMC, EMA, HTF, Классики и позиции Binance; последние ошибки и предупреждения (30), сообщения Binance (до 400), строки журнала Termux (до 600, если файл есть); сведения о лимитах плеча Binance, если доступны.\\n\\nКод пытается убрать денежные поля и замаскировать чувствительные строки, но это не приватный архив. Не выгружайте его, если не хотите публиковать эти диагностические сведения.` +
+  return `Выгрузить архив в ПУБЛИЧНЫЙ GitHub ${st.repo}, ветка ${st.branch}?\\n\\nВ архив входят: записи сделок ⚡, P/R, SMC, EMA, HTF, Классики и позиции Binance; отдельный список всех сохранившихся сигналов Сильных зон, Neuro, Каскада EMA, 📈 Пробоя 1д/12ч и виртуального 🚀 Пробоя 4ч (монета, сторона, время, версия модели/правил, уровни, исход, R с указанием его источника и состояния исполнения, цена и время подтверждённого входа если известны; без ID ордеров, количества, ключей, балансов и комментариев для этих новых списков); последние ошибки и предупреждения (30), сообщения Binance (до 400), строки журнала Termux (до 600, если файл есть); сведения о лимитах плеча Binance, если доступны.\\n\\nПодтверждённый вход не означает, что R подтверждён биржей. Код пытается убрать денежные поля и замаскировать чувствительные строки в старой части архива, но это не приватный архив. Не выгружайте его, если не хотите публиковать эти диагностические сведения.` +
     (st.last ? `\\nПрошлая выгрузка: ${new Date(st.last.t * 1000).toLocaleString()}` : '') + '\\n\\nОтмена — ничего не выгружать.';
 }
 async function labUploadUi() {
@@ -54598,7 +54785,7 @@ async function labUploadUi() {
   let r;
   try { r = await (await fetch('/api/lab/upload', {method: 'POST'})).json(); } catch (e) { return alert('ошибка сети'); }
   if (!r.ok) return alert('Не выгрузилось: ' + (r.error || '?'));
-  alert(`Выгружено (${r.kb} КБ): ` + Object.entries(r.n || {}).map(([k, v]) => `${k.replace('vp_', '').replace('.json', '')} ${v}`).join(', ') + '\\nНапишите в чат лаборатории — я заберу файл.');
+  alert(`Выгружено (${r.kb} КБ): ` + Object.entries(r.n || {}).map(([k, v]) => `${k.replace('vp_', '').replace('.json', '')} ${v}`).join(', ') + (r.observations ? '\\nНовые сигналы: ' + Object.entries(r.observations).map(([k,v]) => k + ' ' + (v.state === 'unavailable' ? 'нет данных' : v.n + (v.omitted ? ' (пропущено ' + v.omitted + ')' : ''))).join(', ') : '') + '\\nНапишите в чат лаборатории — я заберу файл.');
 }
 async function autostartUi() {
   let st;
