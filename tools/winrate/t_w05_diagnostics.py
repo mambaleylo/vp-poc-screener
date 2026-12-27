@@ -24,7 +24,7 @@ class Test(unittest.TestCase):
   ns=setup({"_ZoneTelegramRetry","_zones_tg_file","zones_tg_loop"},requests=types.SimpleNamespace(get=get),json=json,
            time=types.SimpleNamespace(sleep=sleeps.append),TELEGRAM_BOT_TOKEN="mock",TELEGRAM_CHAT_ID="11",
            ZONES=z,_zones_lock=threading.Lock(),heartbeat=lambda *a:None,zones_save=lambda:saved.append(z["tg_offset"]),
-           _zut_seen=lambda *a:False,zones_add_post=lambda data,**kw:(photos.append(data) or {},[]),
+           _zones_strong_only=lambda:False,_zut_seen=lambda *a:False,zones_add_post=lambda data,**kw:(photos.append(data) or {},[]),
            zones_notify=lambda *a:None,zones_post_summary=lambda *a:"posted")
   with self.assertRaises(End):ns["zones_tg_loop"]()
   self.assertEqual(offs,[42,42,43]);self.assertEqual(saved,[42,43]);self.assertEqual(sleeps,[7]);self.assertEqual(photos,[b"mock-photo"])

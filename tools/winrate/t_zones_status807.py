@@ -48,6 +48,7 @@ ZONES_ACT={}
 _ZMON={"idle_t":0.0}
 _OWN_MODEL_CACHE={"key":None,"model":None}
 AUTOTRADE_ENABLED_ZONES=AUTOTRADE_ENABLED_ZONES_APPROACH=AUTOTRADE_ENABLED_ZONES_OWN=False
+def _zones_strong_only(): return False
 ZONES_MARGIN_USE=.9;TELEGRAM_BOT_TOKEN=TELEGRAM_CHAT_ID="";ZONES_MAX_DAYS=14;ZONES_TP_PCT=None;ZONES_LEARN_MIN=15;ZONES_OWN_SCAN=True
 called=[]
 def own_fit(*a,**k): raise AssertionError("GET trained model")
@@ -123,4 +124,18 @@ if 'return jsonify({"error": ZONES["load_error"]}), 503' in src:
     ZONES.pop("load_error")
     assert get("/api/zones/status?view=core")[0]==200
 
+# Strong-only route lazily serves archive on explicit Sources request; core
+# contains only strong rows and retained live legacy groups.
+import ast
+wanted={"_zones_strong_only","_zones_legacy_claim","_zones_monitor_active","_zones_real_live","zones_group_key"}
+exec(compile(ast.Module([n for n in ast.parse(src).body if isinstance(n,ast.FunctionDef) and n.name in wanted],[]),"<mode helpers>","exec"))
+AUTOTRADE_ENABLED_ZONES_ZM=True
+ZONES["zones"]=[{"id":"strong","status":"watch","zm":True,"symbol":"S_USDT","side":"long","levels":[1]},
+                {"id":"paper","status":"watch","symbol":"P_USDT","side":"long","levels":[1]},
+                {"id":"legacy","status":"in_trade","symbol":"L_USDT","side":"long","levels":[1],
+                 "trade":{"status":"OPEN","legs":[{}],"real":{"ex":"gate","legs":[{"id":"x"}]}}}]
+status,core=get("/api/zones/status?view=core")
+assert status==200 and core["strong_only"] and {z["id"] for z in core["zones"]}=={"strong","legacy"}
+status,archive=get("/api/zones/details?view=src")
+assert status==200 and {z["id"] for z in archive["zones"]}=={"strong","legacy","paper"}
 print("PASS zones route isolation, no GET fitting, core/legacy/details, strict JSON, valid rows preserved; " + ("Flask test_client" if flask_mode else "stub dispatch (Flask unavailable)"))

@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.820"
+APP_VERSION = "0.99.821"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3718,6 +3718,7 @@ _ERROR_TRANSLATIONS = (
 # matched on the whole text) + WHAT TO DO when there's anything to do.
 # ============================================================================
 _ERR_MODULES = (   # first match on the leading function name wins
+    ("dlm binance adopt", "Сверка ⚡ с Binance"),
     ("msnr", "MSNR"), ("lsw", "Sweep"), ("snr", "S/R Zones"), ("prv", "Peak Reversal"), ("emw", "EMA W/M"),
     ("neuro", "Neuro"), ("reconcile", "Сверка позиций на бирже"), ("execute_autotrade", "Автоторговля"),
     ("place_close_trigger", "Ордера стоп/тейк"), ("move_stop", "Ордера стоп/тейк"),
@@ -3739,6 +3740,7 @@ _ERR_PROCESS = (
     ("funding", "фандинг"), (" OI", "открытый интерес"),
 )
 _ERR_CAUSES = (   # (markers, explanation, advice) — first match wins
+    (("Binance -1021:",), "Binance отклонила запрос: метка времени вне допустимого окна", "при повторениях проверь сеть и автосинхронизацию времени"),
     (("queue: full",), "очередь Telegram переполнена — часть уведомлений пропущена", ""),
     (("telegram HTTP", "telegram network"), "не удалось отправить уведомление в Telegram (будет повтор)", ""),
     (("stalled: no checkpoint",), "расчёт монеты завис (10 мин без продвижения) — остановлен, монета пропущена в этом цикле", ""),
@@ -24725,6 +24727,44 @@ def zones_recognize(data, live_price_fn=None, symbols=None):
 
 
 
+def _zones_strong_only():
+    """Suspend optional legacy background work when only the strong-zone auto switch is configured.
+    No stored settings, source history, strong scan or execution state is changed."""
+    return bool(AUTOTRADE_ENABLED_ZONES_ZM and not (AUTOTRADE_ENABLED_ZONES
+                or AUTOTRADE_ENABLED_ZONES_OWN or AUTOTRADE_ENABLED_ZONES_APPROACH))
+
+
+def _zones_legacy_claim(t):
+    """Preserve known/uncertain old real entries; local paper profit is not an ownership fact."""
+    if not t:
+        return False
+    r=t.get("real")
+    if r:
+        return not r.get("done") if isinstance(r,dict) else True
+    a=t.get("autotrade") or {}
+    return bool(t.get("autotrade_fired") or t.get("entry_pending") or t.get("close_pending")
+                or (not t.get("err_done") and a.get("status") in ("ERROR","PENDING","UNKNOWN","OPENED","OPENED_TP_SL_FAILED")))
+
+
+def _zones_monitor_active(active, strong_only, now=None):
+    if not strong_only:
+        return active,0
+    # Keep the WHOLE ladder if any of its active rows claims a real order/position.
+    keys={zones_group_key(z) for z in active if z.get("zm") or _zones_legacy_claim(z.get("trade"))}
+    keep=[];marked=0
+    for z in active:
+        if zones_group_key(z) in keys:
+            keep.append(z)
+            continue
+        if now is not None and not z.get("legacy_paused_at"):
+            z["legacy_paused_at"]=int(now)
+            tr=z.get("trade")
+            if tr:
+                tr["no_auto"]=tr.get("no_auto") or "сигнал был на паузе — только виртуальный учёт"
+            marked+=1
+    return keep,marked
+
+
 def zones_params():
     """Rules a live zone is traded with right now: learned (enough finished
     zones) or the defaults; the user's own take % always wins."""
@@ -26196,6 +26236,8 @@ def zones_approach_on_new_post(post):
     """Right after a post is recognised: the move toward its zones. Returns the
     text line for the signal ('' when there is none); opens the trade when the
     post is fresh, the statistics are good and the switch is on."""
+    if _zones_strong_only():
+        return ""
     now = time.time()
     if not post.get("symbol") or post.get("train") or now - post["post_time"] > ZONES_APPR_FRESH_SEC:
         return ""
@@ -26300,6 +26342,8 @@ def zones_pb_on_new_post(post):
     со лимиткой, стопом и плечом, автоторговля не нужна, статистика сделок на будущее"):
     a fresh post with the price not yet at its zones gets the best variant of the
     hypotheses table; the bot follows it on the candles and keeps its own results."""
+    if _zones_strong_only():
+        return None
     now = time.time()
     if not post.get("symbol") or post.get("train") or now - post["post_time"] > ZONES_APPR_FRESH_SEC or post.get("pb_trade"):
         return None
@@ -26497,21 +26541,31 @@ def _zones_track_approach(post):
 
 
 def zones_learn_loop():
-    try:   # v0.99.451 — finished history zones from before the net % existed get it
-        with _zones_lock:
-            todo = [z for z in ZONES["zones"] if z.get("status") == "old" and z.get("result")
-                    and z["result"].get("pct") is None and z.get("symbol")]
-        for i_, z in enumerate(todo):
-            zones_act("learn", running=True, stage="дозаполняю историю зон", done=i_, total=len(todo), started=time.time())
-            zones_replay_past(z)
-        if todo:
-            zones_save()
-    except Exception as e:
-        log_error(f"zones pct backfill: {e}")
+    backfill_done=False
     while True:
         heartbeat("zones_learn_loop")
+        if _zones_strong_only():
+            zones_act("learn",running=False,stage="на паузе: только сильные зоны",error=None)
+            _zones_learn_event.clear()
+            _zones_learn_event.wait(30)
+            continue
+        if not backfill_done:
+            try:   # v0.99.451 — finished history zones from before the net % existed get it
+                with _zones_lock:
+                    todo = [z for z in ZONES["zones"] if z.get("status") == "old" and z.get("result")
+                            and z["result"].get("pct") is None and z.get("symbol")]
+                for i_, z in enumerate(todo):
+                    zones_act("learn", running=True, stage="дозаполняю историю зон", done=i_, total=len(todo), started=time.time())
+                    zones_replay_past(z)
+                if todo:
+                    zones_save()
+            except Exception as e:
+                log_error(f"zones pct backfill: {e}")
+            backfill_done=True
         try:
             zones_learn()
+            if _zones_strong_only():
+                continue
             zones_act("learn", running=True, stage="движение к зоне", done=None, total=None)
             zones_approach_learn()
             zones_save()
@@ -26522,7 +26576,7 @@ def zones_learn_loop():
         _zones_learn_event.clear()
         # v0.99.488 — relearn when the rules were learned with another risk setting
         for _ in range(180):
-            if _zones_learn_event.wait(10) or zones_learned_stale():
+            if _zones_learn_event.wait(10) or _zones_strong_only() or zones_learned_stale():
                 break
 
 
@@ -28378,10 +28432,11 @@ def _zones_ladder_tick(group, now, p, pos_map):
             return True
         with _zones_lock:
             post = next((p_ for p_ in ZONES["posts"] if p_["id"] == lead.get("post_id")), None)
-        tp_now, tp_k = zones_take_for(sym, p)   # v0.99.609
         if lead.get("zm"):   # v0.99.616 — the take in R; tp_pct only for the text (at a full ladder)
             avg_full = sum(pl["limits"]) / len(pl["limits"])
             tp_now, tp_k = round(lead["zm_tpr"] * abs(avg_full - pl["sl"]) / avg_full * 100, 2), None
+        else:
+            tp_now, tp_k = zones_take_for(sym, p)   # v0.99.609
         tr = {"kind": "ladder", "symbol": sym, "direction": "LONG" if s > 0 else "SHORT", "time": int(now),
               "legs": [{"level": v, "lim": x, "fill": None, "t": None} for v, x in zip(pl["levels"], pl["limits"])],
               "sl": pl["sl"], "tp_pct": lead.get("oc_tp") or tp_now, "tp_k": None if lead.get("oc_tp") else tp_k, "tp": None, "entry": None, "status": "PENDING", "result": None,
@@ -28389,7 +28444,7 @@ def _zones_ladder_tick(group, now, p, pos_map):
               "stopx": None if (lead.get("own") or lead.get("oc")) else zones_stopx_rule(),   # v0.99.604
               "be": None if lead.get("oc") else p.get("be"),
               "chk_t": int(max(lead["post_time"], now - 3 * 86400)), "zones": [z["id"] for z in group],
-              "params": {k: p[k] for k in ("buf", "tp")}, "no_auto": zones_post_no_auto(post),
+              "params": {k: p[k] for k in ("buf", "tp")}, "no_auto": zones_post_no_auto(post) or ("сигнал был на паузе — только виртуальный учёт" if lead.get("legacy_paused_at") else None),
               "autotrade_fired": False, "autotrade": None, "real": None, "exit_price": None, "exit_time": None,
               "pnl_r": None}
         if tr["stopx"]:   # v0.99.604 — the exchange's (emergency) stop this much farther
@@ -28412,7 +28467,7 @@ def _zones_ladder_tick(group, now, p, pos_map):
     # v0.99.492 — the real limits sit on the exchange only while the price is near
     # (an open limit locks margin): placed when the price comes within a safe
     # distance of the next limit, taken off again when it leaves twice as far
-    want_real = (zones_auto_on(lead) and not tr.get("no_auto") and tr.get("status") in ("PENDING", "OPEN"))
+    want_real = (zones_auto_on(lead) and not tr.get("no_auto") and not lead.get("legacy_paused_at") and tr.get("status") in ("PENDING", "OPEN"))
     px_now = (pos_map.get("_px") or {}).get(sym)
     nxt = next((l["lim"] for l in tr["legs"] if l["fill"] is None), None)
     binance = _zm_bn_trade(tr)
@@ -28582,10 +28637,33 @@ def zones_monitor_tick(last_track=0.0):
     # weren't watched ("мониторинг молчит 6 мин — бот завис или выключен")
     with _zones_lock:
         active = [z for z in ZONES["zones"] if z.get("status") in ("watch", "in_trade") and z.get("symbol")]
-        any_appr = any((p_.get("appr_trade") or {}).get("status") == "OPEN"
-                       or (p_.get("pb_trade") or {}).get("status") in ("PENDING", "OPEN") for p_ in ZONES["posts"])
+        strong_only = _zones_strong_only()
+        if strong_only:
+            # A legacy skipped duplicate may later be revived; don't allow a paused
+            # old signal to become a new real entry after re-enabling old zones.
+            revived = [z for z in ZONES["zones"] if z.get("status")=="skipped" and z.get("skip")=="dup"
+                       and z.get("symbol") and z.get("side") and z.get("id")]
+            keys={zones_group_key(z) for z in ZONES["zones"] if z.get("symbol") and z.get("side") and z.get("id")
+                  and _zones_legacy_claim(z.get("trade"))}
+            # Retain any active member of an outstanding old real group;
+            # suspended markers are applied only to genuinely paper-only groups.
+            extras=[z for z in active if zones_group_key(z) in keys]
+            remaining=[z for z in active if zones_group_key(z) not in keys]
+            kept, marked = _zones_monitor_active(remaining,True,time.time())
+            _, revived_marked = _zones_monitor_active([z for z in revived if zones_group_key(z) not in keys],True,time.time())
+            marked+=revived_marked
+            active=extras+kept
+        else:
+            marked=0
+        any_appr = any((p_.get("appr_trade") or {}).get("status") == "OPEN" and
+                       (not strong_only or _zones_legacy_claim(p_.get("appr_trade")))
+                       or not strong_only and (p_.get("pb_trade") or {}).get("status") in ("PENDING", "OPEN") for p_ in ZONES["posts"])
         real_tails = [z for z in ZONES["zones"] if z.get("status") not in ("watch", "in_trade") and _zones_real_live(z)]
+    if marked:
+        _ZMON["pause_dirty"]=True
     if not active and not any_appr and not real_tails:
+        if _ZMON.get("pause_dirty") and zones_save():
+            _ZMON.pop("pause_dirty",None)
         _ZMON.update(idle_t=time.time(),pass_start=0.,stage="",since=0.)
         return last_track
     _ZMON["idle_t"]=0.
@@ -28601,7 +28679,7 @@ def zones_monitor_tick(last_track=0.0):
         log_error(f"zones Gate prices: {e}")
     now = time.time()
     p = zones_params()
-    changed = False
+    changed = bool(marked or _ZMON.get("pause_dirty"))
     with _zones_lock:
         last_ok = ZONES.get("monitor_ok") or 0
     legacy = lambda z: bool(z.get("trade")) and not z["trade"].get("legs")   # a trade opened before v0.99.491
@@ -28699,6 +28777,8 @@ def zones_monitor_tick(last_track=0.0):
         with _zones_lock:
             appr = [p_ for p_ in ZONES["posts"] if (p_.get("appr_trade") or {}).get("status") == "OPEN"]
         for post in appr:
+            if strong_only and not _zones_legacy_claim(post.get("appr_trade")):
+                continue
             try:
                 changed = _zones_track_approach(post) or changed
             except Exception as e:
@@ -28706,6 +28786,8 @@ def zones_monitor_tick(last_track=0.0):
         with _zones_lock:   # v0.99.523 — the pullback signals
             pbs = [p_ for p_ in ZONES["posts"] if (p_.get("pb_trade") or {}).get("status") in ("PENDING", "OPEN")]
         for post in pbs:
+            if strong_only:
+                continue
             try:
                 changed = _zones_track_pb(post) or changed
             except Exception as e:
@@ -28718,7 +28800,8 @@ def zones_monitor_tick(last_track=0.0):
                     log_error(f"zones track {z['symbol']}: {e}")
     if changed:
         _zmon("сохранение")
-        zones_save()
+        if zones_save():
+            _ZMON.pop("pause_dirty",None)
     _zmon("")
     _ZMON["pass_start"] = 0.0
     return last_track
@@ -28779,18 +28862,24 @@ def zones_slow_loop():
     zones: the start-up fixes, the training zones' outcomes from the chart (every 15 min) and
     the skipped-duplicate revive check (every 10 min). Each of them fetches candles zone by
     zone and could stall the monitoring for minutes."""
-    for fn_, name_ in ((zones_unrevive, "unrevive"), (zones_dedup_migrate, "dedup")):   # v0.99.538
-        try:
-            fn_()
-        except Exception as e:
-            log_error(f"zones {name_}: {e}")
-    time.sleep(60)
-    try:
-        zones_live_sanity()   # v0.99.544
-    except Exception as e:
-        log_error(f"zones live sanity: {e}")
+    startup_done=False
     while True:
         heartbeat("zones_slow_loop")
+        if _zones_strong_only():
+            time.sleep(60)
+            continue
+        if not startup_done:
+            for fn_, name_ in ((zones_unrevive, "unrevive"), (zones_dedup_migrate, "dedup")):   # v0.99.538
+                try:
+                    fn_()
+                except Exception as e:
+                    log_error(f"zones {name_}: {e}")
+            time.sleep(60)
+            try:
+                zones_live_sanity()   # v0.99.544
+            except Exception as e:
+                log_error(f"zones live sanity: {e}")
+            startup_done=True
         if time.time() - _zones_train_check[0] >= 900:   # training zones: outcome from the chart, no alerts
             _zones_train_check[0] = time.time()
             with _zones_lock:
@@ -28935,6 +29024,8 @@ def zones_tg_loop():
                                  "уведомлений и сделок. Выключить: «обучение выкл»." if on else
                                  "📚 Режим обучения ВЫКЛ: пересланные скрины снова отслеживаются и торгуются.")
                     continue
+                if _zones_strong_only():
+                    continue
                 if txt and not msg.get("photo") and len(txt) <= 20 and not txt.startswith("/"):
                     with _zones_lock:
                         waiting = next((p_ for p_ in ZONES["posts"] if p_.get("pending") and not p_.get("quiet")), None)
@@ -28950,7 +29041,7 @@ def zones_tg_loop():
                     file_id = max(msg["photo"], key=lambda ph: ph.get("file_size", 0) or ph.get("width", 0))["file_id"]
                 elif (msg.get("document") or {}).get("mime_type", "").startswith("image/"):
                     file_id = msg["document"]["file_id"]
-                if not file_id:
+                if not file_id or _zones_strong_only():
                     continue
                 fwd_time = (msg.get("forward_origin") or {}).get("date") or msg.get("forward_date")
                 post_time = fwd_time or msg.get("date")
@@ -29065,6 +29156,8 @@ def _zut_seen(ref):
 
 async def _zut_handle(msg, train, quiet, live=False):
     """One group message with a picture -> a post (skipped when already taken)."""
+    if not train and _zones_strong_only():
+        return None  # keep the Telegram cursor, do not download/recognise unused images
     import asyncio
     chat_id = _ZUT["cfg"].get("chat_id")
     ref = f"{chat_id}:{msg.id}"
@@ -30633,6 +30726,9 @@ def bot_orders_text(now=None):
     with _zones_lock:
         zs = deepcopy(ZONES["zones"])
     seen_z = set()
+    strong_only=_zones_strong_only()
+    paused_zones=0
+    uncertain_zones=0
     for z in zs:
         t = z.get("trade")
         if not t:
@@ -30659,6 +30755,12 @@ def bot_orders_text(now=None):
                 if t.get("status") == "OPEN" or r.get("seen"):
                     gate_real[m] += 1
         elif active:
+            if strong_only and m=="zones":
+                if _zones_legacy_claim(t):
+                    uncertain_zones+=1
+                else:
+                    paused_zones+=1
+                continue
             if t.get("status") == "OPEN":
                 virtual[m] += 1
             elif now < number(z.get("post_time") or t.get("time") or now) + ZONES_MAX_DAYS*86400:
@@ -30787,6 +30889,10 @@ def bot_orders_text(now=None):
             line("Gate/старые записи позиций (не проверены)", gate_real),
             line("Gate/старые записи лимиток (не проверены)", gate_limit),
             "Защитные SL/TP не считаются входами. Снимки биржи и бота могут немного расходиться по времени."]
+    if strong_only:
+        out.append(f"• Старые зоны на паузе: {paused_zones} виртуальных лесенок (не ждут реального входа).")
+        if uncertain_zones:
+            out.append(f"• Старые записи зон с неясным состоянием: {uncertain_zones} (не являются подтверждёнными позициями).")
     return "\n".join(out)
 
 
@@ -31468,6 +31574,8 @@ def own_scan_once():
         except (KeyError, TypeError, ValueError):
             pass
     for score, sym, c in found:
+        if _zones_strong_only():
+            break
         if made >= ZONES_OWN_MAX_ALERTS:
             break
         if not zones_ahead_ok(live.get(sym), c["side"], c["lo"], c["hi"]):
@@ -31502,9 +31610,11 @@ def own_scan_loop():
     while True:
         heartbeat("own_scan_loop")
         try:
-            if ZONES_OWN_SCAN:
-                own_scan_once()
-            own_compare_loop_step()
+            if not _zones_strong_only():
+                if ZONES_OWN_SCAN:
+                    own_scan_once()
+                if not _zones_strong_only():
+                    own_compare_loop_step()
         except Exception as e:
             log_error(f"own_scan_loop: {e}")
         time.sleep(ZONES_OWN_SCAN_SEC)
@@ -32249,6 +32359,8 @@ def oc_scan_once():
     found.sort(key=lambda t: -t[0])
     live = zones_live_prices() if found else {}
     for sc, sym, c in found:
+        if _zones_strong_only():
+            break
         if made >= ZONES_OWN_MAX_ALERTS:
             break
         if not zones_ahead_ok(live.get(sym), c["side"], c["lo"], c["hi"]):
@@ -32315,7 +32427,7 @@ def oc_loop():
     while True:
         heartbeat("oc_loop")
         try:
-            if ZONES_OWN_SCAN:
+            if ZONES_OWN_SCAN and not _zones_strong_only():
                 with _oc_lock:
                     need = not _OC["model"] or time.time() - (_OC["eval"] or {}).get("t", 0) > 86400 \
                         or (_OC["eval"] or {}).get("sel_ver") != OC_SELECT_VER   # v0.99.559
@@ -32327,7 +32439,8 @@ def oc_loop():
                     oc_train()
                     oc_save()
                     zones_act("oc", running=False, stage=None, finished=time.time())
-                oc_scan_once()
+                if not _zones_strong_only():
+                    oc_scan_once()
         except Exception as e:
             log_error(f"oc_loop: {e}")
             zones_act("oc", running=False, error=str(e)[:200])
@@ -32999,6 +33112,17 @@ def zm_stats():
     fin = sorted([z for z in zs if z.get("result") and z["result"].get("r") is not None
                   and z.get("status") in ("closed", "old", "expired", "broken")], key=lambda z: -z["post_time"])
     rs = [z["result"]["r"] for z in fin]
+    by_id={z.get("id"):z.get("trade") or {} for z in zs}
+    def filled_on_binance(z):
+        t=z.get("trade") or by_id.get(z.get("lead")) or {}
+        r=t.get("real") or {}
+        if not isinstance(r,dict) or r.get("ex")!="binance":
+            return False
+        try:
+            return any(l.get("id") and 0<float(l.get("filled") or 0)<float("inf") for l in r.get("legs") or [])
+        except (TypeError,ValueError,AttributeError):
+            return False
+    bn_fin=[z for z in fin if filled_on_binance(z)]
     t0 = min((z["post_time"] for z in zs), default=None)
     weeks = max(1.0, (time.time() - t0) / (7 * 86400)) if t0 else None
     with _zm_lock:
@@ -33007,11 +33131,12 @@ def zm_stats():
             "model": {k: m.get(k) for k in ("ver", "lab", "q", "thr", "trained_to", "rule", "research")} if m else None,
             "err": err, "last_scan": last, "expect": ZM_EXPECT,
             "active": sum(1 for z in zs if z.get("status") in ("watch", "in_trade")),
+            "confirmed_bn_entries":len(bn_fin),"other_outcomes":len(fin)-len(bn_fin),
             "n": len(rs), "avg": round(sum(rs) / len(rs), 3) if rs else None,
             "wr": round(100 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
             "sum": round(sum(rs), 2) if rs else None, "per_week": round(len(zs) / weeks, 2) if weeks else None,
             "last": [{"symbol": z["symbol"], "side": z["side"], "t": z["post_time"], "r": z["result"]["r"],
-                      "res": z["result"].get("result")} for z in fin[:20]]}
+                      "res": z["result"].get("result"),"binance_fill":filled_on_binance(z)} for z in fin[:20]]}
 
 
 # ---- v0.99.618 «EMA — касания»: user — "такую же работу глобальную по индикатору EMA: полную аналитику, все
@@ -39812,7 +39937,7 @@ BINANCE_API_KEY = ""
 BINANCE_API_SECRET = ""
 DLM_BINANCE = os.environ.get("VP_DLM_BINANCE", "0") == "1"
 BNF_BASE = "https://fapi.binance.com"
-_BNF = {"offset": 0.0, "synced": 0.0, "info": None, "info_t": 0.0, "brackets": {}, "dual": None, "dual_t": 0.0, "check": None}
+_BNF = {"offset": 0.0, "info": None, "info_t": 0.0, "brackets": {}, "dual": None, "dual_t": 0.0, "check": None}
 _bnf_lock = threading.Lock()
 
 
@@ -39854,69 +39979,104 @@ def save_binance_credentials(api_key=None, api_secret=None):
         _BNF.update({"brackets": {}, "dual": None, "dual_t": 0.0, "check": None})
 
 
-def bnf_time_sync():
-    t0 = time.time()
-    r = requests.get(BNF_BASE + "/fapi/v1/time", timeout=10)
-    r.raise_for_status()
-    t1 = time.time()
-    _BNF["offset"] = float(r.json()["serverTime"]) - (t0 + t1) / 2 * 1000
-    _BNF["synced"] = t1
+BNF_SYNC_SEC = 300
+_bnf_clock_lock = threading.Lock()
+_BNF_CLOCK = {"sample": None, "retry_after": 0.0, "error": ""}
+
+
+def _bnf_uptime():
+    # CLOCK_BOOTTIME includes Android deep sleep but not edits to the phone's wall clock.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def bnf_time_sync(rejected=None):
+    """One public probe for concurrent callers. A -1021 can invalidate only its own sample."""
+    with _bnf_clock_lock:
+        start = _bnf_uptime()
+        sample = _BNF_CLOCK["sample"]
+        if sample is not None and sample is not rejected and 0 <= start - sample[1] < BNF_SYNC_SEC:
+            return sample
+        if start < _BNF_CLOCK["retry_after"]:
+            raise RuntimeError(_BNF_CLOCK["error"])
+        try:
+            r = requests.get(BNF_BASE + "/fapi/v1/time", timeout=5)
+            r.raise_for_status()
+            server_ms = r.json()["serverTime"]
+            end = _bnf_uptime()
+            if type(server_ms) is not int or not 10**12 <= server_ms < 10**13 or not 0 <= end - start <= 5:
+                raise ValueError("неподтверждённое время сервера или ответ дольше 5 с")
+        except Exception as e:
+            _BNF_CLOCK.update(retry_after=_bnf_uptime() + 5, error=str(e)[:200])
+            log_error(f"binance time sync: {e}")
+            raise
+        # Treat serverTime as a lower bound AT RECEIPT. Assuming half of a slow/asymmetric
+        # RTT in either direction can push a signature past Binance's strict +1s limit.
+        sample = (server_ms, end)
+        _BNF_CLOCK.update(sample=sample, retry_after=0.0, error="")
+        # For the clock-offset diagnostic only, never for signing or TTL.
+        _BNF["offset"] = server_ms - time.time() * 1000
+        return sample
 
 
 def bnf_req(method, path, params=None, signed=True, base=BNF_BASE, timeout=15):
-    """one Binance request; the parameters go in the query string (Binance takes them so for every method); an error
-    answer -> BinanceError(code, msg)"""
+    """A definite Binance timestamp rejection allows one re-sign; an unknown execution never does."""
     key, secret = BINANCE_API_KEY, BINANCE_API_SECRET
     if signed and not (key and secret):
         raise BinanceError(None, "ключи Binance не заданы")
     p = {k: v for k, v in (params or {}).items() if v is not None}
-    qs = "&".join(f"{k}={requests.utils.quote(str(v), safe='')}" for k, v in p.items())
+    query = "&".join(f"{k}={requests.utils.quote(str(v), safe='')}" for k, v in p.items())
+    sample = None
     if signed:
-        if time.time() - _BNF["synced"] > BNF_SYNC_SEC:   # v0.99.797 — 30 -> 5 min: the phone's clock jumps (16.11: 105 s behind)
-            try:
-                bnf_time_sync()
-            except Exception as e:
-                log_error(f"binance time sync: {e}")
-        qs += ("&" if qs else "") + f"recvWindow=10000&timestamp={int(time.time() * 1000 + _BNF['offset'])}"
-        qs += "&signature=" + hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
-    try:
-        r = requests.request(method, base + path + ("?" + qs if qs else ""), headers={"X-MBX-APIKEY": key} if key else {}, timeout=timeout)
-    except Exception as e:
-        if signed and isinstance(e, RETRYABLE_NETWORK_EXCEPTIONS):
-            _network_signed_result(False)
-        err = BinanceError(None, f"нет связи: {e}")
-        err.net = True   # v0.99.792 — no answer at all: the request may or may not have reached Binance
-        raise err
-    if signed:
-        _network_signed_result(True)
-    try:
-        j = r.json()
-    except ValueError:
-        j = None
-    if r.status_code != 200 or (isinstance(j, dict) and isinstance(j.get("code"), int) and j["code"] < 0):
+        try:
+            sample = bnf_time_sync()
+        except Exception:
+            # A public time endpoint outage alone must not disable existing-position protection.
+            # As before, Binance remains the authority on freshness; no relaxed recvWindow.
+            sample = _BNF_CLOCK["sample"]
+    for attempt in range(2):
+        qs = query
+        if signed:
+            ts = int(sample[0] + (_bnf_uptime() - sample[1]) * 1000) if sample is not None else int(time.time() * 1000)
+            qs += ("&" if qs else "") + f"recvWindow=10000&timestamp={ts}"
+            qs += "&signature=" + hmac.new(secret.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        try:
+            r = requests.request(method, base + path + ("?" + qs if qs else ""), headers={"X-MBX-APIKEY": key} if key else {}, timeout=timeout)
+        except Exception as e:
+            if signed and isinstance(e, RETRYABLE_NETWORK_EXCEPTIONS):
+                _network_signed_result(False)
+            err = BinanceError(None, f"нет связи: {e}")
+            err.net = True   # acceptance unknown; reconciliation by ID remains the caller's job
+            raise err
+        if signed:
+            _network_signed_result(True)
+        try:
+            j = r.json()
+        except ValueError:
+            j = None
+        if r.status_code == 200 and not (isinstance(j, dict) and isinstance(j.get("code"), int) and j["code"] < 0):
+            return j
         code = j.get("code") if isinstance(j, dict) else None
         msg = (j.get("msg") if isinstance(j, dict) else None) or (r.text or "")[:200]
-        if code == -1021:
-            _BNF["synced"] = 0.0   # the clock is off: synced again on the next call
-            # v0.99.797 — the user's log: "-1021 Timestamp ... outside of the recvWindow" on a position read and on a limit (RED, HBAR):
-            # the phone's clock had jumped. Binance refused the request (nothing done), so it is sent once more with the clock synced now
-            if signed and not getattr(_BNF_TL, "retry", False):
+        if signed and r.status_code == 400 and code == -1021:
+            if not attempt:
                 try:
-                    bnf_time_sync()
-                    _BNF_TL.retry = True
-                    return bnf_req(method, path, params, signed, base, timeout)
-                except BinanceError:
-                    raise
-                except Exception as e:
-                    log_error(f"binance time sync after -1021: {e}")
-                finally:
-                    _BNF_TL.retry = False
-        raise BinanceError(code, msg, r.status_code)
-    return j
-
-
-BNF_SYNC_SEC = 300
-_BNF_TL = threading.local()
+                    sample = bnf_time_sync(rejected=sample)
+                except Exception:
+                    pass   # preserve the definite Binance rejection, including code, not a fake order result
+                else:
+                    continue
+            # A late error must not discard an already healthier concurrent sample.
+            with _bnf_clock_lock:
+                if sample is not None and _BNF_CLOCK["sample"] is sample:
+                    _BNF_CLOCK["sample"] = None
+                    if attempt:
+                        _BNF_CLOCK.update(retry_after=_bnf_uptime() + 5, error="Binance отклонила время после повторной сверки")
+        err = BinanceError(code, msg, r.status_code)
+        if signed and code == -1021 and (r.status_code >= 500 or r.status_code in (408, 429)):
+            err.net = True   # contradictory/ambiguous transport status: reconcile; never replay a write here
+        raise err
 
 
 # v0.99.792 — the user: "А что на счёт проблем с сетью" -> "1 и 2 пункт надо сделать". An error that says nothing about the
@@ -39954,7 +40114,7 @@ def bnf_err_ru(e):
     if code == -1022:
         return "неверный Secret Key"
     if code == -1021:
-        return "часы телефона расходятся с Binance — повторите"
+        return "Binance отклонила метку времени: проверьте задержку сети и автоматические дату и время"
     if code == -2019:
         return "не хватает маржи"
     return str(e)[:200]
@@ -44090,13 +44250,26 @@ def dlm_bn_adopt(now=None):
         return []   # cannot safely assign an unknown existing managed position to another module
     now = now or time.time()
     opn = bnf_req("GET", "/fapi/v1/openOrders") or []
-    try:
-        algos = bnf_req("GET", "/fapi/v1/openAlgoOrders") or []
-    except BinanceError as e:
-        log_error(f"binance open algo orders: {e}")
-        algos = []
-    if isinstance(algos, dict):
-        algos = algos.get("orders") or algos.get("rows") or []
+    # A failed/incomplete protection snapshot is UNKNOWN, not zero stops. Bail before
+    # adopting or re-arming anything; dlm_real_tick independently manages known records.
+    raw_algos = bnf_req("GET", "/fapi/v1/openAlgoOrders")
+    if isinstance(raw_algos, dict) and "orders" in raw_algos and "rows" in raw_algos and raw_algos["orders"] != raw_algos["rows"]:
+        raise ValueError("Binance openAlgoOrders: противоречивые списки, подхват отложен")
+    algos = _tg_order_rows(raw_algos, algo=True)
+    if isinstance(raw_algos, dict) and raw_algos.get("total") is not None and int(raw_algos["total"]) != len(algos):
+        raise ValueError("Binance openAlgoOrders: получен не весь список, подхват отложен")
+    for a in algos:
+        typ = a.get("orderType") or a.get("type")
+        if not typ or a.get("side") not in ("BUY","SELL") or a.get("positionSide") not in ("BOTH","LONG","SHORT"):
+            raise ValueError("Binance openAlgoOrders: неполная запись, подхват отложен")
+        if typ in ("STOP_MARKET","TAKE_PROFIT_MARKET"):
+            cp = str(a.get("closePosition")).lower()
+            if cp not in ("true","false"):
+                raise ValueError("Binance openAlgoOrders: назначение защиты не подтверждено, подхват отложен")
+            if cp == "true":
+                px = float(a.get("triggerPrice") or a.get("stopPrice") or 0)
+                if not (math.isfinite(px) and px > 0) or a.get("algoStatus") not in ("NEW","PARTIALLY_FILLED"):
+                    raise ValueError("Binance openAlgoOrders: защита в переходном состоянии или цена не подтверждена, подхват отложен")
     pos = bnf_positions()
     dual = bnf_dual()
     syms = bnf_symbols()
@@ -47822,10 +47995,20 @@ def _zones_status_posts():
     return posts
 
 
-def _zones_status_zones():
+def _zones_status_zones(strong_only=False):
     with _zones_lock:
-        return [dict(z) if isinstance(z, dict) else z for z in ZONES["zones"]
-                if not isinstance(z, dict) or z.get("status") != "deleted"][:600]
+        if not strong_only:
+            return [dict(z) if isinstance(z,dict) else z for z in ZONES["zones"] if not isinstance(z,dict) or z.get("status") != "deleted"][:600]
+        zs=[z for z in ZONES["zones"] if isinstance(z,dict) and z.get("status") != "deleted"]
+        if strong_only:
+            legacy=[z for z in zs if not z.get("zm") and z.get("status") in ("watch","in_trade") and z.get("symbol")]
+            keep,_=_zones_monitor_active(legacy,True)
+            keys={zones_group_key(z) for z in keep}
+            keys.update(zones_group_key(z) for z in zs if z.get("symbol") and z.get("side") and z.get("id") and _zones_legacy_claim(z.get("trade")))
+            live=[z for z in zs if _zones_real_live(z) or (z.get("status") in ("watch","in_trade") and
+                  (z.get("zm") or (z.get("symbol") and z.get("side") and z.get("id") and zones_group_key(z) in keys)))]
+            picked={id(z) for z in live}
+            return [dict(z) for z in (live+[z for z in zs if z.get("zm") and id(z) not in picked])][:max(600,len(live))]
 
 
 def _zones_status_act(zones):
@@ -47887,6 +48070,7 @@ def api_zones_status():
     # Old API clients get the complete (now failure-isolated) response. The
     # browser asks for the live subset: no own/OC/PB statistics or model fit.
     core = request.args.get("view") == "core"
+    strong_only = _zones_strong_only()
     out = _ZonesStatusPayload()
     if ZONES.get("load_error"):
         return jsonify({"error": ZONES["load_error"]}), 503
@@ -47894,7 +48078,7 @@ def api_zones_status():
     # Serialization remains outside the state lock.
     zones = None
     try:
-        zones = _zones_status_zones()
+        zones = _zones_status_zones(strong_only=True) if core and strong_only else _zones_status_zones()
     except Exception as exc:
         out.fail("zones", exc)
         out.parts["zones"] = "null"
@@ -47904,14 +48088,18 @@ def api_zones_status():
     else:
         out.add("act", lambda: None)
         out.errors["act"] = {"error": "ZonesUnavailable"}
-    out.add("posts", _zones_status_posts, rows=True)
+    if core and strong_only:
+        ids={z.get("post_id") for z in (zones or [])}
+        out.add("posts",lambda:[p for p in _zones_status_posts() if isinstance(p,dict) and p.get("id") in ids],rows=True)
+    else:
+        out.add("posts", _zones_status_posts, rows=True)
     if core:
         out.add("learned", lambda: _zones_status_learned(summary=True))
     out.add("params", zones_params)
     out.add("tpv_live", zones_tpv_rule)
     out.add("zm", zm_stats)
     out.add("deps", zones_deps)
-    common = {"margin_use": ZONES_MARGIN_USE, "autotrade_approach": AUTOTRADE_ENABLED_ZONES_APPROACH,
+    common = {"strong_only":strong_only,"margin_use": ZONES_MARGIN_USE, "autotrade_approach": AUTOTRADE_ENABLED_ZONES_APPROACH,
               "tg": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), "tg_error": ZONES.get("tg_last_error"),
               "autotrade": AUTOTRADE_ENABLED_ZONES, "max_days": ZONES_MAX_DAYS, "tp_user": ZONES_TP_PCT,
               "learn_min": ZONES_LEARN_MIN, "train_mode": bool(ZONES.get("train_mode")),
@@ -47930,6 +48118,9 @@ def api_zones_details():
         return jsonify({"error": "invalid zones detail view"}), 400
     out = _ZonesStatusPayload()
     _zones_status_details(out, view)
+    if view=="src" and _zones_strong_only():
+        out.add("zones",_zones_status_zones,rows=True)
+        out.add("posts",_zones_status_posts,rows=True)
     return out.reply()
 
 
@@ -51139,7 +51330,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
 <div class="settingRow">
         <div>
           <div class="label">Наш поиск зон</div>
-          <div class="sub">Включает поиск собственных уровней и отдельную модель поиска по результатам. Виртуальная статистика; реальные входы обычного поиска и уведомления настраиваются отдельно.</div>
+          <div class="sub">Включает поиск собственных уровней и отдельную модель поиска по результатам. Виртуальная статистика; реальные входы обычного поиска и уведомления настраиваются отдельно. При автоторговле только сильных зон этот поиск автоматически на паузе.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setZonesOwnScan"><span class="switchSlider"></span></label>
       </div>
@@ -51299,7 +51490,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="label">🎯 Сильные зоны — независимо</div>
-          <div class="sub">Разрешает реальные лимитки сильных зон только на Binance: дальний край, стоп на 1 дневной ATR за зоной, тейк 4R. Нужны сканирование сильных зон и разрешение Binance новых модулей. Галочка обычных зон НЕ нужна. Выкл — виртуальный учёт.</div>
+          <div class="sub">Разрешает реальные лимитки сильных зон только на Binance: дальний край, стоп на 1 дневной ATR за зоной, тейк 4R. Нужны сканирование сильных зон и разрешение Binance новых модулей. Галочка обычных зон НЕ нужна. Когда остальные виды зон выключены, их фоновая обработка на паузе, история сохранена. Выкл — виртуальный учёт.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setAutotradeZonesZm"><span class="switchSlider"></span></label>
       </div>
@@ -53763,6 +53954,7 @@ async function _refreshZones(_ctx) {
 }
 function _renderZones(panel, d, ut, sub, detailState) {
   const fe = d.field_errors || {};
+  const strongOnly = d.strong_only === true;
   const detailReady = detailState === 'ready';
   const fullRules = sub === 'rules' && detailReady && !fe.learned && !fe.params && !fe.tpv_live && !fe.stopx_live && !fe.stopx_txt && !fe.conc;
   const fullAnal = sub === 'anal' && detailReady;
@@ -53951,7 +54143,7 @@ function _renderZones(panel, d, ut, sub, detailState) {
   const ocZ = zs.filter(z => z.oc && !z.zm);   // v0.99.506 — "поиск по результату"
   const zmZ = zs.filter(z => z.zm);   // v0.99.616 — «сильные зоны»
   const pub = zs.filter(z => !z.own && !z.oc);
-  const act = pub.filter(z => z.status === 'watch' || z.status === 'in_trade');
+  const act = (strongOnly ? zs.filter(z => !z.zm) : pub).filter(z => (z.status === 'watch' || z.status === 'in_trade') && (!strongOnly || sub === 'now'));
   const trn = pub.filter(z => z.train && !(z.status === 'watch' || z.status === 'in_trade'));
   const closedTr = pub.filter(z => z.trade && z.trade.result);   // v0.99.482 — finished live trades, like P/R's list
   const arch = pub.filter(z => !z.train && !(z.status === 'watch' || z.status === 'in_trade') && !(z.trade && z.trade.result));
@@ -53964,7 +54156,8 @@ function _renderZones(panel, d, ut, sub, detailState) {
   const postRow = x => `<div style="font-size:var(--fs-sm);margin-bottom:4px;">${isSkip(x) ? '⏭' : '⚠️'} пост ${zdate(x.post_time)}${x.symbol ? ' · ' + x.symbol.replace('_USDT', '') : ''}: ${[...new Set(x.notes || [])].join('; ') || 'не распознан'} · <a href="#" onclick="zoneShot('${x.id}');return false;" style="color:var(--acc);">скрин</a> ${x.pending ? ` · <a href="#" onclick="zonesSetSym('${x.id}');return false;" style="color:var(--pos);font-weight:700;">указать монету (зон: ${x.pending.zones.length})</a>` : ''} · <a href="#" onclick="zonesReparse('${x.id}');return false;" style="color:var(--acc);">↻ распознать заново</a> · <a href="#" onclick="zonesDelPost('${x.id}');return false;" style="color:var(--neg);">удалить</a></div>`;
   const bad = srcReady ? ((badPosts.length ? `<details style="margin-bottom:6px;"><summary style="cursor:pointer;font-size:var(--fs-sm);">⚠️ распознано не полностью — ${badPosts.length} (нужна монета или проверка)</summary>${badPosts.slice(0, 40).map(postRow).join('')}</details>` : '')
     + (skipPosts.length ? `<details style="margin-bottom:6px;"><summary class="dim" style="cursor:pointer;font-size:var(--fs-sm);">⏭ пропущено, не по шаблону — ${skipPosts.length}</summary>${skipPosts.slice(0, 40).map(postRow).join('')}</details>` : '')) : '';
-  const segs = [['now', 'Сейчас', act.length || ''], ['rules', 'Правила', ''], ['anal', 'Анализ', ''], ['src', 'Источники', badPosts.length ? '⚠️' + badPosts.length : '']];
+  const strongN = zmZ.filter(z => z.status === 'watch' || z.status === 'in_trade').length;
+  const segs = [['now', 'Сейчас', (strongOnly ? strongN + act.length : act.length) || ''], ['rules', 'Правила', ''], ['anal', 'Анализ', ''], ['src', 'Источники', badPosts.length ? '⚠️' + badPosts.length : '']];
   const pane = (k, html) => `<div class="zpane${k === sub ? ' on' : ''}" data-zp="${k}">${html}</div>`;
   const detailFallback = detailState === 'loading' ? '<div class="dim">Загружаю подробности…</div>' : _zonesUnavailable('Подробности зон');
   const partial = Object.keys(fe);
@@ -53979,20 +54172,21 @@ function _renderZones(panel, d, ut, sub, detailState) {
   const srcHtml = sub !== 'src' ? '<div class="dim">Подробности загружаются при выборе вкладки.</div>' : !srcReady ? detailFallback : `${_zonesOptionalCard('📡 Telegram', () => zutHtml(ut))}
       <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 10px;">или ${tg}. Зелёная зона — лонг, красная — шорт; линии внутри зоны — точки входа.</div>
       ${bad ? `<div style="margin-bottom:8px;">${bad}</div>` : ''}
-      <div class="zsec">🔎 Наши зоны — ${d.autotrade_own ? 'наш поиск торгует, поиск по результату — наблюдение' : 'только наблюдение, на биржу не идут'}</div>
+      <div class="zsec">🔎 Наши зоны — ${d.autotrade_own ? 'наш поиск торгует, поиск по результату — наблюдение' : strongOnly ? 'на паузе, архивные данные' : 'только наблюдение, на биржу не идут'}</div>
       ${fe.own || fe.own_exams ? _zonesUnavailable('🔎 Наши зоны') + zonePostBlocks(ownZ) : _zonesOptionalCard('🔎 Наши зоны', () => ownHtml(d, ownZ))}
       ${fe.oc ? _zonesUnavailable('🔎 Поиск по результату') + zonePostBlocks(ocZ) : _zonesOptionalCard('🔎 Поиск по результату', () => ocHtml(d, ocZ))}
       ${trn.length ? `<details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">📚 обучение (${trn.length}, ждут итога: ${trn.filter(z => z.status === 'train').length})</summary>${zonePostBlocks(trn)}</details>` : ''}
       <details style="margin-top:8px;"><summary class="dim" style="cursor:pointer;">архив (${arch.length})</summary>${zonePostBlocks(arch)}</details>`;
-  setPanelHtml(panel, `<div class="fx-zpanel ${fxNew('zones:panel')}">${warn}${partialText}
+  const pauseNote = strongOnly ? '<div class="zbanner pos"><b>🎯 Только сильные зоны</b> · обычные зоны, поиск, распознавание и автообучение поставлены на паузу. Известные реальные лесенки остаются в сопровождении; Telegram-команды работают. История доступна по вкладкам.</div>' : '';
+  setPanelHtml(panel, `<div class="fx-zpanel ${fxNew('zones:panel')}">${strongOnly && sub !== 'src' ? '' : warn}${partialText}${pauseNote}
     <div class="zseg">${segs.map(([k, t, c]) => `<button class="${k === sub ? 'on' : ''}" data-zs="${k}" onclick="zonesSub('${k}')">${t}${c !== '' ? `<span class="zc">${c}</span>` : ''}</button>`).join('')}</div>
     ${pane('now', `${fe.act ? _zonesUnavailable('📟 Состояние') : zStatusHtml(d)}
-      ${summary}
+      ${strongOnly ? '' : summary}
       ${strong}
-      <div class="zsec">Активные зоны автора (${act.length})</div>
-      <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 8px;">${d.autotrade ? 'по этим постам бот ставит лимитки на бирже, когда цена подходит' : 'автоторговля выкл — только отслеживаю'}</div>
-      ${act.length ? zonePostBlocks(act) : (fe.zones ? '<div class="dim">Часть записей недоступна</div>' : '<div class="dim" style="margin-bottom:10px;">нет — новые посты из группы появятся здесь</div>')}
-      ${zoneTradesHtml(closedTr)}`)}
+      <div class="zsec">${strongOnly ? 'Старые зоны: сопровождение' : 'Активные зоны автора'} (${act.length})</div>
+      <div class="dim" style="font-size:var(--fs-sm);margin:-4px 0 8px;">${strongOnly ? 'обычные зоны на паузе; здесь только оставшиеся реальные записи' : d.autotrade ? 'по этим постам бот ставит лимитки на бирже, когда цена подходит' : 'автоторговля выкл — только отслеживаю'}</div>
+      ${act.length ? zonePostBlocks(act) : (fe.zones ? '<div class="dim">Часть записей недоступна</div>' : (strongOnly ? '<div class="dim">нет старых записей в сопровождении</div>' : '<div class="dim" style="margin-bottom:10px;">нет — новые посты из группы появятся здесь</div>'))}
+      ${strongOnly ? '' : zoneTradesHtml(closedTr)}`)}
     ${pane('rules', rulesHtml)}
     ${pane('anal', analHtml)}
     ${pane('src', srcHtml)}
@@ -54204,7 +54398,8 @@ function _zmHtml(d, zmZ) {
   body += `<div class="zsub" style="margin-bottom:6px;"><b>Вживую</b>${o.last_scan ? ` · скан ${dt(o.last_scan.t)}: ${o.last_scan.coins} монет, новых ${o.last_scan.new}` : ''}:</div>
     ${_scanCoverageHtml(o.last_scan)}
     ${o.last_scan && (o.last_scan.near || []).length && !o.last_scan.new ? `<div class="dim" style="font-size:var(--fs-xs);margin-bottom:6px;">ближе всех к порогу (100% — зона берётся): ${o.last_scan.near.map(x => `<b>${(x.symbol || '').replace('_USDT', '')}</b> ${x.side === 'long' ? '↑' : '↓'} ${x.pct}%`).join(' · ')}</div>` : ''}
-    <div class="ztiles z3">${tile('активных', o.active || 0, '')}${tile('отработало', o.n || 0, o.n ? `${sgR(o.avg)} · WR ${o.wr}%` : (o.per_week != null ? `~${o.per_week} зон в неделю` : ''))}${tile('итого', o.n ? sgR(o.sum) : '—', o.auto ? 'реальные сделки' : 'виртуально')}</div>
+    <div class="ztiles z3">${tile('активных', o.active || 0, '')}${tile('отработало', o.n || 0, o.n ? `${sgR(o.avg)} · WR ${o.wr}%` : (o.per_week != null ? `~${o.per_week} зон в неделю` : ''))}${tile('итого', o.n ? sgR(o.sum) : '—', 'все отработки стратегии')}</div>
+    ${o.confirmed_bn_entries != null ? `<div class="zsub">Вход Binance подтверждён: <b>${Number(o.confirmed_bn_entries)}</b> · остальные отработки: ${Number(o.other_outcomes || 0)}. R считается по модели, не по фактическому PnL биржи.</div>` : ''}
     ${act.length ? `<div style="margin-top:8px;">${zonePostBlocks(act)}</div>` : '<div class="dim" style="margin-top:6px;">активных сильных зон сейчас нет — модель ждёт хорошую</div>'}
     ${(o.last || []).length ? `<details><summary>последние итоги (${o.last.length})</summary>${zBars(o.last.map(r => ({label: (r.symbol || '').replace('_USDT', '') + ' ' + (r.side === 'long' ? 'лонг' : 'шорт'), sub: new Date(r.t * 1000).toLocaleDateString('ru-RU'), v: r.r})), v => sgR(+(+v).toFixed(2)))}</details>` : ''}
     <div class="zsub">${o.auto ? 'Новые сделки ставятся на Binance с отдельным риском сильных зон.' : 'Сейчас только виртуальный учёт. Торговать: Настройки → Автоторговля → «Зоны: 🎯 сильные зоны».'}</div>`;
@@ -59376,7 +59571,7 @@ if __name__ == "__main__":
     threading.Thread(target=zones_monitor_loop, daemon=True).start()
     threading.Thread(target=zones_slow_loop, daemon=True).start()   # v0.99.555
     threading.Thread(target=zones_learn_loop, daemon=True).start()
-    if not ZONES.get("recheck_v515"):   # v0.99.503 — once: the history recognised again by the current recogniser
+    if not _zones_strong_only() and not ZONES.get("recheck_v515"):   # v0.99.503 — once: the history recognised again by the current recogniser
         threading.Thread(target=zones_recheck_results, daemon=True).start()
     threading.Thread(target=own_scan_loop, daemon=True).start()   # v0.99.452 — our own zone finder
     threading.Thread(target=oc_loop, daemon=True).start()   # v0.99.506 — our zones by the result

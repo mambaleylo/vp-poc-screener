@@ -23,7 +23,10 @@ V.requests.request = b_req
 def b_get(url, timeout=None, **k):
     syncs.append(url); return R(200, {"serverTime": int(time.time() * 1000) + 105000})
 _get = V.requests.get; V.requests.get = b_get
-V._BNF["synced"] = time.time()
+# Establish an initially valid, now-outdated sample through the real public-probe path.
+V.requests.get = lambda *a, **k: R(200, {"serverTime": int(time.time() * 1000)})
+V.bnf_time_sync()
+V.requests.get = b_get
 answers = [R(400, {"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}), R(200, [{"ok": 1}])]
 out = V.bnf_req("GET", "/fapi/v3/positionRisk")
 chk(f"Binance -1021: часы сверены сразу, запрос повторён один раз и прошёл ({len(seq)} запроса, сверок {len(syncs)})", out == [{"ok": 1}] and len(seq) == 2 and len(syncs) == 1)
@@ -72,7 +75,9 @@ V.dlm_osc_mult = lambda *a, **k: 1.0; V.dlm_load_mult = lambda: 1.0; V._dlm_bn_p
 V.bn_margin_mode = lambda b: "CROSSED"; V.bn_heat_cap = lambda risk, eq, mode=None: (risk, None)
 posts = []
 def fq(method, path, params=None, **k):
-    if path == "/fapi/v1/order": posts.append(params); return {"orderId": 7}
+    if path == "/fapi/v1/order":
+        posts.append(params)
+        return {"orderId":7,"clientOrderId":params["newClientOrderId"],"symbol":params["symbol"],"side":params["side"],"status":"NEW","executedQty":"0","origQty":params["quantity"],"price":params["price"]}
     return {}
 V.bnf_req = fq; V._DLM["model"] = dict(V.dlm_model() or {})
 o = {"id": "dlm_AAA_USDT_1_1", "symbol": "AAA_USDT", "side": 1, "lv": 1.0, "atr": 0.02, "score": 0.9, "bs": 14400, "st": "wick4h", "t0": int(time.time()), "until": time.time() + 40000, "status": "OPEN", "real": None}

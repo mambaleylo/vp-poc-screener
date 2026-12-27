@@ -73,7 +73,19 @@ for k in core:
     ck(eq(n,old[0][k]),"changed critical function: "+k)
 for k in old[1].keys()&new[1].keys():
     if k not in ("APP_VERSION","INDEX_HTML"):
-        ck(eq(new[1][k],old[1][k]),"changed configuration/constant: "+k)
+        val=copy.deepcopy(new[1][k])
+        if k in ("_ERR_MODULES","_ERR_CAUSES"):
+            first=ast.literal_eval(val.elts[0])
+            ck(first[0]==("dlm binance adopt" if k=="_ERR_MODULES" else ("Binance -1021:",)),"new scoped timestamp diagnosis")
+            val.elts=val.elts[1:]
+        if k=="_BNF":
+            oldval=copy.deepcopy(old[1][k])
+            matches=[i for i,x in enumerate(oldval.keys) if isinstance(x,ast.Constant) and x.value=="synced"]
+            ck(len(matches)==1,"legacy wall-clock sync field removed")
+            idx=matches[0];oldval.keys.pop(idx);oldval.values.pop(idx)
+            ck(eq(val,oldval),"other Binance state defaults unchanged")
+            continue
+        ck(eq(val,old[1][k]),"changed configuration/constant: "+k)
 base=1900800000;now=base+60
 coins=["AAA_USDT","BBB_USDT"];prices={coins[0]:101.,coins[1]:102.}
 def bars(sec,n=400,sym=None):

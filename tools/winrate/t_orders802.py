@@ -2,7 +2,7 @@ import pathlib, threading,time,ast,sys
 from unittest import TestCase,main
 from unittest.mock import Mock
 def fixture():
-    g={"time":time,"threading":threading,"BINANCE_API_KEY":"dummy","BINANCE_API_SECRET":"dummy","ZONES_MAX_DAYS":14}
+    g={"time":time,"threading":threading,"BINANCE_API_KEY":"dummy","BINANCE_API_SECRET":"dummy","ZONES_MAX_DAYS":14,"_zones_strong_only":lambda:False}
     for st, lk in (("_BNO","_bno_lock"),("_DLM","_dlm_lock"),("_PRX","_prx_lock"),("_EMX","_emx_lock"),("_SMC","_smc_lock"),("_HTF","_htf_lock"),("_CFL","_cfl_lock"),("_NX","_nx_lock"),("_CAS","_cas_lock"),("_RBX","_rbx_lock"),("ZONES","_zones_lock")):
         g[st]={"loaded":True,"pos":{},"trades":[],"orders":[],"zones":[]};g[lk]=threading.Lock()
     p=pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else pathlib.Path(__file__).resolve().parents[2]/"vp_poc_screener.py"
@@ -44,4 +44,19 @@ class Tests(TestCase):
     def test_pending_zone_unconfirmed(self):
         g=fixture();g["ZONES"]["zones"]=[{"id":"1","zm":True,"trade":{"status":"OPEN","direction":"LONG","real":{"ex":"binance","bsym":"Z","legs":[{"cid":"x","qty":1,"done":False}]}}}];g["bnf_req"]=Mock(return_value=[])
         self.assertIn("Записи Binance без подтверждения: 1 (🎯 Сильные зоны 1)",g["bot_orders_text"]())
+    def test_strong_only_does_not_count_paused_or_uncertain_as_virtual(self):
+        g=fixture();g["_zones_strong_only"]=lambda:True
+        p=pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else pathlib.Path(__file__).resolve().parents[2]/"vp_poc_screener.py"
+        n=next(n for n in ast.parse(p.read_text()).body if isinstance(n,ast.FunctionDef) and n.name=="_zones_legacy_claim")
+        exec(compile(ast.Module(body=[n],type_ignores=[]),str(p),"exec"),g)
+        g["bnf_req"]=Mock(side_effect=lambda *a,**kw:[])
+        g["ZONES"]["zones"]=[
+            {"id":"paper","trade":{"status":"OPEN","direction":"LONG"}},
+            {"id":"unknown","trade":{"status":"OPEN","direction":"LONG","autotrade":{"status":"ERROR"}}},
+            {"id":"strong","zm":True,"trade":{"status":"OPEN","direction":"LONG","zm":True}},
+        ]
+        result=g["bot_orders_text"]()
+        self.assertIn("Виртуальные открытые (бот): 1 (🎯 Сильные зоны 1)",result)
+        self.assertIn("Старые зоны на паузе: 1",result)
+        self.assertIn("Старые записи зон с неясным состоянием: 1",result)
 if __name__=="__main__":main(argv=[sys.argv[0]])

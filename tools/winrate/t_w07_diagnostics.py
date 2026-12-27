@@ -11,7 +11,7 @@ class Test(unittest.TestCase):
  def test_idle_and_stale_alerts(self):
   ns=setup({"zones_monitor_tick","bot_ping_text","stalled_loops","zones_monitor_stuck_txt"},{"LOOP_MAX_GAP_SEC","LOOP_LABELS"},
         time=types.SimpleNamespace(time=lambda:10000),_PROC_START=2000,APP_VERSION="0.99.807",_zones_lock=threading.Lock(),
-        ZONES={"posts":[],"zones":[],"monitor_ok":8500},_ZMON={"stage":"old","since":10,"pass_start":2},_loop_waiting_for_slot=lambda _:False)
+        ZONES={"posts":[],"zones":[],"monitor_ok":8500},_ZMON={"stage":"old","since":10,"pass_start":2},_loop_waiting_for_slot=lambda _:False,_zones_strong_only=lambda:False)
   ns["zones_monitor_tick"]();p=ns["bot_ping_text"]()
   self.assertIn("нет активных",p);self.assertNotIn("молчит",p)
   ns["_loop_heartbeats"]={k:10000 for k in ns["LOOP_MAX_GAP_SEC"]}

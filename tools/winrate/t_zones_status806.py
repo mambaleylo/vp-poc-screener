@@ -48,6 +48,7 @@ ZONES_ACT={}
 _ZMON={"idle_t":0.0}
 _OWN_MODEL_CACHE={"key":None,"model":None}
 AUTOTRADE_ENABLED_ZONES=AUTOTRADE_ENABLED_ZONES_APPROACH=AUTOTRADE_ENABLED_ZONES_OWN=False
+def _zones_strong_only(): return False
 ZONES_MARGIN_USE=.9;TELEGRAM_BOT_TOKEN=TELEGRAM_CHAT_ID="";ZONES_MAX_DAYS=14;ZONES_TP_PCT=None;ZONES_LEARN_MIN=15;ZONES_OWN_SCAN=True
 called=[]
 def own_fit(*a,**k): raise AssertionError("GET trained model")
