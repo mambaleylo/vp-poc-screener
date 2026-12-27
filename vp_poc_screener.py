@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.815"
+APP_VERSION = "0.99.816"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -32735,12 +32735,13 @@ def zm_scan_once():
     bd1 = bn_closed("BTC_USDT", "1d", 86400, 400, now)
     if not (_scan_bar_fresh(bh1,3600,now) and _scan_bar_fresh(bd1,86400,now)):
         with _zm_lock:
-            _ZM["last_scan"]={"t":int(now),"coins":0,"new":0,"near":[],"complete":False,"expected":len(RESEARCH_COINS_127),"missed":list(RESEARCH_COINS_127)}
+            _ZM["last_scan"]={"t":int(now),"coins":0,"new":0,"near":[],"complete":False,"expected":len(RESEARCH_COINS_127),"missed":list(RESEARCH_COINS_127),"missed_reasons":dict.fromkeys(RESEARCH_COINS_127,"reference_btc")}
         return 0
     btc = _oc_btc_series(bh1)
     bv = btc["v"][-1] if btc and btc["v"] else 0.0
     bh1 = bh1[-480:]
     made,seen,found,near,missed=0,0,[],[],[]
+    reasons={}
     for sym in RESEARCH_COINS_127:   # v0.99.673 — the tested coins only (was Gate's top ZM_TOP)
         heartbeat("zm_loop")
         try:
@@ -32749,25 +32750,35 @@ def zm_scan_once():
             d1 = bn_closed(sym, "1d", 86400, 400, now)
         except Exception:
             missed.append(sym)
+            reasons[sym]="data"
             continue
         if len(cs or [])<120 or len(d1 or [])<30 or not (_scan_bar_fresh(cs,3600,now) and _scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)):
             missed.append(sym)
+            reasons[sym]=("1h_history" if len(cs or [])<120 else "1d_gap" if len(d1 or [])<30 else
+                          next(k for k,b,sec in (("1h_gap",cs,3600),("4h_gap",h4,14400),("1d_gap",d1,86400)) if not _scan_bar_fresh(b,sec,now)))
             continue
         seen += 1
-        cands = oc_candidates_mtf([(1, cs), (4, h4), (24, d1[-365:])])
-        if not cands:
-            continue
-        sf = zm_snap_feats(cs, d1, bh1, bd1)
-        best = {}
-        for c in cands:
-            x = [round(v, 5) for v in _oc_vec(c, oc_ctx_feats(cs, c, bv))]
-            vec = dict(zip(list(_OWN_FEATS) + list(_OC_CTX_FEATS), x))
-            vec.update(zm_cand_feats(c, cs, d1, sf, cands))
-            sc = zm_score(m, [float(vec.get(k, 0.0)) for k in m["feats"]])
-            near.append((sc, sym, c["side"]))
-            if sc >= m["thr"] and (c["side"] not in best or sc > best[c["side"]][0]):
-                best[c["side"]] = (sc, c)
-        found += [(sc, sym, c, sf["datr"]) for sc, c in best.values()]
+        n0,f0=len(near),len(found)
+        try:
+            cands = oc_candidates_mtf([(1, cs), (4, h4), (24, d1[-365:])])
+            if not cands:
+                continue
+            sf = zm_snap_feats(cs, d1, bh1, bd1)
+            best = {}
+            for c in cands:
+                x = [round(v, 5) for v in _oc_vec(c, oc_ctx_feats(cs, c, bv))]
+                vec = dict(zip(list(_OWN_FEATS) + list(_OC_CTX_FEATS), x))
+                vec.update(zm_cand_feats(c, cs, d1, sf, cands))
+                sc = zm_score(m, [float(vec.get(k, 0.0)) for k in m["feats"]])
+                near.append((sc, sym, c["side"]))
+                if sc >= m["thr"] and (c["side"] not in best or sc > best[c["side"]][0]):
+                    best[c["side"]] = (sc, c)
+            found += [(sc, sym, c, sf["datr"]) for sc, c in best.values()]
+        except Exception as e:
+            del near[n0:]; del found[f0:]
+            missed.append(sym)
+            reasons[sym]="calculation"
+            log_error(f"strong zones scan {sym}: {e}")
     found.sort(key=lambda t: -t[0])
     live = _zm_bn_prices([t[1] for t in found]) if found else {}
     far_in = rule.get("entry") == "far"
@@ -32799,7 +32810,7 @@ def zm_scan_once():
         if len(top) >= 6:
             break
     with _zm_lock:
-        _ZM["last_scan"] = {"t":int(now),"coins":seen,"new":made,"near":top,"complete":not missed,"missed":missed,"expected":len(RESEARCH_COINS_127)}
+        _ZM["last_scan"] = {"t":int(now),"coins":len(RESEARCH_COINS_127)-len(missed),"new":made,"near":top,"complete":not missed,"missed":missed,"expected":len(RESEARCH_COINS_127),"missed_reasons":reasons}
     if made:
         zones_save()
     return made
@@ -34354,16 +34365,24 @@ def nx_score(m, row):
 
 
 def nx_coin_row(sym, now, ref):
-    """the feature row of the coin's last closed 1h bar (None when too short / not tradeable)"""
+    """Feature row for the last closed 1h bar, or a stable missing-input code."""
     h1 = _nx_closed(sym, "1h", 3600, 1000, now)
-    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
-        return None, None
+    if len(h1 or [])<400:
+        raise _ScanMissingData("1h_history")
+    if not _scan_bar_fresh(h1,3600,now):
+        raise _ScanMissingData("1h_gap")
     h4 = _nx_closed(sym, "4h", 4 * 3600, 1000, now)
+    if not _scan_bar_fresh(h4,14400,now):
+        raise _ScanMissingData("4h_gap")
     d1 = _nx_closed(sym, "1d", 86400, 3000, now)
+    if not _scan_bar_fresh(d1,86400,now):
+        raise _ScanMissingData("1d_gap")
     funding = _nx_funding(sym, now)
-    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)) or funding is None:
-        return None, None
-    rows = nx_series(h1, h4, d1, emw_bars(d1, "1w"), ref["btc"], ref["eth"], funding, start=len(h1) - 1)
+    if funding is None:
+        raise _ScanMissingData("funding")
+    rows = nx_series(h1,h4,d1,emw_bars(d1,"1w"),ref["btc"],ref["eth"],funding,start=len(h1)-1)
+    if not rows or not rows[-1]:
+        raise _ScanMissingData("features")
     return rows[-1], h1
 
 
@@ -34383,7 +34402,7 @@ def _scan_bar_fresh(bars,sec,now):
 
 
 def _scan_work(prev,bar,key,universe):
-    same=bool(prev and prev.get(key)==bar and prev.get("expected")==len(universe) and isinstance(prev.get("missed"),list))
+    same=bool(prev and prev.get(key)==bar and prev.get("expected")==len(universe) and isinstance(prev.get("missed"),list) and isinstance(prev.get("universe"),list) and set(prev["universe"])==set(universe))
     if same:
         prior=set(prev["missed"])
         return [s for s in universe if s in prior],True
@@ -34403,8 +34422,11 @@ def _scan_merge(previous,current,partial,missed,universe,counts):
     if partial:
         for key in counts:
             current[key]=int(previous.get(key) or 0)+int(current.get(key) or 0)
-    current.update(expected=len(universe),missed=sorted(set(missed)),complete=bool(universe) and not missed,
-                   attempts=(int(previous.get("attempts") or 1)+1 if partial else 1))
+    same_bar=any(k in current and current[k]==previous.get(k) for k in ("hour","bar"))
+    current.update(expected=len(universe),universe=sorted(set(universe)),missed=sorted(set(missed)),complete=bool(universe) and not missed,
+                   attempts=(int(previous.get("attempts") or 1)+1 if same_bar else 1))
+    # Coverage is set membership, not the number of times a feature loop ran.
+    current["coins"]=len(set(universe)-set(missed))
     return current
 
 
@@ -34420,20 +34442,23 @@ def nx_scan_once(late=False):
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="neuro")))
     previous=_NX.get("scan") or {}
     work,partial=_scan_work(previous,t_hour,"hour",universe)
-    late=bool(late or partial)
+    late=bool(late or partial or previous.get("hour")==t_hour)
     cands,coins,best,missed=[],0,[],[]
-    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
+    reasons={}
+    ref_bad=[k for k,v in ref.items() if not _scan_bar_fresh(v,3600,now)]
+    ref_ok=not ref_bad
     if not ref_ok:
         missed.extend(work)
+        reasons.update((sym,"reference") for sym in work)
     for sym in (work if ref_ok else []):   # the tested coins, on the chosen venue
         heartbeat("nx_loop")
+        c0,b0=len(cands),len(best)
         try:
             row, h1 = nx_coin_row(sym, now, ref)
             if not row:
-                missed.append(sym)
-                continue
-            coins += 1
+                raise _ScanMissingData("features")
             if row[i_atr] < 0.1:
+                coins += 1
                 continue
             sc = nx_score(m, row)
             for s in (1, -1):
@@ -34441,14 +34466,18 @@ def nx_scan_once(late=False):
                 if sc[s] >= m["thr"][str(s)] and nx_pass(m, s, row):
                     atr = row[i_atr] / 100 * h1[-1]["close"]
                     cands.append({"symbol": sym, "side": s, "score": round(sc[s], 3), "atr": atr, "px": h1[-1]["close"]})
+            coins += 1
         except Exception as e:
+            del cands[c0:]
+            del best[b0:]
             missed.append(sym)
+            reasons[sym]=str(e) if isinstance(e,_ScanMissingData) else "calculation"
             if not isinstance(e,_ScanMissingData):
                 log_error(f"neuro scan {sym}: {e}")
     best.sort(reverse=True)
     opened = 0
     cap = int(m.get("side_cap") or 12)
-    live = mod_live_prices("neuro") if cands else {}
+    live = mod_live_prices("neuro") if cands and not late and time.time()-t_hour<20*60 else {}
     for c in sorted(cands, key=lambda c: -c["score"]):
         opn = _nx_open_count()
         if any(t["symbol"] == c["symbol"] and t["side"] == c["side"] for t in opn):
@@ -34456,10 +34485,12 @@ def nx_scan_once(late=False):
         if sum(1 for t in opn if t["side"] == c["side"]) >= cap:
             continue
         late=late or time.time()-t_hour>=20*60
-        nx_open(m,c,t_hour,None if late else live.get(c["symbol"]),late)
-        opened += 1
+        if nx_open(m,c,t_hour,None if late else live.get(c["symbol"]),late):
+            opened += 1
     with _nx_lock:
         _NX["scan"]=_scan_merge(previous,{"t": int(time.time()), "hour": t_hour, "coins": coins, "signals": len(cands), "opened": opened},partial,missed,universe,["coins","signals","opened"])
+        _NX["scan"]["missed_reasons"]=reasons
+        _NX["scan"]["reference_missing"]=ref_bad
         near=[{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
         _NX["last"]=sorted((list(_NX.get("last") or []) if partial else [])+near,key=lambda b:-b["pct"])[:8]
     nx_save()
@@ -34500,16 +34531,20 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
         live_px=None
     with _nx_lock:
         if any(t["id"] == tr["id"] for t in _NX["trades"]):
-            return
+            return False
         _NX["trades"].append(tr)
     if not nx_save():
-        return
+        with _nx_lock:
+            tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Не удалось сохранить сигнал; ордер не отправлен"})
+        return False
     if AUTOTRADE_ENABLED_NEURO and live_px and not lim:
         if bn_routed("neuro"):
             with _nx_lock:
                 tr.update(ex="binance",entry_pending=True)
             if not nx_save():
-                return
+                with _nx_lock:
+                    tr.update(rt=True,entry_pending=False,autotrade={"status":"SKIPPED","detail":"Не удалось сохранить попытку входа; ордер не отправлен"})
+                return True
         try:
             res = execute_autotrade("neuro", sym, direction, live_px, sl, tp, extra={"neuro": f"v3 {c['score']}","trade_id":tr["id"]},
                                     risk_pct_override=MODULE_RISK_PCT.get("neuro") or NX_RISK_DEFAULT)
@@ -34523,6 +34558,7 @@ def nx_open(m, c, t_hour, live_px=None, late=False):
         send_telegram(f"{'🟢' if s > 0 else '🔴'} {sym.replace('_USDT', '')} {direction} · 🧠 Нейро\n"
                       + (f"вход лимиткой ~{tr['lv']:.6g} ({pct(tr['lv']):+.2f}%, ждать до {tr['wait']} ч)" if lim else f"вход по рынку ~{px:.6g}") + f" · стоп {sl:.6g} ({pct(sl):+.1f}%) · тейк {tp:.6g} ({pct(tp):+.1f}%) · держать до {int(rule['hold_h'])} ч\n"
                       f"оценка модели {c['score']} · " + ("💰 сделка на бирже" if tr["real"] else "без сделки (только сигнал)"), category="neuro")
+    return True
 
 
 def nx_settle(now=None):
@@ -34633,6 +34669,8 @@ def nx_watch_tick():
             if bn_routed("neuro"):
                 t.update(ex="binance",entry_pending=True)
         if not nx_save():
+            with _nx_lock:
+                t.update(entry_pending=False,autotrade={"status":"SKIPPED","detail":"Не удалось сохранить попытку входа; ордер не отправлен"})
             continue  # no order without durable module intent
         risk = t["risk"]
         try:
@@ -35937,12 +35975,16 @@ def prx_save():
 def prx_coin_events(sym, now, ref, t_hour, tfs=(1, 4)):
     """the coin's events of the bars that closed at t_hour: [(tf hours, side, feature row, atr, close)]"""
     h1 = _zm_closed(sym, "1h", 3600, 1000, now)
-    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
-        raise _ScanMissingData("неполные свечи 1ч")
+    if len(h1 or [])<400:
+        raise _ScanMissingData("1h_history")
+    if not _scan_bar_fresh(h1,3600,now):
+        raise _ScanMissingData("1h_gap")
     h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, now)
     d1 = _zm_closed(sym, "1d", 86400, 3000, now)
-    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)):
-        raise _ScanMissingData("неполные свечи старших ТФ")
+    if not _scan_bar_fresh(h4,14400,now):
+        raise _ScanMissingData("4h_gap")
+    if not _scan_bar_fresh(d1,86400,now):
+        raise _ScanMissingData("1d_gap")
     out,row=[],None
     charts = [(1, h1)] if 1 in tfs else []
     if 4 in tfs and t_hour % (4 * 3600) == 0 and h4 and h4[-1]["time"] + 4 * 3600 == t_hour:
@@ -35953,9 +35995,12 @@ def prx_coin_events(sym, now, ref, t_hour, tfs=(1, 4)):
         if not ev:
             continue
         if row is None:
-            row = nx_series(h1, h4, d1, emw_bars(d1, "1w"), ref["btc"], ref["eth"], _nx_funding(sym, now), start=len(h1) - 1)[-1]
+            funding = _nx_funding(sym,now)
+            if funding is None:
+                raise _ScanMissingData("funding")
+            row = nx_series(h1, h4, d1, emw_bars(d1, "1w"), ref["btc"], ref["eth"], funding, start=len(h1) - 1)[-1]
             if row is None:
-                return []
+                raise _ScanMissingData("features")
         out.append((hrs, ev[0], ev[1] + row, S["atr"][-1], cs[-1]["close"]))
     return out
 
@@ -35970,12 +36015,17 @@ def prx_scan_once(late=False):
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_211,PRX_TOP+100,mode="prv")))
     previous = _PRX.get("scan") or {}
     work, partial = _scan_work(previous, t_hour, "hour", universe)
-    late = bool(late or partial)
+    late = bool(late or partial or previous.get("hour")==t_hour)
     cands,coins,events,best,btc_skip,missed=[],0,0,[],0,[]
-    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
-    if not ref_ok:missed.extend(work)
+    reasons={}
+    ref_bad=[k for k,v in ref.items() if not _scan_bar_fresh(v,3600,now)]
+    ref_ok=not ref_bad
+    if not ref_ok:
+        missed.extend(work)
+        reasons.update((sym,"reference") for sym in work)
     for sym in (work if ref_ok else []):   # v0.99.673 — the 211 tested coins in Gate's top 300; v0.99.730 — on Binance all
         heartbeat("prx_loop")
+        c0,b0,e0,k0=len(cands),len(best),events,btc_skip
         try:
             evs = prx_coin_events(sym, now, ref, t_hour, tuple(m.get("tfs") or PRX_TFS))
             coins += 1
@@ -35993,7 +36043,9 @@ def prx_scan_once(late=False):
                         continue
                     cands.append({"symbol": sym, "side": s, "tf": hrs, "score": round(sc, 3), "atr": atr, "px": px})
         except Exception as e:
+            del cands[c0:]; del best[b0:]; events=e0; btc_skip=k0
             missed.append(sym)
+            reasons[sym]=str(e) if isinstance(e,_ScanMissingData) else "calculation"
             if isinstance(e,_ScanMissingData):continue
             log_error(f"p/r scan {sym}: {e}")
     best.sort(reverse=True)
@@ -36009,6 +36061,7 @@ def prx_scan_once(late=False):
             opened += 1
     with _prx_lock:
         _PRX["scan"] = _scan_merge(previous, {"t": int(time.time()), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened, "btc_skip": btc_skip}, partial, missed, universe, ("coins", "events", "signals", "opened", "btc_skip"))
+        _PRX["scan"].update(missed_reasons=reasons,reference_missing=ref_bad)
         near = [{"symbol": b[1], "side": b[2], "tf": b[3], "score": b[4], "pct": round(100 * b[0])} for b in best[:8]]
         _PRX["last"] = sorted((list(_PRX.get("last") or []) if partial else []) + near, key=lambda b: -b["pct"])[:8]
     prx_save()
@@ -36582,19 +36635,25 @@ def _cas_close_confirmed(t, reason):
 def cas_coin_event(sym, now, ref, t_hour):
     """the coin's cascade cross of the bar that closed at t_hour: (side, feature row, atr, stop, close) or None"""
     h1 = _cas_closed(sym, "1h", 3600, 1000, now)
-    if len(h1 or [])<400 or not _scan_bar_fresh(h1,3600,now):
-        raise _ScanMissingData("неполные свечи 1ч")
+    if len(h1 or [])<400:
+        raise _ScanMissingData("1h_history")
+    if not _scan_bar_fresh(h1,3600,now):
+        raise _ScanMissingData("1h_gap")
     ev = cas_event(h1, ref["btc"], t_hour)
     if not ev:
         return None
     h4 = _cas_closed(sym, "4h", 4 * 3600, 1000, now)
     d1 = _cas_closed(sym, "1d", 86400, 3000, now)
     funding=_nx_funding(sym,now)
-    if not (_scan_bar_fresh(h4,14400,now) and _scan_bar_fresh(d1,86400,now)) or funding is None:
-        raise _ScanMissingData("неполные свечи или funding")
+    if not _scan_bar_fresh(h4,14400,now):
+        raise _ScanMissingData("4h_gap")
+    if not _scan_bar_fresh(d1,86400,now):
+        raise _ScanMissingData("1d_gap")
+    if funding is None:
+        raise _ScanMissingData("funding")
     row = nx_series(h1,h4,d1,emw_bars(d1,"1w"),ref["btc"],ref["eth"],funding,start=len(h1)-1)[-1]
     if row is None:
-        return None
+        raise _ScanMissingData("features")
     s, f, a, stop = ev
     return s, f + row, a, stop, h1[-1]["close"]
 
@@ -36609,13 +36668,17 @@ def cas_scan_once(late=False):
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="cas")))
     previous=_CAS.get("scan") or {}
     work,partial=_scan_work(previous,t_hour,"hour",universe)
-    late=bool(late or partial)
+    late=bool(late or partial or previous.get("hour")==t_hour)
     cands,coins,events,best,missed=[],0,0,[],[]
-    ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
+    reasons={}
+    ref_bad=[k for k,v in ref.items() if not _scan_bar_fresh(v,3600,now)]
+    ref_ok=not ref_bad
     if not ref_ok:
         missed.extend(work)
+        reasons.update((sym,"reference") for sym in work)
     for sym in (work if ref_ok else []):   # v0.99.673 — the tested coins only (was Gate's top CAS_TOP)
         heartbeat("cas_loop")
+        c0,b0,e0=len(cands),len(best),events
         try:
             ev = cas_coin_event(sym, now, ref, t_hour)
             coins += 1
@@ -36630,11 +36693,13 @@ def cas_scan_once(late=False):
             if sc >= thr:
                 cands.append({"symbol": sym, "side": s, "score": round(sc, 3), "atr": atr, "stop": stop, "px": px})
         except Exception as e:
+            del cands[c0:]; del best[b0:]; events=e0
             missed.append(sym)
+            reasons[sym]=str(e) if isinstance(e,_ScanMissingData) else "calculation"
             if not isinstance(e,_ScanMissingData):
                 log_error(f"cascade scan {sym}: {e}")
     best.sort(reverse=True)
-    live = mod_live_prices("cas") if cands else {}
+    live = mod_live_prices("cas") if cands and not late and time.time()-t_hour<20*60 else {}
     opened, cap = 0, int(m.get("side_cap") or 12)
     for c in sorted(cands, key=lambda c: -c["score"]):
         with _cas_lock:
@@ -36645,6 +36710,7 @@ def cas_scan_once(late=False):
             opened += 1
     with _cas_lock:
         _CAS["scan"]=_scan_merge(previous,{"t": int(time.time()), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened},partial,missed,universe,["coins","events","signals","opened"])
+        _CAS["scan"].update(missed_reasons=reasons,reference_missing=ref_bad)
         near=[{"symbol": b[1], "side": b[2], "score": b[3], "pct": round(100 * b[0])} for b in best[:8]]
         _CAS["last"]=sorted((list(_CAS.get("last") or []) if partial else [])+near,key=lambda b:-b["pct"])[:8]
     cas_save()
@@ -37321,15 +37387,20 @@ def smc_arm(late=False):
     armed,coins,cands,best,missed=[],0,0,[],[]
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="smc")))
     ref_ok=_scan_bar_fresh(bh1,3600,t_hour) and _scan_bar_fresh(bd1,86400,t_hour)
-    if not ref_ok:missed.extend(universe)
+    reasons={}
+    if not ref_ok:
+        missed.extend(universe)
+        reasons.update((sym,"reference_btc") for sym in universe)
     for sym in (universe if ref_ok else []):   # v0.99.730 — on Binance all the tested coins
         heartbeat("smc_loop")
+        a0,b0,k0=len(armed),len(best),cands
         try:
             h1 = _zm_closed(sym, "1h", 3600, 1000, t_hour)
             h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, t_hour)
             d1 = _zm_closed(sym, "1d", 86400, 3000, t_hour)
             if not (_scan_bar_fresh(h1,3600,t_hour) and _scan_bar_fresh(h4,14400,t_hour) and _scan_bar_fresh(d1,86400,t_hour)):
                 missed.append(sym)
+                reasons[sym]=next(k for k,b,sec in (("1h_gap",h1,3600),("4h_gap",h4,14400),("1d_gap",d1,86400)) if not _scan_bar_fresh(b,sec,t_hour))
                 continue
             cs = smc_candidates(h1, h4, d1, bh1, bd1, t_hour)
             coins += 1
@@ -37352,7 +37423,9 @@ def smc_arm(late=False):
                               "sl": lv - s * risk, "tp": lv + s * float(rule.get("take_r", 3.0)) * risk, "hour": t_hour, "px": px,
                               "dist": round((lv - px) / px * 100, 2)})
         except Exception as e:
+            del armed[a0:]; del best[b0:]; cands=k0
             missed.append(sym)
+            reasons[sym]="calculation"
             log_error(f"smc levels {sym}: {e}")
     armed.sort(key=lambda a: -a["score"])
     best.sort(key=lambda x: -x[0])
@@ -37361,7 +37434,7 @@ def smc_arm(late=False):
             for sc, sym, c in best[:8]]
     with _smc_lock:
         _SMC["armed"], _SMC["armed_at"] = armed, t_hour
-        _SMC["scan"] = {"t":int(now),"coins":coins,"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
+        _SMC["scan"] = {"t":int(now),"coins":len(universe)-len(missed),"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,"missed_reasons":reasons}
     smc_save()
 
 
@@ -37742,15 +37815,20 @@ def htf_arm(late=False):
     armed,coins,cands,best,missed=[],0,0,[],[]
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_127, mode="htf")))
     ref_ok=_scan_bar_fresh(bh1,3600,t_hour) and _scan_bar_fresh(bd1,86400,t_hour)
-    if not ref_ok:missed.extend(universe)
+    reasons={}
+    if not ref_ok:
+        missed.extend(universe)
+        reasons.update((sym,"reference_btc") for sym in universe)
     for sym in (universe if ref_ok else []):
         heartbeat("htf_loop")
+        a0,b0,k0=len(armed),len(best),cands
         try:
             h1 = _zm_closed(sym, "1h", 3600, 1000, t_hour)
             h4 = _zm_closed(sym, "4h", 4 * 3600, 1000, t_hour)
             d1 = _zm_closed(sym, "1d", 86400, 3000, t_hour)
             if not (_scan_bar_fresh(h1,3600,t_hour) and _scan_bar_fresh(h4,14400,t_hour) and _scan_bar_fresh(d1,86400,t_hour)):
                 missed.append(sym)
+                reasons[sym]=next(k for k,b,sec in (("1h_gap",h1,3600),("4h_gap",h4,14400),("1d_gap",d1,86400)) if not _scan_bar_fresh(b,sec,t_hour))
                 continue
             cs = smc_candidates(h1, h4, d1, bh1, bd1, t_hour, want=want)
             coins += 1
@@ -37776,14 +37854,16 @@ def htf_arm(late=False):
                               "datr": round(c["datr"], 4), "sl": lv - risk, "tp": lv + float(rule.get("take_r", 3.0)) * risk, "hour": t_hour,
                               "px": px, "dist": round((lv - px) / px * 100, 2)})
         except Exception as e:
+            del armed[a0:]; del best[b0:]; cands=k0
             missed.append(sym)
+            reasons[sym]="calculation"
             log_error(f"htf levels {sym}: {e}")
     armed.sort(key=lambda a: a["dist"], reverse=True)   # the nearest first
     best.sort(key=lambda x: -x[0])
     near = [{"symbol": sym, "fam": c["fam"], "pct": round(100 * x)} for x, sym, c in best[:8]]
     with _htf_lock:
         _HTF["armed"], _HTF["armed_at"] = armed, t_hour
-        _HTF["scan"] = {"t":int(now),"coins":coins,"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
+        _HTF["scan"] = {"t":int(now),"coins":len(universe)-len(missed),"levels":cands,"armed":len(armed),"near":near,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,"missed_reasons":reasons}
     htf_save()
 
 
@@ -38521,12 +38601,14 @@ def cfl_scan(t_close):
     btc1 = cfl_klines("BTCUSDT", "1h", CFL_W1 + 10); btcd = cfl_klines("BTCUSDT", "1d", CFL_WD + 2)
     universe=list(dict.fromkeys(m.get("coins") or []))
     cands,coins,evn,errs,missed=[],0,0,0,[]
+    reasons={}
     for bsym in universe:
         heartbeat("cfl_loop")
         try:
             h4 = cfl_klines(bsym, "4h", CFL_W4 + 1); d1 = cfl_klines(bsym, "1d", CFL_WD + 2)
             if not h4[0] or not d1[0] or h4[0][-1]+14400<t_close or d1[0][-1]+86400<t_close:
                 missed.append(bsym)
+                reasons[bsym]="data"
                 continue
             with _cfl_lock:
                 first = _CFL["first"].get(bsym)
@@ -38555,6 +38637,7 @@ def cfl_scan(t_close):
             time.sleep(0.8)
         except Exception as e:
             missed.append(bsym)
+            reasons[bsym]="calculation"
             errs+=1
             if errs <= 3:
                 log_error(f"cfl {bsym}: {e}")
@@ -38566,9 +38649,9 @@ def cfl_scan(t_close):
         if cfl_open(c, t_close, m):
             opened += 1
     with _cfl_lock:
-        _CFL["scan"] = {"t": int(time.time()), "bar": t_close, "coins": coins, "events": evn, "thr": round(thr, 4) if thr is not None else None,
+        _CFL["scan"] = {"t": int(time.time()), "bar": t_close, "coins":len(universe)-len(missed), "events": evn, "thr": round(thr, 4) if thr is not None else None,
                         "thr2": round(thr2, 4) if thr2 is not None else None, "drought": bool(drought),
-                        "cands":len(cands),"opened":opened,"errs":errs,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,
+                        "cands":len(cands),"opened":opened,"errs":errs,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed,"missed_reasons":reasons,
                         "near": [{"symbol": _bn_gate_sym(c["bsym"])[0], "fam": c["fam"], "side": -c["S"], "score": c["score"]} for c in cands[:8]]}
         _CFL["last_bar"] = t_close
         cut = str(int(t_close // 86400) - 220)
@@ -38957,24 +39040,33 @@ def rbs_scan(t_close):
         return
     r = m.get("rule") or {}
     thr = float(r.get("thr", 0.8))
-    bk = _rbs_closed(cfl_klines("BTCUSDT", "4h", RBS_W4 + 1), t_close)
-    if not bk[0] or bk[0][-1] + 14400 != t_close:
-        log_error("rbs scan: no BTC 4h bar for this close")
-        return
-    bi = rbs_ind(*bk[1:])
-    B = {"T": bk[0], "C": bk[4], "e200": bi["e200"], "atr": bi["atr"]}
     universe=list(dict.fromkeys(m.get("coins") or []))
     previous=_RBS.get("scan") or {}
     work,partial=_scan_work(previous,t_close,"bar",universe)
+    bk = _rbs_closed(cfl_klines("BTCUSDT", "4h", RBS_W4 + 1), t_close)
+    if not bk[0] or bk[0][-1] + 14400 != t_close or any(b-a!=14400 for a,b in zip(bk[0],bk[0][1:])):
+        # No valid common reference: publish the failed attempt instead of
+        # showing the previous bar as current or retrying BTC indefinitely.
+        with _rbs_lock:
+            scan={"t":int(time.time()),"bar":t_close,"coins":0,"events":0,"thr":thr,"cands":0,"opened":0,"errs":0,
+                  "near":list(previous.get("near") or []) if partial else [],"missed_reasons":dict.fromkeys(work,"reference_btc")}
+            _RBS["scan"]=_scan_merge(previous,scan,partial,work,universe,("coins","events","cands","opened"))
+        rbs_save()
+        return
+    bi = rbs_ind(*bk[1:])
+    B = {"T": bk[0], "C": bk[4], "e200": bi["e200"], "atr": bi["atr"]}
     cands,near,coins,evn,errs,missed=[],[],0,0,0,[]
+    reasons={}
     for bsym in work:
         heartbeat("rbs_loop")
+        e0,c0,n0=evn,len(cands),len(near)
         try:
             k = cfl_klines(bsym, "4h", RBS_W4 + 1)
             fill = next((o for t, o in zip(k[0], k[1]) if t == t_close), None)   # the next bar's open, if it has started
             T, O, H, L, C, V = _rbs_closed(k, t_close)
             if len(T)<300 or T[-1]+14400!=t_close or any(b-a!=14400 for a,b in zip(T,T[1:])):
                 missed.append(bsym)
+                reasons[bsym]="4h_gap"
                 continue
             coins += 1
             ind = rbs_ind(O, H, L, C, V); i = len(C) - 1
@@ -38993,7 +39085,10 @@ def rbs_scan(t_close):
                     cands.append(best)
             time.sleep(0.5)
         except Exception as e:
+            evn=e0
+            del cands[c0:]; del near[n0:]
             missed.append(bsym)
+            reasons[bsym]="calculation"
             errs+=1
             if errs <= 3:
                 log_error(f"rbs {bsym}: {e}")
@@ -39002,7 +39097,10 @@ def rbs_scan(t_close):
     with _rbs_lock:
         _RBS["scan"] = {"t": int(time.time()), "bar": t_close, "coins": coins, "events": evn, "thr": thr, "cands": len(cands), "opened": opened, "errs": errs,
                         "near": [{"symbol": _bn_gate_sym(c["bsym"])[0], "side": c["side"], "N": c["N"], "score": c["score"]} for c in near[:8]]}
+        if partial:
+            _RBS["scan"]["near"]=sorted(list(previous.get("near") or [])+_RBS["scan"]["near"],key=lambda b:-b["score"])[:8]
         _RBS["scan"]=_scan_merge(previous,_RBS["scan"],partial,missed,universe,("coins","events","cands","opened"))
+        _RBS["scan"]["missed_reasons"]=reasons
         if _RBS["scan"]["complete"]:
             _RBS["last_bar"]=t_close
     rbs_save()
@@ -45723,15 +45821,22 @@ def rbx_scan_once(chart):
     universe=list(dict.fromkeys(RBX_COINS or _own_top_syms(RBX_TOP)))
     previous=(_RBX.get("scan") or {}).get(chart) or {}
     work,partial=_scan_work(previous,t_bar,"bar",universe)
+    reasons={}
     for sym in work:   # v0.99.672 — the research's coins
         heartbeat("rbx_loop")
+        c0,w0=len(cands),len(watch)
         try:
             bars = rbx_bars(sym, chart, now, venue=venue)
             if not bars or bars[-1]["time"]+sec!=t_bar:
                 missed.append(sym)
+                reasons[sym]="data"
                 continue
             coins += 1
             s, info = rbx_state(bars, cfg)
+            if info is None:
+                missed.append(sym)
+                reasons[sym]="features"
+                continue
             if s:
                 cands.append({"symbol": sym, "side": s, **info})
             elif info and info["rg"] < cfg["k"]:
@@ -45740,10 +45845,13 @@ def rbx_scan_once(chart):
                 watch.append({"symbol": sym, "chart": chart, "side": 1 if up else -1, "rg": info["rg"],
                               "dist": round((lvl - info["close"]) / info["close"] * 100, 2)})
         except Exception as e:
+            del cands[c0:]; del watch[w0:]
             missed.append(sym)
+            reasons[sym]="calculation"
             log_error(f"rbx scan {chart} {sym}: {e}")
     watch.sort(key=lambda w: abs(w["dist"]))
-    live = _rbx_prices(venue) if cands else {}
+    late=partial or previous.get("bar")==t_bar or time.time()-t_bar>=20*60
+    live = _rbx_prices(venue) if cands and not late else {}
     opened = crowd = 0
     weak = sum(1 for c in cands if c["brk"] < RBX_MIN_BRK)
     for c in sorted(cands, key=lambda c: -c["brk"]):
@@ -45760,16 +45868,19 @@ def rbx_scan_once(chart):
         if any(t["symbol"] == c["symbol"] and t["side"] == c["side"] for t in opn) or \
                 sum(1 for t in opn if t["side"] == c["side"] and t.get("chart", "1d") == chart) >= cfg["cap"]:
             continue
-        late=partial or time.time()-t_bar>=20*60
+        late=late or time.time()-t_bar>=20*60
         rbx_open(c,chart,t_bar,None if late else live.get(c["symbol"]),venue=venue,late=late)
         opened += 1
     with _rbx_lock:
         sc = dict(_RBX.get("scan") or {})
         sc[chart] = {"t": int(now), "bar": t_bar, "coins": coins, "signals": len(cands) - weak, "weak": weak, "crowd": crowd, "opened": opened}
         sc[chart]=_scan_merge(previous,dict(sc[chart],t=int(time.time())),partial,missed,universe,("coins","signals","weak","crowd","opened"))
+        sc[chart]["missed_reasons"]=reasons
         sc["t"]=int(time.time())
         _RBX["scan"] = sc
-        _RBX["watch"] = [w for w in (_RBX.get("watch") or []) if w.get("chart", "1d") != chart] + watch[:8]
+        old_watch=list(_RBX.get("watch") or [])
+        kept=[w for w in old_watch if w.get("chart","1d")==chart and w.get("symbol") not in work] if partial else []
+        _RBX["watch"] = [w for w in old_watch if w.get("chart", "1d") != chart] + sorted(kept+watch,key=lambda w:abs(w["dist"]))[:8]
     rbx_save()
 
 
@@ -49697,6 +49808,8 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   .zbanner.pos { background:var(--pos-bg); border-color:var(--pos-line); }
   .zbanner.neg { background:var(--neg-bg); border-color:var(--neg-line); }
   .zbanner.warn { background:var(--warn-bg); border-color:var(--warn-line); }
+  .zbanner + .ztiles, .scan-coverage + :not(.zbanner) { margin-top:10px; }
+  .scan-coverage .scan-details { margin-top:6px; overflow-wrap:anywhere; }
   .zkv { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-size:var(--fs-sm); }
   .zkv > div:nth-child(odd) { color:var(--tx-2); }
   .zwrap { overflow-x:auto; }
@@ -50983,7 +51096,15 @@ function _scanCoverageHtml(sc) {
   const count = Number.isSafeInteger(sc.coins) && sc.coins >= 0 ? sc.coins : null;
   const total = Number.isSafeInteger(sc.expected) && sc.expected >= 0 ? sc.expected : null;
   const covered = count !== null && total !== null ? `: проверено ${count} из ${total}` : '';
-  return `<div class="zbanner warn">Неполный скан${covered}. По непроверенным монетам наличие сигналов неизвестно.</div>`;
+  const labels = { '1h_history':'нет/мало свечей 1ч', '1h_gap':'разрыв/задержка 1ч', '4h_gap':'нет/разрыв свечей 4ч', '1d_gap':'нет/разрыв дневных свечей', funding:'нет фандинга', features:'не рассчитаны признаки', reference:'нет свежих BTC/ETH', reference_btc:'нет свежих свечей BTC', data:'нет необходимых свечей/данных', calculation:'ошибка вычисления' };
+  const missing = Array.isArray(sc.missed) ? sc.missed.filter(s => typeof s === 'string') : [];
+  const reasons = sc.missed_reasons || {};
+  const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const detail = missing.length ? `<details class="scan-details"><summary>Не проверено монет: ${missing.length}</summary><div>${missing.map(s => esc(s.replace('_USDT','')) + (Object.prototype.hasOwnProperty.call(labels,reasons[s]) ? ' — '+labels[reasons[s]] : '')).join('<br>')}</div></details>` : '';
+  const refs = Array.isArray(sc.reference_missing) ? sc.reference_missing.filter(x => x === 'btc' || x === 'eth').map(x=>x.toUpperCase()) : [];
+  const refNote = refs.length ? `<div class="zn">Нет свежих свечей: ${refs.join(', ')}</div>` : '';
+  const attempts = Number.isSafeInteger(sc.attempts) && sc.attempts > 0 ? `<div class="zn">Попытка ${sc.attempts} из 5. ${sc.attempts >= 5 ? 'Лимит повторов исчерпан.' : 'Повтор при наличии времени до следующей свечи.'}</div>` : '';
+  return `<div class="zbanner warn scan-coverage">Неполный скан${covered}. По непроверенным монетам наличие сигналов неизвестно.${attempts}${refNote}${detail}</div>`;
 }
 
 const _uiJobs = new Map(), _btTradesInflight = new Map();
@@ -52163,7 +52284,7 @@ async function _refreshNeuro(_ctx) {   // v0.99.619 — Neuro v3: the model, the
     top += `<div class="zsub">Проверка на истории 127 монет — каждый год модель не видела. Результат на сделку:</div>
       ${zBars(Object.keys(ys).sort().map(y => { const x = ys[y]; return {label: y === '2025' && !ys['2026'] ? '2025–26' : y, sub: `~${x.wk}/нед · WR ${x.wr}% · итог ${x.sum > 0 ? '+' : ''}${Math.round(x.sum)}R`, v: x.avg, hi: y >= '2025'}; }), v => sgR(+(+v).toFixed(2)))}
       <div class="zstrip"><span>в среднем <b>${sgR(avg == null ? null : +avg.toFixed(2))}</b></span><span><b>~${wk == null ? '—' : wk.toFixed(0)}</b> сделок в неделю</span><span>сделка до <b>${rule.hold_h || 12} ч</b></span><span>просадка до <b>${Math.round(dd)}R</b></span></div>
-      <div class="zsub">Вход — ${rule.entry_lim_atr ? `<b>лимиткой на ${rule.entry_lim_atr} ATR лучше цены</b> в начале часа (ждёт до ${rule.entry_wait} ч; не дошла — сделки нет; касание ловится и по минутным свечам Binance, на которых считан бэктест, — сделка на Gate по рынку)` : 'по рынку в начале часа'}, стоп — <b>${rule.stop_atr} ATR</b> часового графика, тейк — <b>${rule.take_r} риска</b>, через ${rule.hold_h} ч выход. Не больше ${m.side_cap || 12} сделок в одну сторону.</div>
+      <div class="zsub">Вход — ${rule.entry_lim_atr ? `<b>лимиткой на ${rule.entry_lim_atr} ATR лучше цены</b> в начале часа (ждёт до ${rule.entry_wait} ч; не дошла — сделки нет; касание проверяется по минутным свечам Binance; реальный вход по рынку при разрешённой автоторговле)` : 'по рынку в начале часа'}, стоп — <b>${rule.stop_atr} ATR</b> часового графика, тейк — <b>${rule.take_r} риска</b>, через ${rule.hold_h} ч выход. Не больше ${m.side_cap || 12} сделок в одну сторону.</div>
       ${d.auto ? '' : `<div class="zbanner warn">Риск на сделку — поле «Neuro» в настройках риска (пусто = ${d.risk}%). Сделок бывает много одновременно — держите риск маленьким.</div>`}`;
   }
   h += card(`🧠 Нейро ${pill}`, top);
@@ -52173,7 +52294,7 @@ async function _refreshNeuro(_ctx) {   // v0.99.619 — Neuro v3: the model, the
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.pct}%</span></span>`;
   h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, 'монет')}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
-    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
+    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - (sc.hour || sc.t) > 3700 ? '⏳ данные старше часа — проверь полноту скана' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
   // 3. the trades
   const op = d.open || [];
@@ -54725,7 +54846,7 @@ async function _refreshRbx(_ctx) {   // v0.99.626 — 📈 range breakout: day +
             wk: all.length ? all.reduce((a, x) => a + x.wk, 0) / all.length : null, dd: Math.max(0, ...all.map(x => x.dd || 0)),
             days: n ? all.reduce((a, x) => a + (x.days || 0) * x.n, 0) / n : null, streak: (R[key] || {}).max_losing_streak}; };
   const pill = d.on === false ? '<span class="pill neg">выключено</span>' : (d.auto ? '<span class="pill pos">торгует</span>' : '<span class="pill">сигналы</span>');
-  let top = `<div class="dim hintx">Монета идёт в узком коридоре (день — ${(ch['1d'] || {}).n || 20} свечей, 12ч — ${(ch['12h'] || {}).n || 30}), потом свеча закрывается за ним — в сторону её собственного тренда (EMA200). Вход ${d.lim_atr ? `лимиткой на ${d.lim_atr} ATR лучше цены после закрытия (ждёт до ${d.lim_wait} свечей; не дошла — сделки нет; касание ловится и по минутным свечам Binance, на которых считан бэктест, — сделка на Gate по рынку)` : 'сразу после закрытия'}, стоп ${d.stop_atr || 1.5} ATR. ${d.part ? `<b>На +${d.part_r}R закрывается ${Math.round(d.part_f * 100)}%</b>, стоп переносится в безубыток, остаток идёт по тренду — без тейка, пока тренд жив.` : 'Тейка нет: сделка держится, пока тренд жив.'} Выход — свеча закрылась за ${d.dc || 20}-свечным минимумом (для шорта — максимумом)${d.tight_r ? `; после +${d.tight_r}R — за ${d.tight_dc}-свечным, чтобы сохранить большую часть прибыли` : ''}.${d.min_brk ? ` Берутся только сильные пробои — свеча закрылась за границей на ${d.min_brk} ATR и дальше; если в первые ${d.fail_k} свечи цена закрылась обратно в коридор — выход сразу, не дожидаясь стопа (ложный пробой). Нет сделки, если толпа (все счета Binance) за последние сутки уже сильно набрала позиций в эту сторону — такие пробои на истории заметно хуже. Торгуются только 127 монет, на которых правило проверено: на молодых и хайповых монетах из живого топа Gate тот же пробой на истории терял.` : ''}</div>
+  let top = `<div class="dim hintx">Монета идёт в узком коридоре (день — ${(ch['1d'] || {}).n || 20} свечей, 12ч — ${(ch['12h'] || {}).n || 30}), потом свеча закрывается за ним — в сторону её собственного тренда (EMA200). Вход ${d.lim_atr ? `лимиткой на ${d.lim_atr} ATR лучше цены после закрытия (ждёт до ${d.lim_wait} свечей; не дошла — сделки нет; касание проверяется по минутным свечам Binance; реальный вход по рынку при разрешённой автоторговле)` : 'сразу после закрытия'}, стоп ${d.stop_atr || 1.5} ATR. ${d.part ? `<b>На +${d.part_r}R закрывается ${Math.round(d.part_f * 100)}%</b>, стоп переносится в безубыток, остаток идёт по тренду — без тейка, пока тренд жив.` : 'Тейка нет: сделка держится, пока тренд жив.'} Выход — свеча закрылась за ${d.dc || 20}-свечным минимумом (для шорта — максимумом)${d.tight_r ? `; после +${d.tight_r}R — за ${d.tight_dc}-свечным, чтобы сохранить большую часть прибыли` : ''}.${d.min_brk ? ` Берутся только сильные пробои — свеча закрылась за границей на ${d.min_brk} ATR и дальше; если в первые ${d.fail_k} свечи цена закрылась обратно в коридор — выход сразу, не дожидаясь стопа (ложный пробой). Нет сделки, если толпа (все счета Binance) за последние сутки уже сильно набрала позиций в эту сторону — такие пробои на истории заметно хуже. Торгуются только 127 монет, на которых правило проверено: на молодых и хайповых монетах из живого топа Gate тот же пробой на истории терял.` : ''}</div>
     <div class="zsub">Проверка на истории 127 монет Binance, 2021–2026; правило выбрано по 2021–23, 2024 и 2025–26 — проверка. Результат на сделку в текущем режиме:</div>`;
   for (const [tf, hk] of [['1d', 24], ['12h', 12]]) {
     const s = sum(`${hk}_${mode}`), o = sum(`${hk}_${d.part ? 'dc20' : 'part'}`);
@@ -54798,7 +54919,7 @@ async function _refreshCas(_ctx) {   // v0.99.653 — 🌊 EMA cascade: the mode
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.pct}%</span></span>`;
   h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · пробоев каскада ${sc.events}`)}${tile('сигналов', sc.signals, '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
-    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
+    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - (sc.hour || sc.t) > 3700 ? '⏳ данные старше часа — проверь полноту скана' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
   const op = d.open || [];
   const row = (t, i) => `<div onclick="btLiveOpen('cas', ${i})" style="display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-sm);cursor:pointer;">
@@ -54851,7 +54972,7 @@ async function _refreshSmc(_ctx) {   // v0.99.678 — 🧱 SMC: the model on the
   h += card('🔎 Этот час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('лимиток', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
     ${armed.length ? `<div class="zsub" style="margin-top:8px;">лимитки этого часа (расстояние от цены):</div><div>${armed.map(chip).join('')}</div>`
       : (near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : '')}
-    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
+    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - (sc.hour || sc.t) > 3700 ? '⏳ данные старше часа — проверь полноту скана' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
   const op = d.open || [];
   const row = (t, i) => `<div onclick="btLiveOpen('smc', ${i})" style="padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-sm);cursor:pointer;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px;">
@@ -54904,7 +55025,7 @@ async function _refreshHtf(_ctx) {   // v0.99.732 — 📏 HTF: two models on th
   h += card('🔎 Этот час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · уровней рядом ${sc.levels}`)}${tile('уровней', d.armed_n || 0, 'ждут касания в этом часе')}${tile('сделок', (d.open || []).length, 'открыто')}</div>
     ${armed.length ? `<div class="zsub" style="margin-top:8px;">уровни этого часа (расстояние от цены):</div><div>${armed.map(chip).join('')}</div>`
       : (near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : '')}
-    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
+    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ данные старше часа — проверь полноту скана' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
   const op = d.open || [];
   const row = (t, i) => `<div onclick="btLiveOpen('htf', ${i})" style="padding:6px 0;border-top:1px solid var(--line);font-size:var(--fs-sm);cursor:pointer;"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px;">
@@ -55211,7 +55332,7 @@ async function _refreshPrv(_ctx) {   // v0.99.624 — Peak Reversal v2: the mode
       <b>${coin(a.symbol)}</b> <span class="${a.side > 0 ? 'win' : 'loss'}">${a.side > 0 ? '↑' : '↓'}</span> <span class="dim">${a.tf}ч · ${a.pct}%</span></span>`;
   h += card('🔎 Последний час', sc ? `${_scanCoverageHtml(sc)}<div class="ztiles z3">${tile('проверено', sc.coins, `монет · выходов за полосу ${sc.events}`)}${tile('сигналов', sc.signals, sc.btc_skip ? `ещё ${sc.btc_skip} против BTC — пропущены` : '')}${tile('открыто', sc.opened, '')}</div>
     ${near.length ? `<div class="zsub" style="margin-top:8px;">ближе всех к порогу (100% — сигнал):</div><div>${near.map(chip).join('')}</div>` : ''}
-    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ скан старше часа — бот был выключен; после старта он сканирует сразу' : 'следующий пересчёт в начале часа'}</div>`
+    <div class="dim" style="font-size:var(--fs-xs);">${hm(sc.t)} · ${Date.now() / 1000 - sc.t > 3700 ? '⏳ данные старше часа — проверь полноту скана' : 'следующий пересчёт в начале часа'}</div>`
     : `<div class="dim" style="font-size:var(--fs-sm);">первый пересчёт — в начале ближайшего часа</div>`);
   // 3. the trades
   const op = d.open || [];

@@ -41,7 +41,7 @@ with patch("socket.socket",side_effect=AssertionError("Network forbidden")):
         _nx_open_count=lambda:[]
         _nx_lock=_cas_lock=nullcontext();nx_save=cas_save=noop
         mod_live_prices=lambda *a:{sym:100 for sym in universe}
-        nx_open=lambda m,c,h,p,late:openings.append((c["symbol"],p,late))
+        nx_open=lambda m,c,h,p,late:openings.append((c["symbol"],p,late)) or True
         cas_open=lambda m,c,h,p:openings.append((c["symbol"],p)) or True
         scan=globals()[prefix+"_scan_once"]
         state=_NX if prefix=="nx" else _CAS
