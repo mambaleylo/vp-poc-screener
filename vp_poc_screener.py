@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.822"
+APP_VERSION = "0.99.823"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -50928,7 +50928,14 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   .loadbar { display:inline-block; width:34px; height:4px; border-radius:2px; background:var(--line-2); overflow:hidden; vertical-align:middle; }
   .loadbar > i { display:block; height:100%; background:var(--acc); }
   #overview, #autotradeBanner, #healthBanner { font-size:var(--fs-xs); }
-  #overview:empty, #autotradeBanner:empty, #healthBanner:empty { display:none; }
+  #overview:empty, #hdrExpect:empty, #autotradeBanner:empty, #healthBanner:empty { display:none; }
+  #hdrExpect { font-size:var(--fs-xs); margin-top:4px; }
+  .hdrHistory > summary { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:1px 8px; align-items:center; padding:4px 0; }
+  .hdrHistory > summary::after { content:"›"; color:var(--tx-2); font-size:16px; grid-column:2; grid-row:1 / span 2; }
+  .hdrHistory[open] > summary::after { content:"⌄"; }
+  .hdrHistoryHead { grid-column:1; line-height:1.35; font-weight:600; color:var(--tx-2); }
+  .hdrHistoryMeta { grid-column:1; line-height:1.35; color:var(--tx-3); }
+  .hdrHistoryBody { border:1px solid var(--line); background:var(--inset); border-radius:var(--r-sm); padding:7px 9px; line-height:1.5; margin:3px 0; }
   #healthBanner .alert { margin-top:6px; padding:8px 10px; border-radius:var(--r-sm); background:var(--neg-bg); color:var(--neg); font-size:var(--fs-sm); }
   #healthDetails { margin-top:6px; font-size:var(--fs-xs); color:var(--tx-2); background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
   header details > summary { list-style:none; }
@@ -50937,6 +50944,8 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   #globalErrorsBox > summary, #riskAutotuneBox > summary { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:600; background:var(--ctl); border:1px solid var(--line-2); color:var(--tx-2); }
   #globalErrorsBox > summary.loss { background:var(--neg-bg); color:var(--neg); border-color:var(--neg-line); }
   #globalErrorsBox > summary.warnTxt { background:var(--warn-bg); color:var(--warn); border-color:var(--warn-line); }
+  #globalErrorsBox { max-width:100%; }
+  #globalErrorsBox > summary { height:auto; min-height:22px; flex-wrap:wrap; row-gap:2px; max-width:100%; }
   #globalErrorsBox[open], #riskAutotuneBox[open] { flex-basis:100%; }
   .warnTxt { color:var(--m-warn); }   /* v0.99.782 — a warning, not an error */
   #globalErrorsList, #riskAutotuneLog { background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
@@ -50997,63 +51006,37 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   .status-open { color:var(--warn); font-weight:600; }
   .status-timeout { color:var(--tx-3); }
 
-  /* ---------- motion: Neuro / Zones (plays once per new card, never on a refresh) ---------- */
-  @keyframes fxRise { from { opacity:0; transform:translateY(10px) scale(.985); } to { opacity:1; transform:none; } }
-  @keyframes fxRowIn { from { opacity:0; transform:translateX(-8px); } to { opacity:1; transform:none; } }
-  @keyframes fxDraw { from { stroke-dashoffset:1; } to { stroke-dashoffset:0; } }
-  @keyframes fxFade { from { opacity:0; } to { opacity:1; } }
-  @keyframes fxPulse { 0% { box-shadow:0 0 0 0 var(--pos-line); } 70% { box-shadow:0 0 0 10px transparent; } 100% { box-shadow:0 0 0 0 transparent; } }
-  .fx-card { transition:transform .18s ease, box-shadow .18s ease, border-color .18s ease; }
-  .fx-card:hover, .zcard:hover { transform:translateY(-1px); box-shadow:0 6px 18px var(--soft-shadow); }
-  .zcard { transition:transform .18s ease, box-shadow .18s ease; }
-  .fx-card.fx-new { animation:fxRise .45s cubic-bezier(.2,.8,.2,1) both; }
-  .fx-card.fx-new .fx-row { animation:fxRowIn .35s ease both; animation-delay:calc(var(--i, 0) * 28ms + .25s); }
-  .fx-row { transition:background .15s ease; }
-  .fx-row:hover { background:var(--hover); }
+  /* Signal cards and numbers are data, not loading indicators. Keep the
+     exchange/virtual status colours and graphs static; no staggered reveal,
+     pulse, blink or card movement. Only intentional controls have feedback. */
   .fx-row td:first-child { box-shadow:inset 3px 0 0 transparent; }
   .fx-row.fx-w td:first-child { box-shadow:inset 3px 0 0 var(--pos); }
   .fx-row.fx-l td:first-child { box-shadow:inset 3px 0 0 var(--neg); }
-  .fx-card.fx-new .bal { animation:fxFade .6s ease both; animation-delay:.3s; }
-  .fx-live { animation:fxPulse 2s ease-out infinite; }
   .fx-spark { display:block; width:100%; height:78px; margin:6px 0 4px; overflow:visible; }
   .fx-spark .ln { fill:none; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
-  .fx-card.fx-new .fx-spark .ln { stroke-dasharray:1; stroke-dashoffset:0; animation:fxDraw 1.1s ease-out both; animation-delay:.3s; }
-  .fx-card.fx-new .fx-spark .ar { animation:fxFade 1.1s ease both; animation-delay:.5s; }
-  .fx-spark .dt { cursor:pointer; transition:r .12s ease; }
-  .fx-spark .dt:hover { r:5; }
+  .fx-spark .dt { cursor:pointer; }
   .fx-bar { height:6px; border-radius:3px; background:var(--line); overflow:hidden; display:flex; margin-top:4px; }
-  .fx-bar > i { display:block; height:100%; transition:width .6s cubic-bezier(.2,.8,.2,1); }
-  /* Zones (v0.99.536) */
-  .fx-zpanel.fx-new > .zcard, .fx-zpanel.fx-new > .fx-zpost, .fx-zpanel.fx-new > .zsec, .fx-zpanel.fx-new > details { animation:fxRise .45s cubic-bezier(.2,.8,.2,1) both; }
-  .fx-zpanel.fx-new > :nth-child(2) { animation-delay:.05s; } .fx-zpanel.fx-new > :nth-child(3) { animation-delay:.1s; }
-  .fx-zpanel.fx-new > :nth-child(4) { animation-delay:.15s; } .fx-zpanel.fx-new > :nth-child(5) { animation-delay:.2s; }
-  .fx-zpanel.fx-new > :nth-child(n+6) { animation-delay:.25s; }
-  .fx-zpost { transition:transform .18s ease, box-shadow .18s ease; }
-  .fx-zpost:hover { transform:translateY(-1px); box-shadow:0 6px 18px var(--soft-shadow); }
-  .fx-zpost.fx-new { animation:fxRise .5s cubic-bezier(.2,.8,.2,1) both; }
-  .fx-zpost.fx-intrade { animation:fxPulse 2.4s ease-out infinite; border-color:var(--pos) !important; }
-  .ztile { transition:transform .18s ease, background .18s ease; }
-  .ztile:hover { transform:translateY(-1px); background:var(--ctl); }
-  .fx-new .zbanner { animation:fxFade .7s ease both; animation-delay:.25s; }
-  .ztbl tbody tr { transition:background .15s ease; }
-  .ztbl tbody tr:hover td { background:var(--hover); }
-  .fx-zrow { transition:transform .15s ease, background .15s ease; }
-  .fx-zrow:hover { transform:translateX(2px); background:var(--ctl) !important; }
-  .fx-new .fx-zrow { animation:fxRowIn .35s ease both; animation-delay:calc(var(--i, 0) * 30ms + .2s); }
-  .fx-new .fx-spark .ln { stroke-dasharray:1; stroke-dashoffset:0; animation:fxDraw 1.1s ease-out both; animation-delay:.3s; }
-  .fx-new .fx-spark .ar { animation:fxFade 1.1s ease both; animation-delay:.5s; }
-  @keyframes fxGrow { from { transform:scaleX(0); } to { transform:scaleX(1); } }
-  @keyframes fxBlink { 0%, 100% { opacity:1; } 50% { opacity:.35; } }
+  .fx-bar > i { display:block; height:100%; }
+  .fx-zpost.fx-intrade { border-color:var(--pos) !important; }
   .fx-ladder { display:flex; gap:3px; height:7px; margin:5px 0 2px; max-width:260px; }
   .fx-ladder > i { flex:1; border-radius:3px; background:var(--line-2); transform-origin:left; }
   .fx-ladder > i.on { background:var(--pos); }
   .fx-ladder.short > i.on { background:var(--neg); }
-  .fx-new .fx-ladder > i.on, .fx-zpost.fx-new .fx-ladder > i.on { animation:fxGrow .5s ease both; animation-delay:calc(var(--i, 0) * 90ms + .3s); }
   .fx-dot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:5px; vertical-align:middle; background:var(--tx-3); }
-  .fx-dot.watch { background:var(--warn); animation:fxBlink 1.6s ease-in-out infinite; }
-  .fx-dot.trade { background:var(--pos); animation:fxBlink 1s ease-in-out infinite; }
+  .fx-dot.watch { background:var(--warn); }
+  .fx-dot.trade { background:var(--pos); }
+  @media (hover: hover) and (pointer: fine) {
+    .fx-row:hover, .ztbl tbody tr:hover td { background:var(--hover); }
+    .fx-zrow:hover { background:var(--ctl) !important; }
+    .fx-spark .dt:hover { r:5; }
+  }
+  button:focus-visible, summary:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
   @media (prefers-reduced-motion: reduce) {
-    .fx-card, .fx-card *, .zcard, .fx-live, .fx-new, .fx-new *, .fx-zpost, .fx-zpost *, .fx-zrow, .ztile, .fx-dot { animation:none !important; transition:none !important; }
+    /* Leave visibility and the loading/progress text intact. The screensaver
+       still moves to protect the display; only its cosmetic colour fade stops. */
+    .zspin { animation:none !important; }
+    .switchSlider, .switchSlider:before, .settingsGroupTitle:after, .panel details > summary:before,
+    .panel [style*="transition:width"], #screensaverClock { transition:none !important; }
   }
 
   /* ---------- modals ---------- */
@@ -51219,6 +51202,8 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     box-shadow:var(--glass-hi), var(--glass-sh2);
   }
   body.glass [style*="background:var(--inset)"] { box-shadow:inset 0 1px 0 rgba(255,255,255,.08); }
+  /* The broad glass styling above should not override the existing open-trade marker. */
+  body.glass .fx-zpost.fx-intrade { border-color:var(--pos) !important; }
   body.glass #hdrBtns button, body.glass .pill:not(.pos):not(.neg):not(.warn), body.glass #globalErrorsBox > summary:not(.loss):not(.warnTxt), body.glass #riskAutotuneBox > summary,
   body.glass #closeBtn, body.glass #msnrCloseBtn, body.glass #ft5CloseBtn, body.glass #vgiCloseBtn, body.glass #settingsCloseBtn {
     background-image:linear-gradient(180deg, var(--gl-btn-a), var(--gl-btn-b));
@@ -51256,6 +51241,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     .msnr-bt-table th:nth-child(2), .msnr-bt-table td:nth-child(2) { position:sticky; left:96px; z-index:2; background:var(--sticky-cell); }
     .msnr-bt-table tr:active td:nth-child(2) { background:var(--sticky-active); }
   }
+  @media (max-width: 340px) {
+    /* Keep the deployed version readable beside the three header controls. */
+    header h1 { display:flex; flex-direction:column; align-items:flex-start; line-height:1.2; }
+    header h1 .ver { margin-left:0; }
+  }
 </style>
 </head>
 <body>
@@ -51283,7 +51273,12 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   </div>
   <div id="status"></div>
   <div id="overview" class="dim" style="margin-top:4px;"></div>
-  <div id="hdrExpect" class="dim" style="margin-top:2px;font-size:var(--fs-xs);"></div>
+  <div id="hdrExpect" class="dim" hidden>
+    <details class="hdrHistory">
+      <summary><span class="hdrHistoryHead"></span><span class="hdrHistoryMeta">Бэктест, не прогноз · новые модули не учтены</span></summary>
+      <div class="hdrHistoryBody"></div>
+    </details>
+  </div>
   <div id="hdrChips">
     <span id="autotradeBanner"></span>
     <span id="healthPill"></span>
@@ -54845,7 +54840,12 @@ if ('serviceWorker' in navigator) { try { navigator.serviceWorker.register('/sw.
     const r = await (await fetch('/api/boot', {cache: 'no-store'})).json(), e = r.expect;
     if (!e) return;
     const k = v => v >= 1000 ? '$' + (v / 1000).toFixed(v >= 10000 ? 0 : 1).replace('.', ',') + 'k' : '$' + v;
-    document.getElementById('hdrExpect').innerHTML = `📈 ${e.kind === 'dlm' ? '⚡' : '⚡ + P/R + SMC + EMA' + (e.kind.includes('cfl') ? ' + Классика' : '') + (e.kind.includes('htf') ? ' + HTF' : '')} за год со $100 по истории: плохой год ~${k(e.p10)} · обычный ~${k(e.p50)} · хороший ~${k(e.p90)} · просадки ~${e.dd}%${e.last12 ? ` · последние 12 мес ~${k(e.last12)}` : ''} · вживую ждите меньше`;
+    const modules = e.kind === 'dlm' ? '⚡' : '⚡ + P/R + SMC + EMA' + (e.kind.includes('cfl') ? ' + Классика' : '') + (e.kind.includes('htf') ? ' + HTF' : '');
+    const box=document.getElementById('hdrExpect');
+    // Update only text fields, keeping the details node and its open state.
+    box.querySelector('.hdrHistoryHead').textContent=(e.kind === 'dlm' ? 'История лимиток' : 'История связки') + ` · просадка ~${e.dd}%`;
+    box.querySelector('.hdrHistoryBody').textContent=`${modules} за год со $100 по истории: слабый год ~${k(e.p10)} · медианный ~${k(e.p50)} · сильный ~${k(e.p90)} · просадки ~${e.dd}%${e.last12 ? ` · последние 12 мес ~${k(e.last12)}` : ''}. Реальный результат не гарантирован.`;
+    box.hidden=false;
   } catch (err) {}
 })();
 
@@ -57379,8 +57379,10 @@ async function _refreshGlobalErrors(_ctx) {
     const sum = document.getElementById('globalErrorsSum');
     if (sum) {
       sum.className = nE ? 'loss' : (nW ? 'warnTxt' : 'dim');
-      sum.innerHTML = nE ? `⚠ Ошибки <span id="globalErrorsCount">${nE}</span>` + (nW + nI ? ` <span class="dim" style="font-size:var(--fs-xs);">+ ${nW + nI} не ошибки</span>` : '')
-                         : (nW ? `⚠ Предупреждения <span id="globalErrorsCount">${nW}</span>` + (nI ? ` <span class="dim" style="font-size:var(--fs-xs);">+ ${nI} событ.</span>` : '')
+      sum.innerHTML = nE ? `⚠ Ошибки <span id="globalErrorsCount">${nE}</span>`
+                             + (nW ? `<span class="dim" style="font-size:var(--fs-xs);">· предупреждения ${nW}</span>` : '')
+                             + (nI ? `<span class="dim" style="font-size:var(--fs-xs);">· события ${nI}</span>` : '')
+                         : (nW ? `⚠ Предупреждения <span id="globalErrorsCount">${nW}</span>` + (nI ? ` <span class="dim" style="font-size:var(--fs-xs);">· ${nI} событ.</span>` : '')
                                : `ℹ События <span id="globalErrorsCount">${nI}</span>`);
     }
     document.getElementById('globalErrorsBox').style.display = errs.length ? '' : 'none';   // v0.99.387 — chip only when there are errors
@@ -58690,30 +58692,11 @@ function compoundCellTxt(t) {
   }
   return `<span class="bal" title="баланс после этой сделки (старт $15, размер как у автоторговли, с комиссиями)">${fmtUsdCompact(t.compound_balance_after)}</span>`;   // v0.99.368 — own colour
 }
-// Motion helpers (Neuro / Zones): a card animates only the first time it appears in
-// this page session, so the periodic re-render doesn't replay it.
-const _fxSeen = new Set();
-function fxNew(key) {
-  if (_fxSeen.has(key)) return '';
-  _fxSeen.add(key);
-  return 'fx-new';
-}
-function fxCountUp(root) {
-  if (!root || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  root.querySelectorAll('.fx-new [data-count]').forEach(el => {
-    const to = parseFloat(el.dataset.count);
-    if (!isFinite(to)) return;
-    const dec = el.dataset.dec != null ? +el.dataset.dec : (String(el.dataset.count).split('.')[1] || '').length, suf = el.dataset.suf || '', signed = el.dataset.sign === '1';
-    const fmt = v => (signed && v > 0 ? '+' : '') + v.toFixed(dec) + suf;
-    const t0 = performance.now(), dur = 800;
-    const step = now => {
-      const k = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - k, 3);
-      el.textContent = fmt(to * e);
-      if (k < 1) requestAnimationFrame(step); else el.textContent = fmt(to);
-    };
-    requestAnimationFrame(step);
-  });
-}
+// Compatibility hooks for the existing renderers. The supplied HTML already
+// contains the final numbers; replacing them with intermediate values on each
+// animation frame is misleading and keeps detached nodes alive after refresh.
+function fxNew(_key) { return ''; }
+function fxCountUp(_root) {}
 // A line over time (equity / cumulative R): vals[0] is the start, dots[i] (title, colour)
 // belongs to vals[i + 1]; fmt formats the caption values
 function fxCurveSvg(vals, dots, fmt, label) {
