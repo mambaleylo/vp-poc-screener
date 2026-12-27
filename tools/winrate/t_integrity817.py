@@ -121,7 +121,7 @@ with patch('socket.socket',side_effect=AssertionError('network forbidden')):
             cfl_model=lambda:{"coins":["A","B"],"thr_coins":["A","B"],"rule":{}},
             cfl_threshold=lambda *a,**k:.5,CFL_W1=20,CFL_WD=20,CFL_W4=20,CFL_FAMS=["f"],
             heartbeat=noop,log_error=noop,_bn_gate_sym=lambda s:(s,1),cfl_save=lambda:True)
-    load(cg,"_cfl_closed_ok","_scan_merge","_scan_due","cfl_scan","cfl_open","cfl_settle","_cfl_finish","_cs_walk")
+    load(cg,"_cfl_closed_ok","_scan_merge","_scan_due","cfl_scan","cfl_open","cfl_settle","_cfl_finish","_cs_walk","_level_bn_bars","_level_bn_signal","_level_bn_settle","_confirmed_model_exit","_model_entry_facts","_model_real_data_warning","_bno_match_trade","_strategy_close_confirmed","_strategy_entry_ready")
     ok=cg["_cfl_closed_ok"]
     ck(ok(kl(86400),86400,mid),"midday daily bar valid without forming daily")
     k=kl(14400,forming=True);k=[col[:-2]+col[-1:] for col in k]
@@ -171,15 +171,19 @@ with patch('socket.socket',side_effect=AssertionError('network forbidden')):
     def close(*a,**k):
         closes.append(a)
         return {"ok":accepted[0]}
-    t=dict(symbol="A",bsym="A",scl=1,status="OPEN",real=True,ex="binance",side=1,direction="LONG",
+    t=dict(id="T",symbol="A",bsym="A",scl=1,status="OPEN",real=True,ex="binance",side=1,direction="LONG",
            t_in=mid,entry=100.,sl=95.,tp=115.,hold=3,fam="f")
     cg.update(_CFL={"trades":[t],"model":{"rule":{}}},bno_has_trade=lambda *a:False,bno_trade_pending=lambda *a:False,
-              cfl_save=lambda:True,close_position_for_mode=close,notify_trade_result=bomb,SMC_FEE=.001,SMC_FUND=.0003,
+              cfl_save=lambda:True,close_position_for_mode=close,notify_trade_result=noop,SMC_FEE=.001,SMC_FUND=.0003,
+              trade_exchange=lambda *a:"binance",math=__import__("math"),_bno_lock=nullcontext(),
+              _BNO={"loaded":True,"pos":{"A":dict(mode="cfl",trade_id="T",side=1,scl=1,bsym="A",entry=100.,entry_id="1",entry_t=mid+60,entry_time_verified=True,entry_t_source="updateTime",entry_px_verified=True,sl_px=95.,tp_px=115.)}},
+              bnf_order=lambda bsym,oid:{"orderId":oid,"symbol":bsym,"side":"BUY","executedQty":"1","avgPrice":"100","updateTime":(mid+60)*1000},
+              _cfl_get=lambda *_:[[mid*1000,100.,101.,99.,100.],[int(mid+2*S)*1000,100.,101.,90.,91.]],
               cfl_klines=lambda *a:[[mid,mid+2*S],[100.,100.],[101.,101.],[99.,90.],[100.,91.],[1.,1.]])
     cg["cfl_settle"](mid+2*S+60)
     ck(not closes and t["status"]=="OPEN","gap cannot invent early real close")
     cg["cfl_settle"](mid+3*S+60)
-    ck(len(closes)==1 and t["status"]=="OPEN" and t["close_pending"]["result"]=="NO_DATA","time exit waits for exchange confirmation")
+    ck(len(closes)==1 and t["status"]=="OPEN" and t["close_pending"]=="TIME_EXIT","time exit waits for exchange confirmation")
     accepted[0]=True;cg["cfl_settle"](mid+3*S+61)
-    ck(len(closes)==2 and t["status"]=="CLOSED" and t["r"] is None and t["result"]=="NO_DATA","confirmed time exit no fake R")
+    ck(len(closes)==2 and t["status"]=="CLOSED" and t["r"] is None and t["result"]=="TIME_EXIT","confirmed time exit no fake R")
 print("PASS",checks,"cache/state/Classic integrity checks")

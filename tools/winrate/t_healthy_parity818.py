@@ -2,7 +2,7 @@
 Usage: python t_healthy_parity818.py NEW.py BASE811.py
 No bot import, network, credentials, disk state, or exchange calls.
 """
-import ast,sys,math
+import ast,sys,math,copy
 from pathlib import Path
 from types import SimpleNamespace as NS
 from contextlib import nullcontext
@@ -31,7 +31,46 @@ _strategy_entry_ready _strategy_close_confirmed _strategy_trade_candles _cs_walk
 nx_series nx_pass nx_score cas_event prx_series prx_event smc_candidates smc_score htf_scores htf_pick
 rbx_state rbs_ind rbs_score rbs_events_at rbs_features cfl_score cfl_threshold cfl_features cfl_tf_events_at
 zm_score zones_auto_on zm_snap_feats zm_cand_feats _zm_bn_qty""".split()
-for k in core:ck(eq(new[0][k],old[0][k]),"changed critical function: "+k)
+# v820: only explicit real-level-mode guards are added to the two shared
+# executors. Remove precisely the documented new branches from a copy for
+# this old-behavior parity assertion; the independent real-exit suite tests
+# the new branches. Every pre-existing statement (including original fallback
+# behavior for other modes) must still match the pinned baseline.
+def level_executor_old_branch(node):
+    copied=copy.deepcopy(node)
+    guards=[
+        'trade is not None and mode in ("emw","smc","htf","cfl") and rec.get("partial") and not rec.get("part_complete") and not rec.get("close_cid") and not rec.get("close_requested")',
+        'levels and (rec.get("close_requested") or rec.get("close_cid") or rec.get("part_no_fill"))',
+        'levels',
+        'mode in ("emw","smc","htf","cfl")',
+        'levels and (p or foreign) and rec.pop("miss_t",None) is not None',
+    ]
+    keys={ast.dump(ast.parse(x,mode="eval").body,include_attributes=False) for x in guards}
+    removed=[]
+    class Strip(ast.NodeTransformer):
+        def visit_Assign(self,n):
+            if ast.dump(n,include_attributes=False)==ast.dump(ast.parse('levels = mode in ("emw","smc","htf","cfl")').body[0],include_attributes=False):
+                removed.append("mode gate");return None
+            return self.generic_visit(n)
+        def visit_IfExp(self,n):
+            expected=ast.parse('{"ok": False, "note":"no position", "absent":True} if levels else {"ok":False,"note":"no position"}',mode="eval").body
+            if ast.dump(n,include_attributes=False)==ast.dump(expected,include_attributes=False):
+                removed.append("scoped absence evidence");return n.orelse
+            return self.generic_visit(n)
+        def visit_If(self,n):
+            if ast.dump(n.test,include_attributes=False) in keys:
+                assert not n.orelse, "unexpected else on real-level branch"
+                removed.append(ast.unparse(n.test));return None
+            return self.generic_visit(n)
+    copied=Strip().visit(copied)
+    expected=1 if node.name=="_bno_safe_close" else 6
+    ck(len(removed)==expected,"exact scoped executor additions "+node.name)
+    return copied
+for k in core:
+    n=new[0][k]
+    if k in ("_bno_safe_close","_bno_safe_part"):
+        n=level_executor_old_branch(n)
+    ck(eq(n,old[0][k]),"changed critical function: "+k)
 for k in old[1].keys()&new[1].keys():
     if k not in ("APP_VERSION","INDEX_HTML"):
         ck(eq(new[1][k],old[1][k]),"changed configuration/constant: "+k)

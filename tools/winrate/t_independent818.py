@@ -83,7 +83,7 @@ def cfl_fixture(t, k, *, owner=False, pending=False, close_ok=True):
         return k
     g={"_CFL":{"model":{"rule":{}},"trades":[t]},"_cfl_lock":threading.RLock(),
        "cfl_klines":get,"time":types.SimpleNamespace(time=lambda:BASE+2*H),"SMC_FEE":.001,"SMC_FUND":.0003,
-       "bno_trade_pending":lambda *a:pending,"bno_has_trade":lambda *a:owner,
+       "bno_trade_pending":lambda *a:pending,"bno_has_trade":lambda *a:owner,"trade_exchange":lambda m,t:t.get("ex") or "gate",
        "close_position_for_mode":lambda *a,**k:closes.append(a) or {"ok":close_ok},
        "cfl_save":lambda:saves.append(copy.deepcopy(t)) or True,
        "notify_trade_result":lambda *a,**k:notifications.append(a),"log_error":errors.append,
@@ -117,14 +117,22 @@ for pending in (True, False):
     g,c,n,s,e=cfl_fixture(t,None,pending=pending)
     g["cfl_settle"](BASE+3*H+1)
     ck("Classic unresolved entry preserved "+str(pending),t["status"]=="OPEN" and t["entry_pending"] and not c and not n)
-for owner,real in ((False,True),(True,False)):
-    t=trade("cfl",real=real)
-    g,c,n,s,e=cfl_fixture(t,None,owner=owner,close_ok=False)
-    g["cfl_settle"](BASE+3*H+1)
-    ck("Classic owned missing data waits for confirmed exit",t["status"]=="OPEN" and t["close_pending"]["result"]=="NO_DATA" and len(c)==1)
-    g["close_position_for_mode"]=lambda *a,**k:c.append(a) or {"ok":True}
-    g["cfl_settle"](BASE+3*H+2)
-    ck("Classic owned confirmed exit remains unknown R",t["status"]=="CLOSED" and t["r"] is None and len(c)==2 and not n)
+# The legacy Gate path still waits for a confirmed exit. Binance now has a
+# separate factual-fill lifecycle; its corresponding deadline/failed-close
+# regressions are exercised by t_levels_exit820.py.
+t=trade("cfl",real=True);t["ex"]="gate"
+g,c,n,s,e=cfl_fixture(t,None,close_ok=False)
+g["cfl_settle"](BASE+3*H+1)
+ck("Classic owned missing data waits for confirmed exit",t["status"]=="OPEN" and t["close_pending"]["result"]=="NO_DATA" and len(c)==1)
+g["close_position_for_mode"]=lambda *a,**k:c.append(a) or {"ok":True}
+g["cfl_settle"](BASE+3*H+2)
+ck("Classic owned confirmed exit remains unknown R",t["status"]=="CLOSED" and t["r"] is None and len(c)==2 and not n)
+# A known-but-not-adopted Binance trade must no longer be converted into a paper close.
+t=trade("cfl");t["ex"]="binance"
+g,c,n,s,e=cfl_fixture(t,None,owner=True)
+g["cfl_settle"](BASE+3*H+1)
+ck("Classic confirmed owner waits for adoption",t["status"]=="OPEN" and not c and not n)
+ck("Classic unadopted owner not assigned fabricated R",t["r"] is None and not t.get("close_pending"))
 
 def rbs_fixture(t,k):
     saves=[];notes=[];errors=[]
@@ -168,7 +176,7 @@ g={"_RBS":{"trades":rows,"model":{}},"_CFL":{"trades":rows,"model":{}},"_rbs_loc
    "AUTOTRADE_ENABLED_CFL":False,"CFL_RISK_DEFAULT":.5,"BN_OTHERS_RISK":{"cfl":.5},"MODULE_RISK_PCT":{},"bn_routed":lambda *a:True,
    "time":types.SimpleNamespace(time=lambda:BASE+604800),"CFL_FAMS":[],"cfl_fam_ru":lambda fam:fam,
    "mod_why_virtual":lambda *a:"", "live_vs_bt":lambda mod,scores:list(scores)}
-load(["rbs_stats","cfl_stats"],g)
+load(["rbs_stats","cfl_stats","_model_closed_unverified"],g)
 for mode in ("rbs","cfl"):
     st=g[mode+"_stats"]()
     ck(mode+" unknown R excluded",st["n"]==1 and st["sum"]==2. and st["avg"]==2. and st["wr"]==100. and st["live_check"]==[2.0])

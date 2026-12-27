@@ -22,11 +22,11 @@ with sync_playwright() as pw:
   path=r.request.url.split('fixture.local',1)[-1].split('?',1)[0]
   assert r.request.method=='GET',f"unexpected write {path}"
   if path=='/':return r.fulfill(content_type='text/html; charset=utf-8',body=html)
-  if path=='/api/boot':v={'boot':'mock','version':'0.99.819'}
+  if path=='/api/boot':v={'boot':'mock','version':'0.99.820'}
   elif path=='/api/errors':v={'errors':[]}
   elif path=='/api/autotrade/status':v={'dry_run':False,'enabled':{'neuro':True},'entry_modes':{'neuro':True,'zones_own':True},'entry_ready':{'neuro':False,'zones_own':False},'entry_blocked':{'neuro':'состояние лимиток недоступно','zones_own':'нет ключей Gate'},'positions':[],'balances':{},'trades':[]}
   elif path=='/api/autotrade/log':v=[]
-  elif path=='/api/status':v={'version':'0.99.819','stats':{},'errors':[]}
+  elif path=='/api/status':v={'version':'0.99.820','stats':{},'errors':[]}
   elif path=='/api/rbx/status':v={**data,'scan':{'1d':scan,'12h':scan,'t':now},'charts':{'1d':{'cap':6},'12h':{'cap':6}},'watch':[]}
   elif path.startswith('/api/'):v=data
   else:return r.fulfill(status=404,body='not found')
@@ -50,7 +50,7 @@ with sync_playwright() as pw:
     ck('Попытка 2 из 5' in warning.inner_text(),'retry')
     if tab in ('rbs','cfl'):
      ck(page.locator('.zsub:visible').filter(has_text='Закрыто без данных: 2 · не входят в WR и итоговый R.').count()==1,(tab,theme,width,'unknown R'))
-    if tab=='cas':
+    if tab in ('cas','smc','htf','cfl'):
      ck(page.get_by_text('💰 Закрытые без подтверждённого R: 1',exact=True).filter(visible=True).count()==1,(tab,theme,width,'unverified R'))
     if tab=='neuro':
      if not warning.locator('details').evaluate('e=>e.open'):
@@ -62,6 +62,9 @@ with sync_playwright() as pw:
      ck('сделка на Gate по рынку' not in page.locator('.panel').inner_text(),'old venue')
      if width==390 and theme=='light' and os.environ.get('VP_SCAN_SCREENSHOT'):
       page.screenshot(path=os.environ['VP_SCAN_SCREENSHOT'])
+   page.locator('.tab[data-tab="emw"]').click()
+   page.get_by_text('💰 Закрытые без подтверждённого R: 1',exact=True).filter(visible=True).wait_for(state='visible',timeout=3500)
+   ck(page.get_by_text('💰 Закрытые без подтверждённого R: 1',exact=True).filter(visible=True).count()==1,('EMA',theme,width,'unverified R'))
    ck(not page.evaluate("!!_scanCoverageHtml({complete:true,coins:127,expected:127})"),'no false warning')
  page.locator('.tab[data-tab=autotrade]').click()
  page.get_by_text('Neuro: вкл (состояние лимиток недоступно)',exact=True).wait_for(state='visible')

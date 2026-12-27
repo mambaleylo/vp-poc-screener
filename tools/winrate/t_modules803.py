@@ -1,7 +1,7 @@
-import ast,pathlib,threading,time,json,unittest,sys,contextlib,math
+import ast,pathlib,threading,time,json,unittest,sys,contextlib,math,types
 p=pathlib.Path(sys.argv.pop(1) if len(sys.argv)>1 else str(pathlib.Path(__file__).resolve().parents[2]/'vp_poc_screener.py'))
 tree=ast.parse(p.read_text())
-names={'_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_cs_walk','emx_fire','emx_settle','smc_settle','htf_settle','cas_settle','_cas_close_confirmed','_cas_settle_binance','_confirmed_model_exit','_model_entry_facts','_model_real_data_warning','_bno_match_trade','smc_be_tick','emx_part_tick'}
+names={'_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_cs_walk','emx_fire','emx_settle','smc_settle','htf_settle','cas_settle','_cas_close_confirmed','_cas_settle_binance','_confirmed_model_exit','_model_entry_facts','_model_real_data_warning','_bno_match_trade','smc_be_tick','emx_part_tick','_level_bn_bars','_level_bn_signal','_level_bn_settle','_level_bn_part_ready','bno_has_trade'}
 ns=ast.Module(body=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],type_ignores=[])
 for n in ns.body:n.decorator_list=[]
 def fixture():
@@ -12,16 +12,20 @@ def fixture():
     exec(compile(ns,'<offline extracted>','exec'),g)
     g['_strategy_trade_candles']=lambda *a:[]
     g['_cas_trade_candles']=lambda *a:[]
+    g['_cfl_get']=lambda *a:[]
+    g['bnf_prices']=lambda:{'XUSDT':102.}
+    g['time']=types.SimpleNamespace(time=lambda:now)
+    g['bnf_order']=lambda bsym,oid:{'orderId':oid,'symbol':bsym,'side':'BUY','executedQty':'1','avgPrice':'100','updateTime':(now-23*3600-3540)*1000}
     return g,now
 def tr(now,**kw):return dict(id='x',symbol='X_USDT',side=1,direction='LONG',status='OPEN',real=True,hour=now-24*3600,hold=1,until=now-23*3600,entry=100,px=100,sl=99,tp=102,risk=1,part_r=1,part_f=.3,rv=4,tf='h',n=1,fam=1,**kw)
 class Tests(unittest.TestCase):
     def test_all_time_exit_confirmed(self):
         for mod,st in [('emx','_EMX'),('smc','_SMC'),('htf','_HTF'),('cas','_CAS')]:
             g,now=fixture(); t=tr(now);g[st]['trades']=[t]
-            if mod=='cas':
-                g['_BNO']['pos'][t['symbol']]=dict(mode='cas',trade_id=t['id'],side=t['side'],scl=1,
-                    bsym='XUSDT',entry=100,entry_id='1',entry_t=t['hour']+60,entry_time_verified=True,
-                    entry_px_verified=True,sl_px=t['sl'],tp_px=t['tp'])
+            mode='emw' if mod=='emx' else mod
+            g['_BNO']['pos'][t['symbol']]=dict(mode=mode,trade_id=t['id'],side=t['side'],scl=1,
+                bsym='XUSDT',entry=100,entry_id='1',entry_t=t['hour']+60,entry_time_verified=True,entry_t_source="updateTime",
+                entry_px_verified=True,sl_px=t['sl'],tp_px=t['tp'])
             calls=[];g['close_position_for_mode']=lambda *a,**kw:(calls.append(kw['trade']) or {'ok':False})
             g[mod+'_settle'](now);self.assertEqual(t['status'],'OPEN',mod);self.assertIn('close_pending',t);self.assertEqual(calls,[t])
             g['close_position_for_mode']=lambda *a,**kw:{'ok':True};g[mod+'_settle'](now)
@@ -42,9 +46,11 @@ class Tests(unittest.TestCase):
         g['_EMX']['trades']=[];g['emx_save']=lambda:False;g['execute_autotrade']=lambda *a,**k:self.fail('order without save')
         g['emx_fire'](a,now,100);self.assertEqual(g['_EMX']['trades'],[])
     def test_partial_not_marked_on_failure(self):
-        g,now=fixture();t=tr(now);g['_EMX']['trades']=[t];g['_strategy_live_prices']=lambda *a:{'X_USDT':102};g['part_take_on_exchange']=lambda *a:{'ok':False}
+        g,now=fixture();t=tr(now);t.update(hold=48);g['_EMX']['trades']=[t];g['_strategy_live_prices']=lambda *a:{'X_USDT':102};g['part_take_on_exchange']=lambda *a:{'ok':False}
+        g['_BNO']['pos'][t['symbol']]=dict(mode='emw',trade_id=t['id'],side=1,scl=1,bsym='XUSDT',entry=100,entry_id='1',entry_t=t['hour']+60,entry_time_verified=True,entry_t_source="updateTime",entry_px_verified=True,sl_px=99,tp_px=102)
         g['emx_part_tick']();self.assertFalse(t.get('part_done'))
         g['part_take_on_exchange']=lambda *a:{'ok':True};g['emx_part_tick']();self.assertTrue(t['part_done'])
-        t=tr(now);g['_SMC']['trades']=[t];g['_strategy_trade_candles']=lambda *a:[dict(time=now-3600,high=102,low=100)]
+        t=tr(now);t.update(hold=48);g['_SMC']['trades']=[t];g['_BNO']['pos'][t['symbol']]['mode']='smc';g['_strategy_trade_candles']=lambda *a:[dict(time=now-3600,high=102,low=100)]
+        g['_cfl_get']=lambda *_:[[(t['hour']+3600)*1000,100,102,100,101]]
         g['part_take_on_exchange']=lambda *a:'no position';g['smc_be_tick']();self.assertFalse(t.get('be_done'));self.assertFalse(t.get('be_chk'))
 if __name__=='__main__':unittest.main()
