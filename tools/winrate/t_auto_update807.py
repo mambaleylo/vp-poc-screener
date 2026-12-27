@@ -62,7 +62,7 @@ def fixture(tmp, replies, bad=None):
          "_boot_read": lambda: dict(boot), "_boot_write": lambda d: boot.update(d),
          "tg_outbox_push": lambda msg: events.append(("tg", msg)),
          "zones_save": lambda: events.append(("save",)),
-         "self_restart": lambda *args: events.append(("restart", *args))}
+         "self_restart": lambda *args, **kw: events.append(("restart", *args))}
     exec(compile(mod, str(SRC), "exec"), g)
     return g, me, calls, events, q
 

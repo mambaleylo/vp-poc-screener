@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.814"
+APP_VERSION = "0.99.815"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -201,6 +201,13 @@ def state_write(path, data):
                     os.remove(x)
                 except OSError:
                     pass
+
+
+def _strategy_trade_tail(trades, limit):
+    """A bounded recent history must never discard a still-managed trade."""
+    return [t for t in trades[:-limit] if t.get("status") in ("OPEN", "PENDING")
+            or t.get("entry_pending") or t.get("close_pending") or t.get("_nx_close_pending")
+            or t.get("_prx_close_pending")] + trades[-limit:]
 
 
 def _state_note(text):
@@ -30174,7 +30181,7 @@ def save_everything_before_exit(wait_tg=10.0, quiet=EXCH_QUIET_SEC):
         log_error(f"stop: exchange quiesce: {e}")
         return False
     for fn in (save_state, save_neuro_state, save_nq_state, save_settings, zones_save, _zones_outbox_save,
-               dlm_save, bno_save, emx_save, prx_save, smc_save, htf_save, cfl_save):   # v0.99.791 — the bundle's modules too
+               dlm_save, bno_save, emx_save, prx_save, smc_save, htf_save, cfl_save, nx_save, cas_save, rbx_save, rbs_save):   # v0.99.791 — the bundle's modules too
         try:
             fn()
         except Exception as e:
@@ -33124,7 +33131,7 @@ def emx_save():
         return False
     try:
         with _emx_lock:
-            data = json.dumps({"trades": _EMX["trades"][-600:], "armed": _EMX["armed"], "armed_at": _EMX["armed_at"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_EMX["trades"], 600), "armed": _EMX["armed"], "armed_at": _EMX["armed_at"]})
         state_write(EMX_STATE_FILE, data)   # v0.99.791
         return True
     except Exception as e:
@@ -33513,7 +33520,8 @@ def emx_part_tick():
 
 def emx_loop():
     time.sleep(90)
-    emx_load()
+    if not _EMX.get("loaded"):
+        emx_load()
     try:   # v0.99.675 — the model at the start (the tab shows it at once; the first scan is only at the next hour)
         emx_model()
     except Exception as e:
@@ -34050,7 +34058,7 @@ def nx_save():
         return False
     try:
         with _nx_lock:
-            data = json.dumps({"trades": _NX["trades"][-800:], "scan": _NX["scan"], "last": _NX["last"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_NX["trades"], 800), "scan": _NX["scan"], "last": _NX["last"]})
         state_write(NX_STATE_FILE, data)
         return True
     except Exception as e:
@@ -34640,7 +34648,8 @@ def nx_watch_tick():
 
 def nx_loop():
     time.sleep(120)
-    nx_load()
+    if not _NX.get("loaded"):
+        nx_load()
     try:   # v0.99.675 — the model at the start (the tab shows it at once; the first scan is only at the next hour)
         nx_model()
     except Exception as e:
@@ -35917,7 +35926,7 @@ def prx_save():
         return False
     try:
         with _prx_lock:
-            data = json.dumps({"trades": _PRX["trades"][-800:], "scan": _PRX["scan"], "last": _PRX["last"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_PRX["trades"], 800), "scan": _PRX["scan"], "last": _PRX["last"]})
         state_write(PRX_STATE_FILE, data)   # v0.99.791
         return True
     except Exception as e:
@@ -35959,10 +35968,13 @@ def prx_scan_once(late=False):
     t_hour = int(now // 3600 * 3600)
     ref = {"btc": _zm_closed("BTC_USDT", "1h", 3600, 1000, now), "eth": _zm_closed("ETH_USDT", "1h", 3600, 1000, now)}
     universe=list(dict.fromkeys(_research_syms(RESEARCH_COINS_211,PRX_TOP+100,mode="prv")))
+    previous = _PRX.get("scan") or {}
+    work, partial = _scan_work(previous, t_hour, "hour", universe)
+    late = bool(late or partial)
     cands,coins,events,best,btc_skip,missed=[],0,0,[],0,[]
     ref_ok=all(_scan_bar_fresh(x,3600,now) for x in ref.values())
-    if not ref_ok:missed.extend(universe)
-    for sym in (universe if ref_ok else []):   # v0.99.673 — the 211 tested coins in Gate's top 300; v0.99.730 — on Binance all
+    if not ref_ok:missed.extend(work)
+    for sym in (work if ref_ok else []):   # v0.99.673 — the 211 tested coins in Gate's top 300; v0.99.730 — on Binance all
         heartbeat("prx_loop")
         try:
             evs = prx_coin_events(sym, now, ref, t_hour, tuple(m.get("tfs") or PRX_TFS))
@@ -35985,18 +35997,20 @@ def prx_scan_once(late=False):
             if isinstance(e,_ScanMissingData):continue
             log_error(f"p/r scan {sym}: {e}")
     best.sort(reverse=True)
-    live = _prx_live_prices() if cands else {}
+    live = _prx_live_prices() if cands and not late and time.time()-t_hour<20*60 else {}
     opened, cap = 0, int(m.get("side_cap") or 12)
     for c in sorted(cands, key=lambda c: -c["score"]):
         with _prx_lock:
             opn = [t for t in _PRX["trades"] if t["status"] in ("OPEN", "PENDING")]
         if any(t["symbol"] == c["symbol"] and t["side"] == c["side"] for t in opn) or sum(1 for t in opn if t["side"] == c["side"]) >= cap:
             continue
-        prx_open(m, c, t_hour, live.get(c["symbol"]), late)
-        opened += 1
+        old_signal = late or time.time()-t_hour>=20*60
+        if prx_open(m, c, t_hour, None if old_signal else live.get(c["symbol"]), old_signal):
+            opened += 1
     with _prx_lock:
-        _PRX["scan"] = {"t": int(now), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened":opened,"btc_skip":btc_skip,"complete":bool(universe) and not missed,"expected":len(universe),"missed":missed}
-        _PRX["last"] = [{"symbol": b[1], "side": b[2], "tf": b[3], "score": b[4], "pct": round(100 * b[0])} for b in best[:8]]
+        _PRX["scan"] = _scan_merge(previous, {"t": int(time.time()), "hour": t_hour, "coins": coins, "events": events, "signals": len(cands), "opened": opened, "btc_skip": btc_skip}, partial, missed, universe, ("coins", "events", "signals", "opened", "btc_skip"))
+        near = [{"symbol": b[1], "side": b[2], "tf": b[3], "score": b[4], "pct": round(100 * b[0])} for b in best[:8]]
+        _PRX["last"] = sorted((list(_PRX.get("last") or []) if partial else []) + near, key=lambda b: -b["pct"])[:8]
     prx_save()
 
 
@@ -36153,20 +36167,23 @@ def prx_open(m, c, t_hour, live_px=None, late=False):
         tr.update({"risk": hard, "soft": soft, "hs": px - s * hard})
     if lim and tr["scan_ex"]=="binance" and not live_px:
         tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Binance: нет цены сигнала"})
-    if late and tr.get("lv") and _prx_limit_touched_since(sym,s,tr["lv"],t_hour):
-        tr.update(rt=True,late=True)
+    if late:
+        # Retried / old signals are only reconstructed for statistics; no later real limit or market order.
+        tr.update(rt=True, late=True, autotrade={"status": "SKIPPED", "detail": "Запоздалый сигнал — только виртуальный учёт"})
     with _prx_lock:
         if any(t["id"]==tr["id"] for t in _PRX["trades"]):
-            return
+            return False
         _PRX["trades"].append(tr)
     if not prx_save():
-        return
-    if AUTOTRADE_ENABLED_PRV and live_px and not lim:
+        with _prx_lock:
+            tr.update(rt=True, autotrade={"status": "SKIPPED", "detail": "Не удалось сохранить сигнал; ордер не отправлен"})
+        return False
+    if AUTOTRADE_ENABLED_PRV and live_px and not lim and not late:
         if bn_routed("prv"):
             with _prx_lock:
                 tr.update(ex="binance",entry_pending=True)
             if not prx_save():
-                return
+                return True
         try:
             res=execute_autotrade("prv",sym,direction,live_px,tr.get("hs",sl),tp,
                                   extra={"p/r":f"v2 {hrs}ч {c['score']}","trade_id":tr["id"]},
@@ -36184,7 +36201,8 @@ def prx_open(m, c, t_hour, live_px=None, late=False):
                      else f"вход по рынку ~{px:.6g}")
         send_telegram(f"{'🟢' if s > 0 else '🔴'} {sym.replace('_USDT', '')} {direction} · 🔄 Peak Reversal ({hrs}ч)\n"
                       f"{entry_txt} · {stop_txt} · тейк {tp:.6g} ({pct(tp):+.1f}%) · держать до {hold * hrs} ч\n"
-                      f"оценка модели {c['score']} · " + ("💰 сделка на бирже" if tr["real"] else ("💰 на бирже — когда цена дойдёт до лимитки" if lim and AUTOTRADE_ENABLED_PRV else "без сделки (только сигнал)")), category="prv")
+                      f"оценка модели {c['score']} · " + ("💰 сделка на бирже" if tr["real"] else ("💰 на бирже — когда цена дойдёт до лимитки" if lim and AUTOTRADE_ENABLED_PRV and not tr.get("rt") and not late else "без сделки (только сигнал)")), category="prv")
+    return True
 
 
 def prx_settle(now=None):
@@ -36328,12 +36346,14 @@ def prx_watch_tick():
 
 def prx_loop():
     time.sleep(150)
-    prx_load()
+    if not _PRX.get("loaded"):
+        prx_load()
     try:   # v0.99.675 — the model at the start (the tab shows it at once; the first scan is only at the next hour)
         prx_model()
     except Exception as e:
         log_error(f"prx_loop model: {e}")
-    last_hour = (_PRX.get("scan") or {}).get("hour")
+    last_hour = None  # scan completion is not proof that a real position was settled
+    scan_try = 0
     while True:
         heartbeat("prx_loop")
         try:
@@ -36343,11 +36363,12 @@ def prx_loop():
                 opn=[t for t in _PRX["trades"] if t["status"] in ("OPEN","PENDING")]
             if (PRV_ENABLED or any(t.get("real") or t.get("entry_pending") or t.get("_prx_close_pending") for t in opn)) and h!=last_hour and now-h>=40:
                 prx_settle(now)
-                if PRV_ENABLED:
-                    prx_scan_once(late=now-h>=20*60)
                 last_hour=h
             elif any(t.get("_prx_close_pending") for t in opn):
                 prx_settle(now)
+            if PRV_ENABLED and now-h>=40 and now-scan_try>=120 and _scan_due(_PRX.get("scan"),h,"hour",now):
+                scan_try=now
+                prx_scan_once(late=now-h>=20*60 or (_PRX.get("scan") or {}).get("hour")==h)
             if PRV_ENABLED and AUTOTRADE_ENABLED_PRV:
                 prx_watch_tick()
         except Exception as e:
@@ -36517,7 +36538,7 @@ def cas_save():
         return False
     try:
         with _cas_lock:
-            data = json.dumps({"trades": _CAS["trades"][-800:], "scan": _CAS["scan"], "last": _CAS["last"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_CAS["trades"], 800), "scan": _CAS["scan"], "last": _CAS["last"]})
         state_write(CAS_STATE_FILE, data)
         return True
     except Exception as e:
@@ -36817,7 +36838,8 @@ def cas_part_tick():
 
 def cas_loop():
     time.sleep(170)
-    cas_load()
+    if not _CAS.get("loaded"):
+        cas_load()
     try:   # v0.99.675 — the model at the start (the tab shows it at once; the first scan is only at the next hour)
         cas_model()
     except Exception as e:
@@ -37273,7 +37295,7 @@ def smc_save():
         return False
     try:
         with _smc_lock:
-            data = json.dumps({"trades": _SMC["trades"][-600:], "armed": _SMC["armed"], "armed_at": _SMC["armed_at"], "scan": _SMC["scan"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_SMC["trades"], 600), "armed": _SMC["armed"], "armed_at": _SMC["armed_at"], "scan": _SMC["scan"]})
         state_write(SMC_STATE_FILE, data)   # v0.99.791
         return True
     except Exception as e:
@@ -37525,7 +37547,8 @@ def smc_be_tick():
 
 def smc_loop():
     time.sleep(100)
-    smc_load()
+    if not _SMC.get("loaded"):
+        smc_load()
     try:
         smc_model()
     except Exception as e:
@@ -37683,7 +37706,7 @@ def htf_save():
         return False
     try:
         with _htf_lock:
-            data = json.dumps({"trades": _HTF["trades"][-600:], "armed": _HTF["armed"], "armed_at": _HTF["armed_at"], "scan": _HTF["scan"]})
+            data = json.dumps({"trades": _strategy_trade_tail(_HTF["trades"], 600), "armed": _HTF["armed"], "armed_at": _HTF["armed_at"], "scan": _HTF["scan"]})
         state_write(HTF_STATE_FILE, data)   # v0.99.791
         return True
     except Exception as e:
@@ -37917,7 +37940,8 @@ def htf_settle(now=None):
 
 def htf_loop():
     time.sleep(110)
-    htf_load()
+    if not _HTF.get("loaded"):
+        htf_load()
     try:
         htf_model()
     except Exception as e:
@@ -38081,7 +38105,7 @@ def cfl_save():
         return False
     try:
         with _cfl_lock:
-            data = json.dumps({k: _CFL[k] for k in ("trades", "days", "cool", "first", "scan", "last_bar")} | {"trades": _CFL["trades"][-600:]},
+            data = json.dumps({k: _CFL[k] for k in ("trades", "days", "cool", "first", "scan", "last_bar")} | {"trades": _strategy_trade_tail(_CFL["trades"], 600)},
                               separators=(",", ":"))
         state_write(CFL_STATE_FILE, data)   # v0.99.791
         return True
@@ -38685,7 +38709,8 @@ def cfl_settle(now=None):
 
 def cfl_loop():
     time.sleep(140)
-    cfl_load()
+    if not _CFL.get("loaded"):
+        cfl_load()
     try:
         cfl_model()
     except Exception as e:
@@ -38807,29 +38832,21 @@ def rbs_model():
 
 
 def rbs_load():
-    try:
-        if os.path.exists(RBS_STATE_FILE):
-            with open(RBS_STATE_FILE) as f:
-                d = json.load(f)
-            with _rbs_lock:
-                for k in ("trades", "scan", "last_bar"):
-                    if d.get(k) is not None:
-                        _RBS[k] = d[k]
-    except Exception as e:
-        log_error(f"rbs state load: {e}")
-    _RBS["loaded"] = True
+    return _breakout_load(RBS_STATE_FILE, _RBS, _rbs_lock, ("trades", "scan", "last_bar"), "🚀 Пробой 4ч")
 
 
+@state_saver("RBS_STATE_FILE")
 def rbs_save():
+    if not _RBS.get("loaded"):
+        return False
     try:
         with _rbs_lock:
-            data = json.dumps({"trades": _RBS["trades"][-600:], "scan": _RBS["scan"], "last_bar": _RBS["last_bar"]}, separators=(",", ":"))
-        tmp = RBS_STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write(data)
-        os.replace(tmp, RBS_STATE_FILE)
+            data = json.dumps({"trades": _strategy_trade_tail(_RBS["trades"], 600), "scan": _RBS["scan"], "last_bar": _RBS["last_bar"]}, separators=(",", ":"))
+        state_write(RBS_STATE_FILE, data)
+        return True
     except Exception as e:
         log_error(f"rbs state save: {e}")
+        return False
 
 
 # ---- the research's indicators (rb_short.py / rbs_feat.py), pure Python ----
@@ -39068,7 +39085,8 @@ def rbs_settle(now=None):
 
 def rbs_loop():
     time.sleep(160)
-    rbs_load()
+    if not _RBS.get("loaded") and not _RBS.get("load_error"):
+        rbs_load()
     try:
         rbs_model()
     except Exception as e:
@@ -39078,7 +39096,7 @@ def rbs_loop():
     while True:
         heartbeat("rbs_loop")
         try:
-            if RBS_ENABLED:
+            if RBS_ENABLED and _RBS.get("loaded"):
                 now = time.time()
                 b = int(now // 14400 * 14400)
                 if b!=_RBS.get("last_bar") and now-b>=RBS_DELAY and now-scan_try>=120 and _scan_due(_RBS.get("scan"),b,"bar",now):
@@ -43869,7 +43887,8 @@ def dlm_catch_up(now=None):
 
 def dlm_loop():
     time.sleep(110)
-    dlm_load()
+    if not _DLM.get("loaded"):
+        dlm_load()
     try:
         dlm_model()
     except Exception as e:
@@ -45624,43 +45643,69 @@ def rbx_state(bars, cfg):
     return s, info
 
 
-def rbx_load():
-    try:
-        if os.path.exists(RBX_STATE_FILE):
-            with open(RBX_STATE_FILE) as f:
-                d = json.load(f)
-            with _rbx_lock:
-                _RBX["trades"] = d.get("trades") or []
-                _RBX["scan"] = d.get("scan")
-                _RBX["watch"] = d.get("watch") or []
-    except Exception as e:
-        log_error(f"rbx state load: {e}")
-    _RBX["loaded"] = True
-
-
-_rbx_save_lock = threading.Lock()
-
-
-def rbx_save():
-    """Atomically save attempts, live venue and pending exits. Report a durable result to order callers."""
-    try:
-        with _rbx_save_lock:
-            with _rbx_lock:
-                trades = _RBX["trades"]
-                keep = set(range(max(0, len(trades) - 600), len(trades)))
-                keep.update(i for i, t in enumerate(trades) if t.get("status") in ("OPEN", "PENDING") or t.get("close_pending"))
-                data = json.dumps({"trades": [trades[i] for i in sorted(keep)], "scan": _RBX["scan"], "watch": _RBX["watch"]})
-            tmp = RBX_STATE_FILE + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, RBX_STATE_FILE)
-            fd = os.open(os.path.dirname(os.path.abspath(RBX_STATE_FILE)), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+def _breakout_load(path, store, lock, keys, label):
+    """Load and validate before marking ready. Do not overwrite unreadable history."""
+    bad = []
+    for candidate in (path, path + ".bak"):
+        try:
+            with open(candidate) as f:
+                data = json.load(f)
+            if (not isinstance(data, dict) or not isinstance(data.get("trades"), list)
+                    or not all(isinstance(t, dict) and isinstance(t.get("status"), str) for t in data["trades"])
+                    or (data.get("scan") is not None and not isinstance(data["scan"], dict))
+                    or ("watch" in data and data["watch"] is not None and not isinstance(data["watch"], list))):
+                raise ValueError("invalid strategy state")
+        except FileNotFoundError:
+            continue
+        except Exception:
+            bad.append(candidate)
+            continue
+        if bad:  # preserve corrupt primary, never let it replace the good backup on next save
             try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+                for broken in bad:
+                    os.replace(broken, f"{broken}.bad-{time.time_ns()}")
+            except OSError:
+                break
+            _state_note(f"⚠️ {label}: состояние восстановлено из резервной копии; повреждённый файл сохранён.")
+        with lock:
+            for k in keys:
+                if data.get(k) is not None:
+                    store[k] = data[k]
+            store["loaded"] = True
+            store.pop("load_error", None)
+            store["err"] = None
+        return True
+    with lock:
+        if bad:
+            store["loaded"] = False
+            store["load_error"] = store["err"] = f"{label}: состояние и резервная копия недоступны. Новые сигналы остановлены до восстановления файла."
+        else:
+            store["loaded"] = True  # genuine first start
+            store.pop("load_error", None)
+    if bad:
+        _state_note("⚠️ " + store["load_error"])
+        return False
+    return True
+
+
+def rbx_load():
+    return _breakout_load(RBX_STATE_FILE, _RBX, _rbx_lock, ("trades", "scan", "watch"), "📈 Пробой")
+
+
+@state_saver("RBX_STATE_FILE")
+def rbx_save():
+    """Preserve active entries and exits, written durably before trading calls."""
+    if not _RBX.get("loaded"):
+        return False
+    try:
+        with _rbx_lock:
+            data = json.dumps({"trades": _strategy_trade_tail(_RBX["trades"], 600), "scan": _RBX["scan"], "watch": _RBX["watch"]})
+        state_write(RBX_STATE_FILE, data)
+        fd = os.open(os.path.dirname(os.path.abspath(RBX_STATE_FILE)), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         return True
     except Exception as e:
         log_error(f"rbx state save: {e}")
@@ -46159,7 +46204,8 @@ def rbx_watch_tick():
 
 def rbx_loop():
     time.sleep(200)
-    rbx_load()
+    if not _RBX.get("loaded") and not _RBX.get("load_error"):
+        rbx_load()
     scan_try={}
     settle_bar = None  # never infer settlement completion from scan timestamp on restart
     while True:
@@ -46168,7 +46214,7 @@ def rbx_loop():
             with _rbx_lock:
                 has_real = any((t.get("real") or t.get("entry_pending")) and t.get("status") in ("OPEN", "PENDING") for t in _RBX["trades"])
                 recheck = any(t.get("rbx_recheck") for t in _RBX["trades"] if t.get("status") in ("OPEN", "PENDING"))
-            if RBX_ENABLED or has_real:
+            if _RBX.get("loaded") and (RBX_ENABLED or has_real):
                 now = time.time()
                 b = int(now // 43200 * 43200)
                 if (b != settle_bar or recheck) and now - b >= 120:
@@ -46184,7 +46230,8 @@ def rbx_loop():
                     rbx_watch_tick()
                 if has_real:
                     rbx_half_tick()
-            rbx_retry_exits()   # turning entry off never disables supervision of an open trade
+            if _RBX.get("loaded"):
+                rbx_retry_exits()   # turning entry off never disables supervision of an open trade
         except Exception as e:
             log_error(f"rbx_loop: {e}")
             with _rbx_lock:
@@ -58436,7 +58483,7 @@ if __name__ == "__main__":
     _load_alert_cfg()
     # v0.99.791 — the bundle's records read at once (each module's loop read its own only 1–2.5 min after the start: until then
     # the tabs were empty, a module could not see another's armed limit / position, and a save in that window wrote emptiness)
-    for _ld in (bno_load, dlm_load, emx_load, prx_load, smc_load, htf_load, cfl_load):
+    for _ld in (bno_load, dlm_load, emx_load, prx_load, smc_load, htf_load, cfl_load, nx_load, cas_load, rbx_load, rbs_load):
         try:
             _ld()
         except Exception as e:

@@ -126,10 +126,10 @@ chk("(E) операция не закончилась за отведённое 
 V._XOP["stop"] = 0.0; time.sleep(1.3)
 saved = []
 for f in ("save_state", "save_neuro_state", "save_nq_state", "save_settings", "zones_save", "_zones_outbox_save", "dlm_save", "bno_save", "emx_save",
-          "prx_save", "smc_save", "htf_save", "cfl_save"):
+          "prx_save", "smc_save", "htf_save", "cfl_save", "nx_save", "cas_save", "rbx_save", "rbs_save"):
     setattr(V, f, (lambda n: (lambda: saved.append(n)))(f))
 V.save_everything_before_exit(wait_tg=0, quiet=0.1); V._XOP["stop"] = 0.0
-chk(f"(E) перед остановкой сохраняются и модули связки: {saved[6:]}", set(saved) >= {"dlm_save", "bno_save", "emx_save", "prx_save", "smc_save", "htf_save", "cfl_save"})
+chk(f"(E) перед остановкой сохраняются и модули связки: {saved[6:]}", set(saved) >= {"dlm_save", "bno_save", "emx_save", "prx_save", "smc_save", "htf_save", "cfl_save", "nx_save", "cas_save", "rbx_save", "rbs_save"})
 # (F) the boot guard
 B = tempfile.mkdtemp(prefix="vpboot_"); me = os.path.join(B, "vp_poc_screener.py"); V.BOOT_FILE = me + ".boot"
 open(me, "w").write('APP_VERSION = "9.9.2"\nboom\n'); open(me + ".bak", "w").write('APP_VERSION = "9.9.1"\n')

@@ -32,7 +32,7 @@ try:
  g=fixture(testdir("zones"));primary=Path(g["ZONES_FILE"]);bak=Path(str(primary)+".bak")
  z={"posts":[{"id":"p1"},{"id":"p2"}],"zones":[{"id":"z1","status":"live"}],"tg_offset":200}
  for path in primary,bak:path.write_text(json.dumps(z))
- for name in ("save_state","save_neuro_state","save_nq_state","save_settings","dlm_save","emx_save","prx_save","smc_save","htf_save","cfl_save"):
+ for name in ("save_state","save_neuro_state","save_nq_state","save_settings","dlm_save","emx_save","prx_save","smc_save","htf_save","cfl_save","nx_save","cas_save","rbx_save","rbs_save"):
   g[name]=lambda:None
  g["save_everything_before_exit"](wait_tg=0,quiet=0);g["zones_load"]()
  ck("preload flush "+("erases primary+backup" if base else "preserves primary+backup"),all((not json.loads(p.read_text())['zones']) if base else json.loads(p.read_text())==z for p in (primary,bak)))
@@ -117,7 +117,7 @@ try:
   g["_XOP"]["terminating"]=False;g["_exchange_resume"]()
   # Normal restart: first drain times out, second succeeds; mocked exec returns, so admission must be restored as well.
   sleeps=[];events=[];g.update(time=NS(time=time.time,sleep=sleeps.append),threading=NS(Thread=lambda target,**kw:NS(start=target)),
-    os=NS(listdir=lambda _:[],execv=lambda *args:events.append("exec")),save_everything_before_exit=lambda:events.append("flush"),
+    os=NS(listdir=lambda _:[],execv=lambda *args:events.append("exec"),environ={},urandom=lambda n:b"x"*n),_RESTART_EXEC_ENV="test_restart_token",_restart_write_note=lambda *args:True,save_everything_before_exit=lambda:events.append("flush"),
     _exchange_resume=lambda:events.append("resume"));q=[False,True]
   g["exchange_quiesce"]=lambda sec,hold=False:(events.append(("drain",hold)),q.pop(0))[1]
   g["self_restart"]("update",0);ck("restart retries drain, permits protection, flushes before exec",events==[("drain",True),"resume",("drain",True),"flush","exec","resume"] and sleeps==[0,60] and not g["_SELF_RESTART_LOCK"].locked() and not g["_SELF_RESTART_SCHEDULE"].locked())

@@ -9,7 +9,7 @@ from threading import Lock
 src = Path(sys.argv[1]).read_text(encoding='utf-8')
 tree = ast.parse(src)
 names = {'_cas_closed','_cas_trade_candles','_cas_close_confirmed','cas_coin_event',
-         'cas_scan_once','cas_open','cas_settle','cas_part_tick','_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok'}
+         'cas_scan_once','cas_open','cas_settle','cas_part_tick','_strategy_entry_ready','_strategy_close_confirmed','_strategy_trade_candles','_strategy_live_prices','_strategy_partial_ok','_scan_work','_scan_merge','_scan_bar_fresh'}
 nodes = [x for x in tree.body if isinstance(x, ast.FunctionDef) and x.name in names]
 assert len(nodes) == len(names)
 log, saved, calls = [], [], []

@@ -79,7 +79,7 @@ with patch("socket.socket",side_effect=AssertionError("Network forbidden")):
     assert _RBS["scan"]["coins"]==2 and _RBS["scan"]["complete"] and _RBS["last_bar"]==base
     print("Rocket retry + durable coverage passed")
     saw=[];rbx_scan_once=saw.append;rbx_settle=lambda n:True;rbx_load=rbx_retry_exits=noop
-    _RBX={"trades":[],"scan":{"1d":{"bar":base},"12h":{"bar":base-43200},"t":base+120}}
+    _RBX={"loaded":True,"trades":[],"scan":{"1d":{"bar":base},"12h":{"bar":base-43200},"t":base+120}}
     _rbx_lock=nullcontext();RBX_ENABLED=True;AUTOTRADE_ENABLED_RBX=False
     now=base+300;time.sleep=lambda s:(_ for _ in ()).throw(Stop()) if s==60 else None
     try:rbx_loop()
