@@ -37,7 +37,7 @@ with sync_playwright() as pw:
   elif path=='/api/simulator/status':v={'balance':100,'pnl_total':0,'pnl_pct':0,'start_balance':100,'margin_in_open':0,'fee_pct':.0005,'modes':{},'pending':0}
   elif path in ['/api/simulator/trades','/api/signals']:v=[]
   elif path=='/api/hdg/status':v={'cfg':{'on':False},'accounts':[],'open':[],'done':[],'log':[]}
-  elif path=='/api/status':v={'version':'0.99.811','stats':{},'errors':[]}
+  elif path=='/api/status':v={'version':'0.99.811','stats':{},'errors':[],'volume_profile_enabled':True}
   elif path.startswith('/api/'):v=data
   else:return r.fulfill(status=404,body='not found')
   return r.fulfill(content_type='application/json; charset=utf-8',body=json.dumps(v,ensure_ascii=False))

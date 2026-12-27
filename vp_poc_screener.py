@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.812"
+APP_VERSION = "0.99.813"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -9023,7 +9023,7 @@ def scan_loop():
             t0 = time.time()
             with state_lock:
                 STATE["last_scan_started"] = t0
-            universe = build_universe()
+            universe = build_universe() if VOLUME_PROFILE_ENABLED else []
             with state_lock:
                 STATE["universe_size"] = len(universe)
                 STATE["excluded_low_quality"] = 0
@@ -9143,7 +9143,7 @@ def hourly_stats_loop():
     sends a compact win-rate summary across all modes to Telegram."""
     while True:
         try:
-            if HOURLY_STATS_ENABLED:
+            if HOURLY_STATS_ENABLED and TELEGRAM_ALERTS_HOURLY and (VOLUME_PROFILE_ENABLED or SCALP_SIGNALS_ENABLED):
                 send_telegram(build_hourly_stats_report(), category="hourly")
         except Exception as e:
             log_error(f"hourly_stats_loop: {e}")
@@ -9159,11 +9159,21 @@ def scalp_loop():
             if not SCALP_ENABLED:
                 time.sleep(60)
                 continue
+            # The retired scalp scanner is normally off. Keep the shared Gate
+            # margin-tier cache, but don't fetch/score hundreds of candles for it.
+            if not SCALP_SIGNALS_ENABLED:
+                mmr_map, max_leverage_map, tiers_by_symbol = get_futures_risk_limit_tiers()
+                with state_lock:
+                    if tiers_by_symbol:
+                        STATE["scalp_mmr_map"] = mmr_map
+                        STATE["scalp_max_leverage_map"] = max_leverage_map
+                        STATE["scalp_risk_tiers"] = tiers_by_symbol
+                time.sleep(max(60, SCALP_REFRESH_SEC))
+                continue
             t0 = time.time()
             with state_lock:
                 STATE["scalp_last_build_started"] = t0
                 STATE["scalp_symbols_done"] = 0
-
             universe, scores = build_scalp_universe()
             mmr_map, max_leverage_map, tiers_by_symbol = get_futures_risk_limit_tiers()
             with state_lock:
@@ -9521,10 +9531,16 @@ def _scalp_loss_mae_avg_r():
     return sum(vals) / len(vals), len(vals)
 
 
+class _InactiveLegacyTuner(Exception):
+    """Skip a retired module without using its historical records."""
+
+
 def risk_autotune_pass():
     """One tuning pass across all four modules. Each module's checks are
     wrapped separately so one module's bad data doesn't block the rest."""
     try:
+        if not SCALP_SIGNALS_ENABLED:
+            raise _InactiveLegacyTuner()
         median_rr, rr_n = _scalp_closed_rr_stats()
         scalp_stats = compute_scalp_signal_stats()
         winrate = scalp_stats.get("win_rate")
@@ -9538,6 +9554,8 @@ def risk_autotune_pass():
         # No reverse flag exists for scalp (it picks direction from
         # recommend_scalp_config's own EV ranking, not a fixed indicator
         # to invert) — nothing to tune here.
+    except _InactiveLegacyTuner:
+        pass
     except Exception as e:
         log_error(f"risk_autotune scalp: {e}")
 
@@ -9557,6 +9575,8 @@ def risk_autotune_pass():
         # coordinating with the grid-search optimizer's own use of it
         # (FT5_RANK_PRIOR_TARGET's pseudo-loss level). Left alone rather
         # than risking a comparably subtle new inconsistency.
+        if not FT5_ENABLED:
+            raise _InactiveLegacyTuner()
         s = compute_ft5_signal_stats()
         winrate = s.get("winrate")
         closed_n = (s.get("wins", 0) or 0) + (s.get("losses", 0) or 0)
@@ -9565,6 +9585,8 @@ def risk_autotune_pass():
         if winrate is not None and closed_n and rr_ref:
             _risk_autotune_reverse("ft5", "ft5_invert_signals", FT5_INVERT_SIGNALS, winrate, rr_ref, closed_n, _set_ft5_invert,
                                     avg_loss_mae_r=loss_mae["avg"] if loss_mae else None)
+    except _InactiveLegacyTuner:
+        pass
     except Exception as e:
         log_error(f"risk_autotune ft5: {e}")
 
@@ -9616,7 +9638,7 @@ def risk_autotune_pass():
 def risk_autotune_loop():
     while True:
         try:
-            if RISK_AUTOTUNE_ENABLED:
+            if RISK_AUTOTUNE_ENABLED and (SCALP_SIGNALS_ENABLED or FT5_ENABLED):
                 risk_autotune_pass()
         except Exception as e:
             log_error(f"risk_autotune_loop: {e}")
@@ -47570,26 +47592,48 @@ def api_zones_recheck_results():
     return jsonify({"ok": True})
 
 
+_zones_settings_request_lock = threading.Lock()
+
+
+def zones_settings_snapshot():
+    with _zones_lock:
+        return {"ready": bool(_zones_ready), "fine_only": bool(ZONES.get("fine_only")),
+                "pb_tg": ZONES.get("pb_tg", True) is not False}
+
+
+@app.route("/api/zones/settings")
+def api_zones_settings():
+    with _zones_settings_request_lock:
+        data = zones_settings_snapshot()
+    return jsonify(data), 200 if data["ready"] else 503
+
+
+def _zones_setting_update(key):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get("on"), bool):
+        return jsonify({"ok": False, "error": "Нужно логическое значение on"}), 400
+    on = body["on"]
+    with _zones_settings_request_lock:
+        with _zones_lock:
+            if not _zones_ready:
+                return jsonify({"ok": False, "error": "Состояние зон не загружено"}), 503
+            ZONES[key] = on
+        persisted = zones_save()
+        if key == "fine_only":
+            zones_act("learn", running=True, stage="запуск пересчёта", done=None, total=None, error=None)
+            _zones_learn_event.set()
+        return jsonify({"ok": persisted, "applied": True, "persisted": persisted,
+                        "on": on, "settings": zones_settings_snapshot()}), 200 if persisted else 503
+
+
 @app.route("/api/zones/fine_only", methods=["POST"])
 def api_zones_fine_only():
-    """v0.99.501 — learn only on posts replayed on 15m / 1h candles (not the coarse 4h of old posts)"""
-    on = bool((request.get_json(silent=True) or {}).get("on"))
-    with _zones_lock:
-        ZONES["fine_only"] = on
-    zones_save()
-    zones_act("learn", running=True, stage="запуск пересчёта", done=None, total=None, error=None)
-    _zones_learn_event.set()
-    return jsonify({"ok": True, "on": on})
+    return _zones_setting_update("fine_only")
 
 
 @app.route("/api/zones/pb_tg", methods=["POST"])
 def api_zones_pb_tg():
-    """v0.99.523 — the pullback signals in Telegram on / off (the statistics go on either way)"""
-    on = bool((request.get_json(silent=True) or {}).get("on"))
-    with _zones_lock:
-        ZONES["pb_tg"] = on
-    zones_save()
-    return jsonify({"ok": True, "on": on})
+    return _zones_setting_update("pb_tg")
 
 
 @app.route("/api/zones/relearn", methods=["POST"])
@@ -48005,7 +48049,8 @@ def api_status():
             # parameter tuner from v0.93.0 (EMA_MIN_RR, SL-width multipliers,
             # reverse flags). Log entries are newest-first, capped at 200.
             "risk_autotune": {
-                "enabled": RISK_AUTOTUNE_ENABLED,
+                "enabled": RISK_AUTOTUNE_ENABLED and (SCALP_SIGNALS_ENABLED or FT5_ENABLED),
+                "applicable": bool(SCALP_SIGNALS_ENABLED or FT5_ENABLED),
                 "interval_hours": round(RISK_AUTOTUNE_INTERVAL_SEC / 3600, 2),
                 "log": list(STATE["risk_autotune_log"])[:30],
             },
@@ -49985,11 +50030,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     </div>
   </div>
   <div id="hdrActions" style="display:none;">
-    <div class="hdrRow" style="display:none;"><span class="hdrLbl">Neuro</span><button id="resetNeuroBtn" class="btnDanger">🗑 Очистить</button><button id="restartNeuroBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
-    <div class="hdrRow"><span class="hdrLbl">S/R Zones</span><button id="resetSnrBtn" class="btnDanger">🗑 Очистить</button><button id="restartSnrBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
-    <div class="hdrRow" style="display:none;"><span class="hdrLbl">Peak Rev.</span><button id="resetPrvBtn" class="btnDanger">🗑 Очистить</button><button id="restartPrvBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
+    <div class="hdrRow" data-legacy-action="1" style="display:none;"><span class="hdrLbl">Neuro</span><button id="resetNeuroBtn" class="btnDanger">🗑 Очистить</button><button id="restartNeuroBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
+    <div class="hdrRow" data-legacy-action="1" style="display:none;"><span class="hdrLbl">S/R Zones</span><button id="resetSnrBtn" class="btnDanger">🗑 Очистить</button><button id="restartSnrBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
+    <div class="hdrRow" data-legacy-action="1" style="display:none;"><span class="hdrLbl">Peak Rev.</span><button id="resetPrvBtn" class="btnDanger">🗑 Очистить</button><button id="restartPrvBacktestBtn" class="btnNeutral">↻ Бэктест</button></div>
     <div class="hdrRow"><span class="hdrLbl">Симулятор</span><button id="resetSimulatorBtn" class="btnDanger">🗑 Сбросить</button></div>
-    <div class="hdrRow"><span class="hdrLbl">Авто-тюнинг</span><button id="resetRiskAutotuneBtn" class="btnDanger">🗑 Сбросить</button></div>
+    <div class="hdrRow" data-legacy-action="1" style="display:none;"><span class="hdrLbl">Авто-тюнинг</span><button id="resetRiskAutotuneBtn" class="btnDanger">🗑 Сбросить</button></div>
     <div class="hdrRow"><span class="hdrLbl">Ошибки</span><button id="clearErrorsBtn" class="btnDanger">🗑 Очистить</button></div>
     <div class="hdrRow"><span class="hdrLbl">Бот</span><button onclick="selfUpdate()" class="btnNeutral">⬇️ Обновить и перезапустить</button></div>
     <div class="hdrRow"><span class="hdrLbl">Автозапуск</span><button onclick="autostartUi()" class="btnNeutral">🔁 Автозапуск</button></div>
@@ -50027,7 +50072,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   <div class="tab" data-tab="cas" style="color:var(--m-cas);">🌊 Каскад</div>
   <div class="tab" data-tab="rbs" style="color:var(--m-rbs);">🚀 Пробой 4ч</div>
   <div class="tab" data-tab="hdg" style="color:var(--m-hdg);">🪞 Хедж</div>
-  <div class="tab" data-tab="signals">Volume</div>
+  <div class="tab" data-tab="signals" style="display:none;">Volume</div>
   <div class="tab" data-tab="autotrade">Автоторговля</div>
   <div class="tab" data-tab="simulator">Симулятор</div>
   <div id="hintsToggleBtn" onclick="toggleHints()" style="margin-left:auto;padding:4px 10px;font-size:var(--fs-sm);color:var(--tx-3);cursor:pointer;user-select:none;align-self:center;" title="скрыть/показать подсказки">💡</div>
@@ -50166,7 +50211,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         </div>
         <label class="switch"><input type="checkbox" id="setPrvSingleBest"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
+      <div class="settingRow" style="display:none;">
         <div>
           <div class="name">Фильтр Neuro в бэктесте P/R</div>
           <div class="sub">для каждой монеты подбирается одно условие Neuro («убрать X» / «только X») — только по обучающей части; проверочная решает, принять ли его. Принятый фильтр применяется и к живым сигналам (отсеянный сигнал записывается с пометкой 🧪 и не торгуется). Действует со следующего бэктеста</div>
@@ -50221,14 +50266,18 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="label">Сколько дней ждать зону</div>
-          <div class="sub">если цена не дошла до зоны за столько дней после поста — в архив (пробитая зона закрывается сразу)</div>
+          <div class="sub">Срок от даты поста: неналившиеся лимитки снимаются, открытая сделка обрабатывается по правилу выхода по времени. Общий срок для зон, включая сильные; изменение может затронуть уже ожидающие и открытые сделки.</div>
         </div>
         <input type="number" id="setZonesMaxDays" min="1" max="90" step="1" style="width:70px;background:var(--inset);border:1px solid var(--line);color:var(--tx);padding:6px 8px;border-radius:var(--r-xs);font-size:var(--fs);">
       </div>
-      <div class="settingRow">
+            <div class="settingRow">
+        <div><div class="label">Обучать обычные зоны только по точным свечам</div><div class="sub">Вкл — из обучения исключаются старые посты на 4ч свечах (остаются 15м/1ч). Выкл — используются и крупные свечи. Изменение запускает пересчёт обычных зон, не модели сильных зон.</div></div>
+        <label class="switch"><input type="checkbox" id="setZonesFineOnly" disabled><span class="switchSlider"></span></label>
+      </div>
+<div class="settingRow">
         <div>
           <div class="label">Наш поиск зон</div>
-          <div class="sub">Ищет собственные уровни, ведёт виртуальную статистику. Реальные входы и сообщения настраиваются отдельно.</div>
+          <div class="sub">Включает поиск собственных уровней и отдельную модель поиска по результатам. Виртуальная статистика; реальные входы обычного поиска и уведомления настраиваются отдельно.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setZonesOwnScan"><span class="switchSlider"></span></label>
       </div>
@@ -50428,6 +50477,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setAutotradeSnr"><span class="switchSlider"></span></label>
       </div>
       <div class="settingsNote">🚀 Пробой 4ч — только виртуальный, разрешения реальных входов для него нет.</div>
+      <div class="settingRow"><div><div class="label">🪞 Хедж</div><div class="sub">Отдельный модуль: источник, получатель, включение хеджа и его уведомлений находятся в одной форме. Если не используете, оставьте выключенным.</div></div><button type="button" class="settingsLink" data-settings-go="hdg">Настройки хеджа</button></div>
     </div></details>
     <details class="settingsGroup" data-settings-section="trade" style="--mod-color:var(--pos);"><summary class="settingsGroupTitle">💱 Биржа, допуск и маржа</summary><div class="settingsGroupBody">
       <div class="settingRow">
@@ -50494,7 +50544,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="settingRow">
         <div>
           <div class="label">Автоматический выбор риска</div>
-          <div class="sub">Вкл — там, где предусмотрен авто-риск, используется рассчитанное значение вместо заданного вручную; выкл — индивидуальные поля выше. Это не гарантия меньших потерь.</div>
+          <div class="sub">Для обычных зон: если обучение рассчитало авто-риск, он заменяет заданный вручную. Сильные зоны и современные модели Binance используют свои настройки риска; этот переключатель не переобучает их. Выкл — заданный вручную риск. Это не гарантия меньших потерь.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setAutoRisk"><span class="switchSlider"></span></label>
       </div>
@@ -50602,7 +50652,11 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramZones"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
+            <div class="settingRow">
+        <div><div class="label">Сигналы откатов к зоне</div><div class="sub">Виртуальные сигналы, ордера не ставятся. Для новых сообщений нужны также уведомления обычных зон; итоги зависят от общего переключателя итогов. Статистика ведётся в любом случае.</div></div>
+        <label class="switch"><input type="checkbox" id="setZonesPbTg" disabled><span class="switchSlider"></span></label>
+      </div>
+<div class="settingRow">
         <div>
           <div class="label">Наш поиск зон</div>
           <div class="sub">пока поиск не доказал, что работает (меньше 30 его отработавших зон или средний результат не в плюсе), — в Telegram ничего не шлёт, всё видно во вкладке «Зоны». Потом — только сильные новые зоны (оценка от 0.7) и открытие/закрытие сделок по ним, без касаний и пробоев</div>
@@ -50659,7 +50713,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         <label class="switch"><input type="checkbox" id="setTelegramSnr"><span class="switchSlider"></span></label>
       </div>
     </div></details>
-    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🛠 Сеть и часовая статистика</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="notifications" style="--mod-color:var(--acc);"><summary class="settingsGroupTitle">🛠 Сеть</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="label">Нестабильность сети</div>
@@ -50667,14 +50721,14 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramNetwork"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
+      <div class="settingRow" style="display:none;">
         <div>
           <div class="label">Часовая сводка в Telegram</div>
           <div class="sub">Вкл — отправка сводки винрейта каждый час; требуется включённый сбор статистики ниже. Выкл — сводка не отправляется.</div>
         </div>
         <label class="switch"><input type="checkbox" id="setTelegramHourly"><span class="switchSlider"></span></label>
       </div>
-      <div class="settingRow">
+      <div class="settingRow" style="display:none;">
         <div>
           <div class="label">Собирать часовую статистику</div>
           <div class="sub">Вкл — расчёт винрейта по часам. Выкл — останавливает сбор и часовую сводку, даже при разрешённой отправке.</div>
@@ -50753,7 +50807,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
       <div class="sub hintx" style="padding:4px 2px;">Показывает дату обучения и следующий срок. P/R обучается ежемесячно; годовые модели — по расписанию проекта. Переобучение не является обычной перезагрузкой бота. Статус зависит от фактически опубликованной модели и отчёта.</div>
       <div id="modelAge" class="dim" style="font-size:var(--fs-sm);padding:4px 2px;">—</div>
     </div></details>
-    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);"><summary class="settingsGroupTitle">⚙️ Производительность</summary><div class="settingsGroupBody">
+    <details class="settingsGroup" data-settings-section="system" style="--mod-color:var(--tx-2);display:none;"><summary class="settingsGroupTitle">⚙️ Производительность</summary><div class="settingsGroupBody">
       <div class="settingRow">
         <div>
           <div class="name">Процессы для расчёта бэктестов (Neuro, P/R)</div>
@@ -51073,7 +51127,7 @@ async function _refreshStatus(_ctx) {
   try {
     const s = await _uiGet(_ctx, '/api/status');
     const vpTabs = ['signals'].map(t => document.querySelector(`.tab[data-tab="${t}"]`));
-    vpTabs.forEach(el => { el.style.display = s.volume_profile_enabled === false ? 'none' : ''; });
+    vpTabs.forEach(el => { el.style.display = s.volume_profile_enabled === true ? '' : 'none'; });
     const el = document.getElementById('status');
     const fetchErrTxt = s.excluded_fetch_error ? `, ${s.excluded_fetch_error} сетевых сбоев` : '';
     const scanTxt = s.last_scan_finished ? `скан ${s.last_scan_duration}s, ${s.universe_size} пар (искл. ${s.excluded_low_quality||0} неликвид${fetchErrTxt})` : 'сканирование...';
@@ -51081,7 +51135,7 @@ async function _refreshStatus(_ctx) {
     el.textContent = s.volume_profile_enabled ? scanTxt : '';  // v0.99.337 — Volume scan timing only when Volume is on
     const ra = s.risk_autotune;
     const raBox = document.getElementById('riskAutotuneBox');
-    if (ra && ra.log && ra.log.length) {
+    if (ra && ra.applicable && ra.log && ra.log.length) {
       raBox.style.display = 'block';
       const paramLabels = {scalp_min_rr: 'Скальп мин.RR', scalp_sl_buffer_mult: 'Скальп SL-буфер',
         session_invert_signals: 'Сессия реверс'};
@@ -52926,7 +52980,7 @@ function _renderZones(panel, d, ut, sub, detailState) {
       <div>свечи истории</div><div>${tfTxt} <span class="dim">(старые посты — только крупные свечи)</span></div></div>
       ${(() => { const bt = dg.by_tf || {}, row = (nm, x) => x ? `<tr><td>${nm}<div class="dim">${zdate(x.first)} — ${zdate(x.last)}</div></td><td>${x.n}</td><td>${x.wr}%</td><td>${sgR(x.avg_r)}</td></tr>` : '';
         return (bt.fine || bt.coarse) ? `<div class="zsub">Результат по точности свечей (при выбранном тейке):</div><div class="zwrap"><table class="ztbl"><thead><tr><th>Свечи</th><th>сделок</th><th>WR</th><th>средний</th></tr></thead><tbody>${row('точные (15м / 1ч)', bt.fine)}${row('крупные (4ч)', bt.coarse)}</tbody></table></div>` : ''; })()}
-      <div style="margin-top:8px;"><button onclick="zonesFineOnly(${dg.fine_only ? 'false' : 'true'})" class="zbtn" style="margin-top:0;">${dg.fine_only ? '✅ учу только по точным свечам — включить и 4ч' : '☐ учить только по точным свечам (без 4ч)'}</button>
+      <div style="margin-top:8px;"><div class="zsub">${dg.fine_only ? 'Обучение: только точные свечи' : 'Обучение: включая 4ч свечи'} · <button class="zbtn" onclick="openZoneSetting('modules','setZonesFineOnly')">Настроить</button></div>
       ${dg.fine_only && dg.coarse_out ? `<div class="zsub">не учтено постов на 4ч: ${dg.coarse_out}</div>` : ''}
       <button onclick="zonesPost('/api/zones/recheck_results', {}); setTimeout(refreshZones, 1500);" class="zbtn">🔎 заново распознать всю историю</button></div>
       ${(dg.excl_rows || []).length ? `<details><summary>исключённые посты (последние ${dg.excl_rows.length})</summary><div class="zwrap"><table class="ztbl"><thead><tr><th>Пост</th><th>причина</th><th>цена / уровни</th></tr></thead><tbody>
@@ -52996,7 +53050,7 @@ function _renderZones(panel, d, ut, sub, detailState) {
     const pbRow = t => `<tr><td>${(t.symbol || '').replace('_USDT', '')} ${t.direction === 'LONG' ? 'лонг' : 'шорт'}<div class="dim">${zdate(t.time)}</div></td><td>${+(+t.entry).toPrecision(5)}<div class="dim">стоп ${+(+t.sl).toPrecision(5)} · тейк ${+(+t.tp).toPrecision(5)}</div></td><td>${t.status === 'CLOSED' ? `<b class="${t.pnl_r > 0 ? 'win' : 'loss'}">${resTxt[t.result] || t.result} ${t.pnl_r > 0 ? '+' : ''}${t.pnl_r}R</b>` : (stTxt[t.status] || t.status)}${pbSizeTxt(t)}</td></tr>`;
     const pbBlock = `<div class="zh" style="margin-top:10px;">🔔 Сигналы откатов вживую</div>
       <div class="zsub" style="margin-top:0;">${pv ? `сейчас сигналю вариант: <b>${pv.rev ? `🔁 против зоны после ${pv.pull}% · стоп ${pv.sl}% · тейк ${pv.tk}% дальше` : `${pv.pull ? pullT(pv.pull) : 'вход сразу'} · стоп ${slT(pv.sl)} · тейк ${tpN[pv.tp] || pv.tp}`}</b> (лучший, что в плюсе и на последней трети)` : 'ни один вариант не в плюсе на последней трети — новых сигналов нет'}. В Telegram: лимитка, стоп, тейк, плечо и убыток на стопе при вашем риске; ордера бот не ставит.</div>
-      <label style="display:block;margin:6px 0 8px;cursor:pointer;"><input type="checkbox" ${d.pb_tg ? 'checked' : ''} onchange="zonesPbTg(this.checked)"> <b>уведомления об откатах в Telegram</b><div class="dim" style="font-size:var(--fs-sm);">статистика ведётся в любом случае</div></label>
+      <div class="zsub">Уведомления откатов: ${d.pb_tg ? 'вкл' : 'выкл'} · <button class="zbtn" onclick="openZoneSetting('notifications','setZonesPbTg')">Настроить</button></div>
       ${pb.n ? `<div class="zkv"><div>сигналов</div><div><b>${pb.n}</b>: ждут ${pb.pending} · в позиции ${pb.open} · не налились ${pb.missed} · закрыто ${pb.closed}</div>
         ${pb.closed ? `<div>итог закрытых</div><div>тейков ${pb.wins} из ${pb.closed} · средний <b>${sgR(pb.avg_r)}</b> · всего ${pb.sum_r > 0 ? '+' : ''}${pb.sum_r}R</div>` : ''}</div>
         <div class="zwrap"><table class="ztbl"><thead><tr><th>Монета</th><th>вход</th><th>итог</th></tr></thead><tbody>${(pb.last || []).slice(0, window._pbN || 15).map(pbRow).join('')}</tbody></table></div>
@@ -53782,12 +53836,12 @@ function zonesCloseLadder(id) {   // v0.99.540
 }
 function zonesDel(id) { if (confirm('Удалить зону?')) zonesPost('/api/zones/zone', {id, delete: true}); }
 function zonesDelPost(pid) { if (confirm('Удалить пост и его зоны?')) zonesPost('/api/zones/post_delete', {post_id: pid}); }
-function zonesPbTg(on) {   // v0.99.523
-  zonesPost('/api/zones/pb_tg', {on});
-}
-function zonesFineOnly(on) {   // v0.99.501
-  zonesPost('/api/zones/fine_only', {on});
-  setTimeout(refreshZones, 1500);
+async function openZoneSetting(category,id) {
+  await document.getElementById('settingsBtn').onclick();
+  settingsSelectCategory(category);
+  const input=document.getElementById(id);
+  input.closest('details').open=true;
+  input.scrollIntoView({block:'center'});
 }
 function zonesRelearn() {   // v0.99.493 — an answer at once, then the progress in "Состояние"
   zonesPost('/api/zones/relearn', {});
@@ -56639,7 +56693,49 @@ async function loadSettings() {
     try { await _settingsRead(); }
     catch (e) { _settingsWarn('Не удалось проверить фактические настройки.'); }
   });
-  loadLiq(); loadModelAge(); loadWd(); loadWatch(); loadBackup(); loadReport(); loadBoost();   // v0.99.795 — loadBoost
+  loadZoneSettings();  // expensive reports are read only when their group opens
+}
+const zoneSettingsControls = {fine_only: 'setZonesFineOnly', pb_tg: 'setZonesPbTg'};
+let zoneSettingsTail = Promise.resolve();
+function zoneSettingsQueue(fn) {
+  const p=zoneSettingsTail.then(fn);
+  zoneSettingsTail=p.catch(()=>{});
+  return p;
+}
+function zoneSettingsApply(d) {
+  if (!d || d.ready !== true || typeof d.fine_only !== 'boolean' || typeof d.pb_tg !== 'boolean')
+    throw new Error('Настройки зон недоступны');
+  for (const [key,id] of Object.entries(zoneSettingsControls)) {
+    const el=document.getElementById(id); el.checked=d[key]; el.disabled=false; el.title='';
+  }
+}
+async function zoneSettingsRead() {
+  for (const id of Object.values(zoneSettingsControls)) document.getElementById(id).disabled=true;
+  const {status,data}=await _uiReadJson('/api/zones/settings',new AbortController(),8000);
+  if(status!==200)throw new Error('Настройки зон недоступны');
+  zoneSettingsApply(data);
+}
+function loadZoneSettings() {
+  return zoneSettingsQueue(async()=>{try {await zoneSettingsRead();} catch(e){ for(const id of Object.values(zoneSettingsControls))document.getElementById(id).title='Настройки зон не удалось прочитать. Откройте настройки повторно.'; }});
+}
+for (const [key,id] of Object.entries(zoneSettingsControls)) {
+  const el=document.getElementById(id);
+  el.onchange=()=>{
+    const on=el.checked;
+    for(const cid of Object.values(zoneSettingsControls))document.getElementById(cid).disabled=true;
+    return zoneSettingsQueue(async()=>{
+      try {
+        const res=await fetch('/api/zones/'+key,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on}),signal:AbortSignal.timeout(30000)});
+        const d=await res.json();
+        if(d.applied)zoneSettingsApply(d.settings);
+        if(!res.ok||!d.ok)throw new Error(d.applied?'Действует сейчас, но не сохранено на диск':(d.error||'Нет подтверждения'));
+        if(activeTab==='zones')refreshZones();
+      } catch(e) {
+        try {await zoneSettingsRead();} catch(_) {}
+        alert('Настройка зон: '+e.message);
+      }
+    });
+  };
 }
 async function loadModelAge() {   // v0.99.768 — the models' age
   try {
@@ -56771,7 +56867,7 @@ function updateHeaderButtonVisibility(s) {
   }
   // v0.99.316 — hide a module's whole row when all its buttons are hidden
   document.querySelectorAll('#hdrActions .hdrRow').forEach(row => {
-    const anyVisible = [...row.querySelectorAll('button')].some(b => b.style.display !== 'none');
+    const anyVisible = !row.dataset.legacyAction && [...row.querySelectorAll('button')].some(b => b.style.display !== 'none');
     row.style.display = anyVisible ? '' : 'none';
   });
 }
@@ -56891,6 +56987,13 @@ async function loadRestartHistory() {
   } catch(e){el.textContent='Не удалось прочитать историю перезапусков. '+(e?.message||'');}
 }
 document.getElementById('settingsRestartRefresh').onclick=loadRestartHistory;
+// Do not calculate a private monthly report or balance advice merely because
+// the settings dialog was opened. Each status loads when actually requested.
+for(const [id,load] of [['liqRecent',loadLiq],['modelAge',loadModelAge],['wdStatus',loadWd],['watchStatus',loadWatch],['backupStatus',loadBackup],['reportStatus',loadReport],['boostStatus',loadBoost]]) {
+  const group=document.getElementById(id).closest('details');
+  let running=false;
+  group.addEventListener('toggle',async()=>{if(!group.open||running||!settingsModal.classList.contains('open'))return;running=true;try{await load();}finally{running=false;}});
+}
 const restartGroup=document.getElementById('settingsRestartHistory').closest('details');
 restartGroup.addEventListener('toggle',()=>{if(restartGroup.open)loadRestartHistory();});
 document.getElementById('settingsBtn').onclick = async () => {
