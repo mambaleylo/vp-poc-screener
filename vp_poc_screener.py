@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.813"
+APP_VERSION = "0.99.814"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -50040,6 +50040,7 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     <div class="hdrRow"><span class="hdrLbl">Автозапуск</span><button onclick="autostartUi()" class="btnNeutral">🔁 Автозапуск</button></div>
     <div class="hdrRow"><span class="hdrLbl">Другой бот</span><button onclick="autostartExtraUi()" class="btnNeutral">➕ В автозапуск</button></div>
     <div class="hdrRow"><span class="hdrLbl">Лаборатория</span><button onclick="labUploadUi()" class="btnNeutral">📤 Сделки в GitHub</button></div>
+    <div class="hdrRow"><span class="hdrLbl">GitHub</span><button onclick="labTokenUi()" class="btnNeutral">🔑 Токен</button></div>
   </div>
   <div id="status"></div>
   <div id="overview" class="dim" style="margin-top:4px;"></div>
@@ -53493,18 +53494,43 @@ async function autostartExtraUi() {
   alert(x ? `Добавлено: ${x.cmd}\\nРаботает ли он, узнаю ${x.dir ? 'по программе, работающей в папке ' + x.dir : 'по «' + x.marker + '» в его процессе'} — если уже запущен, второй не стартует.` + (r.status && r.status.on ? '\\nЕсли сейчас не запущен — запускаю.' : '\\nВключите «🔁 Автозапуск», чтобы это заработало.') : 'Другой бот убран из автозапуска.');
 }
 // v0.99.724 — the trades for the lab: one gzip'ed file on the repository's branch lab-data (no money fields: the repository is public)
+async function labReadStatus() {
+  try {
+    const resp = await fetch('/api/lab');
+    const st = await resp.json();
+    if (!resp.ok || !st.ok || !st.repo || !st.branch) {
+      alert(st.error || 'Не удалось прочитать статус GitHub');
+      return null;
+    }
+    return st;
+  } catch (e) { alert('ошибка сети'); return null; }
+}
+async function labSetToken(st) {
+  const tok = prompt((st.token ? 'Новый токен GitHub (пусто — удалить сохранённый).' : 'Нужен токен GitHub, один раз.') + '\\n\\ngithub.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token:\\n• Repository access: Only select repositories → ' + st.repo + '\\n• Permissions → Contents: Read and write\\n\\nТокен хранится только на телефоне (как ключи Binance).', '');
+  if (tok === null) return false;
+  // Empty input may remove a saved credential only after an explicit choice.
+  if (!tok.trim() && (!st.token || !confirm('Удалить сохранённый токен GitHub?'))) return false;
+  let r;
+  try { r = await (await fetch('/api/lab/token', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: tok.trim()})})).json(); } catch (e) { alert('ошибка сети'); return false; }
+  if (!r.ok) { alert(r.error || 'не получилось'); return false; }
+  if (!r.token) { alert('Токен GitHub удалён.'); return false; }
+  alert('Токен GitHub сохранён.');
+  return true;
+}
+async function labTokenUi() {
+  const st = await labReadStatus();
+  if (st) await labSetToken(st);
+}
+function labUploadConfirmation(st) {
+  return `Выгрузить архив в ПУБЛИЧНЫЙ GitHub ${st.repo}, ветка ${st.branch}?\\n\\nВ архив входят: записи сделок ⚡, P/R, SMC, EMA, HTF, Классики и позиции Binance; последние ошибки и предупреждения (30), сообщения Binance (до 400), строки журнала Termux (до 600, если файл есть); сведения о лимитах плеча Binance, если доступны.\\n\\nКод пытается убрать денежные поля и замаскировать чувствительные строки, но это не приватный архив. Не выгружайте его, если не хотите публиковать эти диагностические сведения.` +
+    (st.last ? `\\nПрошлая выгрузка: ${new Date(st.last.t * 1000).toLocaleString()}` : '') + '\\n\\nОтмена — ничего не выгружать.';
+}
 async function labUploadUi() {
-  let st;
-  try { st = await (await fetch('/api/lab')).json(); } catch (e) { return alert('ошибка сети'); }
-  if (!st.token || !confirm(`Выгрузить сделки бота (⚡, P/R, SMC, EMA, позиции Binance) в GitHub ${st.repo}, ветка ${st.branch}?\\n\\nРепозиторий публичный: суммы в $, размеры позиций и баланс вырезаются, ключей там нет — только монеты, время, цены и R.` + (st.last ? `\\nПрошлая выгрузка: ${new Date(st.last.t * 1000).toLocaleString()}` : '') + '\\n\\nОтмена — сменить или удалить токен GitHub.')) {
-    const tok = prompt((st.token ? 'Новый токен GitHub (пусто — удалить сохранённый).' : 'Нужен токен GitHub, один раз.') + '\\n\\ngithub.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token:\\n• Repository access: Only select repositories → ' + st.repo + '\\n• Permissions → Contents: Read and write\\n\\nТокен хранится только на телефоне (как ключи Binance).', '');
-    if (tok === null) return;
-    let r;
-    try { r = await (await fetch('/api/lab/token', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: tok.trim()})})).json(); } catch (e) { return alert('ошибка сети'); }
-    if (!r.ok) return alert(r.error || 'не получилось');
-    if (!r.token) return alert('Токен GitHub удалён.');
-    if (!confirm('Токен сохранён. Выгрузить сделки сейчас?')) return;
-  }
+  const st = await labReadStatus();
+  if (!st) return;
+  // Identical disclosure and explicit confirmation even on the first upload.
+  if (!st.token && !(await labSetToken(st))) return;
+  if (!confirm(labUploadConfirmation(st))) return;
   let r;
   try { r = await (await fetch('/api/lab/upload', {method: 'POST'})).json(); } catch (e) { return alert('ошибка сети'); }
   if (!r.ok) return alert('Не выгрузилось: ' + (r.error || '?'));
