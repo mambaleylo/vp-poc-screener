@@ -8,7 +8,7 @@ now=int(time.time()); hour=now//3600*3600
 scan=dict(t=now,hour=hour,bar=hour,coins=120,expected=127,missed=['STORJ_USDT','EOS_USDT','<img src=x onerror=alert(1)>'],
           missed_reasons={'STORJ_USDT':'1h_history','EOS_USDT':'funding'},complete=False,attempts=2,signals=0,opened=0,events=0,cands=0,levels=0)
 model=dict(rule={'entry_lim_atr':.3,'entry_wait':3,'hold_h':12,'stop_atr':1,'take_r':3},research={},q=.995)
-data=dict(on=True,auto=True,scan=scan,last_scan=scan,near=[],open=[],trades=[],last=[],orders=[],risk=.5,model=model,research={},stats={},enabled={},lim_atr=.3)
+data=dict(on=True,auto=True,scan=scan,last_scan=scan,near=[],open=[],trades=[],last=[],orders=[],risk=.5,model=model,research={},stats={},enabled={},lim_atr=.3,closed_no_data=2)
 checks=0
 def ck(x,msg):
  global checks
@@ -22,10 +22,10 @@ with sync_playwright() as pw:
   path=r.request.url.split('fixture.local',1)[-1].split('?',1)[0]
   assert r.request.method=='GET',f"unexpected write {path}"
   if path=='/':return r.fulfill(content_type='text/html; charset=utf-8',body=html)
-  if path=='/api/boot':v={'boot':'mock','version':'0.99.816'}
+  if path=='/api/boot':v={'boot':'mock','version':'0.99.818'}
   elif path=='/api/errors':v={'errors':[]}
   elif path=='/api/autotrade/status':v={'dry_run':True,'enabled':{'neuro':True},'positions':[],'balances':{},'trades':[]}
-  elif path=='/api/status':v={'version':'0.99.816','stats':{},'errors':[]}
+  elif path=='/api/status':v={'version':'0.99.818','stats':{},'errors':[]}
   elif path=='/api/rbx/status':v={**data,'scan':{'1d':scan,'12h':scan,'t':now},'charts':{'1d':{'cap':6},'12h':{'cap':6}},'watch':[]}
   elif path.startswith('/api/'):v=data
   else:return r.fulfill(status=404,body='not found')
@@ -47,6 +47,8 @@ with sync_playwright() as pw:
     ck(warning.evaluate("""e=>{let n=e.nextElementSibling;return n && n.getBoundingClientRect().top-e.getBoundingClientRect().bottom >= 8}"""),(tab,theme,width,'vertical spacing'))
     ck(warning.evaluate('e=>e.scrollWidth<=e.clientWidth+1'),(tab,width,'overflow'))
     ck('Попытка 2 из 5' in warning.inner_text(),'retry')
+    if tab in ('rbs','cfl'):
+     ck(page.locator('.zsub:visible').filter(has_text='Закрыто без данных: 2 · не входят в WR и итоговый R.').count()==1,(tab,theme,width,'unknown R'))
     if tab=='neuro':
      if not warning.locator('details').evaluate('e=>e.open'):
       warning.locator('summary').click()

@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.817"
+APP_VERSION = "0.99.818"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -36876,14 +36876,20 @@ def cas_open(m, c, t_hour, live_px=None):
         try:
             res = execute_autotrade("cas", sym, direction, live_px, sl, tp, extra={"trade_id": tr["id"], "каскад": f"оценка {c['score']}"},
                                     risk_pct_override=MODULE_RISK_PCT.get("cas") or CAS_RISK_DEFAULT)
-            tr["real"] = (res or {}).get("status") in ("OPENED", "OPENED_TP_SL_FAILED")
-            if tr["real"]:
-                tr["ex"] = (res or {}).get("ex") or tr["ex"]
-            tr["autotrade"] = {"status": (res or {}).get("status"), "detail": str((res or {}).get("detail") or "")[:200]}
+            status=(res or {}).get("status")
+            with _cas_lock:
+                # The exchange reconciler may already have linked this exact
+                # fill before a delayed response reaches the caller. Never
+                # downgrade its ownership, protection report or pending flag.
+                if not tr.get("real"):
+                    tr["real"]=status in ("OPENED","OPENED_TP_SL_FAILED")
+                    if tr["real"]:
+                        tr["ex"]=(res or {}).get("ex") or tr["ex"]
+                    tr["autotrade"]={"status":status,"detail":str((res or {}).get("detail") or "")[:200]}
+                    if tr.get("entry_pending") and (tr["real"] or status in ("SKIPPED","DRY_RUN")):
+                        tr.pop("entry_pending",None)
         except Exception as e:
             log_error(f"cascade autotrade {sym}: {e}")
-    if tr.get("entry_pending") and (tr.get("real") or (tr.get("autotrade") or {}).get("status") in ("SKIPPED", "DRY_RUN")):
-        tr.pop("entry_pending", None)
     cas_save()
     if TELEGRAM_ALERTS_CAS:
         pct = lambda p: (p - px) / px * 100
@@ -38901,7 +38907,8 @@ def cfl_set_fill(tr, fill_bn, r):
 
 
 def _cfl_finish(t,outcome):
-    if t.get("real") or bno_has_trade("cfl",t):
+    owned=bool(t.get("real") or bno_has_trade("cfl",t))
+    if owned:
         with _cfl_lock:t["close_pending"]=dict(outcome)
         if not cfl_save():return False
         rc=close_position_for_mode("cfl",t["symbol"],t["direction"],trade=t) or {}
@@ -38911,7 +38918,7 @@ def _cfl_finish(t,outcome):
     if not cfl_save():return False
     if outcome.get("r") is not None:
         notify_trade_result("cfl",t["symbol"],t["direction"],t["entry"],outcome["exit"],outcome["result"],outcome["r"],real=bool(t.get("real")),note=f"против: {cfl_fam_ru(t['fam'])}")
-    else:
+    elif owned:
         log_error(f"cfl {t['symbol']}: выход по сроку подтверждён, история свечей неполная; результат R неизвестен")
     return True
 
@@ -38941,15 +38948,21 @@ def cfl_settle(now=None):
                     cs=cs[:i]
                     break
             hold=int(t.get("hold") or 72)
-            if len(cs)<hold and now>=t["t_in"]+hold*3600 and (t.get("real") or bno_has_trade("cfl",t)):
+            deadline=t["t_in"]+hold*3600
+            no_data=len(cs)<hold and now>=deadline
+            owned=bool(t.get("real") or (no_data and bno_has_trade("cfl",t)))
+            if no_data and owned:
                 # Not a speculative stop from gapped candles: only the normal
                 # time deadline of an owned real position, confirmed by venue.
                 if _cfl_finish(t,{"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(now),"r":None}):
                     changed=True
                 continue
+            expire_virtual=no_data and not owned and not t.get("entry_pending")
             if t.get("entry") is None:
                 o0 = next((o for tt, o, *_ in cs if tt == t["t_in"]), None)
                 if o0 is None:
+                    if expire_virtual and _cfl_finish(t,{"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(deadline),"r":None}):
+                        changed=True
                     continue
                 cfl_set_fill(t, o0 * t["scl"], r); changed = True
             fill, sl, tp, s = t["entry"], t["sl"], t["tp"], t["side"]
@@ -38957,6 +38970,8 @@ def cfl_settle(now=None):
             ch, hx = int(t.get("ch") or 0), float(t.get("hx") or 1.0)
             res = _cs_walk([{"time": tt, "open": o, "high": hh, "low": ll, "close": cc} for tt, o, hh, ll, cc in cs], s, fill, sl, tp, hold, ch, hx)
             if not res:
+                if expire_virtual and _cfl_finish(t,{"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(deadline),"r":None}):
+                    changed=True
                 continue
             kind, ex, k, _took = res
             rr = s * (ex - fill) / risk - (SMC_FEE + SMC_FUND * (k + 1) / 24) * fill / risk
@@ -39015,6 +39030,7 @@ def cfl_stats():
             "model": {k: m.get(k) for k in ("ver", "trained_to", "rule", "research")} if m else None,
             "thr_now": (lambda v: round(v, 4) if v is not None else None)(cfl_threshold(m, int(time.time()))) if m else None,
             "open": [dict(t, why=mod_why_virtual(t, AUTOTRADE_ENABLED_CFL)) for t in trades if t["status"] == "OPEN"][-30:],
+            "closed_no_data": sum(t.get("status")=="CLOSED" and t.get("result")=="NO_DATA" and t.get("r") is None for t in trades),
             "n": len(rs), "avg": round(sum(rs) / len(rs), 3) if rs else None, "wr": round(100 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
             "sum": round(sum(rs), 2) if rs else None, "per_week": round(len(fin) / weeks, 1) if weeks else None,
             "live_check": live_vs_bt("cfl", [t["r"] for t in fin if t.get("rv") == CFL_MODEL_VER]),
@@ -39224,8 +39240,17 @@ def rbs_scan(t_close):
     universe=list(dict.fromkeys(m.get("coins") or []))
     previous=_RBS.get("scan") or {}
     work,partial=_scan_work(previous,t_close,"bar",universe)
-    bk = _rbs_closed(cfl_klines("BTCUSDT", "4h", RBS_W4 + 1), t_close)
-    if not bk[0] or bk[0][-1] + 14400 != t_close or any(b-a!=14400 for a,b in zip(bk[0],bk[0][1:])):
+    try:
+        bk = _rbs_closed(cfl_klines("BTCUSDT", "4h", RBS_W4 + 1), t_close)
+        ref_ok=(bool(bk[0]) and bk[0][-1]+14400==t_close
+                and all(b-a==14400 for a,b in zip(bk[0],bk[0][1:]))
+                and len(bk)==6 and all(len(col)==len(bk[0]) for col in bk))
+        if ref_ok:
+            bi = rbs_ind(*bk[1:])
+            B = {"T": bk[0], "C": bk[4], "e200": bi["e200"], "atr": bi["atr"]}
+    except Exception:
+        ref_ok=False
+    if not ref_ok:
         # No valid common reference: publish the failed attempt instead of
         # showing the previous bar as current or retrying BTC indefinitely.
         with _rbs_lock:
@@ -39234,8 +39259,6 @@ def rbs_scan(t_close):
             _RBS["scan"]=_scan_merge(previous,scan,partial,work,universe,("coins","events","cands","opened"))
         rbs_save()
         return
-    bi = rbs_ind(*bk[1:])
-    B = {"T": bk[0], "C": bk[4], "e200": bi["e200"], "atr": bi["atr"]}
     cands,near,coins,evn,errs,missed=[],[],0,0,0,[]
     reasons={}
     for bsym in work:
@@ -39339,16 +39362,35 @@ def rbs_settle(now=None):
     changed = False
     for t in opn:
         try:
-            k = cfl_klines(t["bsym"], "4h", min(1500, int((now - t["t_in"]) // 14400) + 3))
-            cs = [(tt, o / t["scl"], hh / t["scl"], ll / t["scl"], cc / t["scl"]) for tt, o, hh, ll, cc in zip(*k[:5]) if tt >= t["t_in"] and tt + 14400 <= now]
+            try:
+                k = cfl_klines(t["bsym"], "4h", min(1500, int((now - t["t_in"]) // 14400) + 3))
+                cs = [(tt, o / t["scl"], hh / t["scl"], ll / t["scl"], cc / t["scl"]) for tt, o, hh, ll, cc in zip(*k[:5]) if tt >= t["t_in"] and tt + 14400 <= now]
+            except Exception:
+                k=[[],[],[],[],[],[]]
+                cs=[]
+            for i,c in enumerate(cs):
+                if c[0]!=t["t_in"]+i*14400:
+                    cs=cs[:i]
+                    break
+            hold=int(t.get("hold") or 12)
+            deadline=t["t_in"]+hold*14400
+            expire_virtual=len(cs)<hold and now>=deadline and not t.get("real") and not t.get("entry_pending")
             if t.get("entry") is None:
                 o0 = next((o for tt, o in zip(k[0], k[1]) if tt == t["t_in"]), None)
                 if o0 is None:
+                    if expire_virtual:
+                        with _rbs_lock:
+                            t.update({"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(deadline),"r":None})
+                        changed=True
                     continue
                 rbs_set_fill(t, o0, r); changed = True
             s, e = t["side"], t["entry"]; risk = abs(e - t["sl"]) or 1e-12
-            res = rbs_walk(cs, s, e, t["sl"], t["tp"], int(t.get("hold") or 12))
+            res = rbs_walk(cs, s, e, t["sl"], t["tp"], hold)
             if not res:
+                if expire_virtual:
+                    with _rbs_lock:
+                        t.update({"status":"CLOSED","result":"NO_DATA","exit":None,"t_out":int(deadline),"r":None})
+                    changed=True
                 continue
             kind, ex, j = res
             rr = s * (ex - e) / risk - (e * fee + e * fund * (j + 1) * 4 / 24) / risk
@@ -39402,6 +39444,7 @@ def rbs_stats():
     return {"on": RBS_ENABLED, "tg": TELEGRAM_ALERTS_RBS, "err": err, "scan": scan, "auto": False,
             "model": {k: m.get(k) for k in ("ver", "trained_to", "rule", "research")} if m else None,
             "open": [t for t in trades if t["status"] == "OPEN"][-30:],
+            "closed_no_data": sum(t.get("status")=="CLOSED" and t.get("result")=="NO_DATA" and t.get("r") is None for t in trades),
             "n": len(rs), "avg": round(sum(rs) / len(rs), 3) if rs else None, "wr": round(100 * sum(1 for r in rs if r > 0) / len(rs), 1) if rs else None,
             "sum": round(sum(rs), 2) if rs else None, "per_week": round(len(fin) / weeks, 1) if weeks else None,
             "live_check": live_vs_bt("rbs", [t["r"] for t in fin if t.get("rv") == RBS_MODEL_VER]),
@@ -46045,8 +46088,8 @@ def rbx_scan_once(chart):
                 sum(1 for t in opn if t["side"] == c["side"] and t.get("chart", "1d") == chart) >= cfg["cap"]:
             continue
         late=late or time.time()-t_bar>=20*60
-        rbx_open(c,chart,t_bar,None if late else live.get(c["symbol"]),venue=venue,late=late)
-        opened += 1
+        if rbx_open(c,chart,t_bar,None if late else live.get(c["symbol"]),venue=venue,late=late):
+            opened += 1
     with _rbx_lock:
         sc = dict(_RBX.get("scan") or {})
         sc[chart] = {"t": int(now), "bar": t_bar, "coins": coins, "signals": len(cands) - weak, "weak": weak, "crowd": crowd, "opened": opened}
@@ -46075,12 +46118,14 @@ def rbx_open(c, chart, t_bar, live_px=None, venue=None,late=False):
           "lvl": c["hh"] if s > 0 else c["ll"], "fail_k": RBX_FAIL_K, "status": "PENDING" if RBX_LIM_ATR else "OPEN",
           "lim_atr": RBX_LIM_ATR, "wait": RBX_LIM_WAIT, "lv": px - s * RBX_LIM_ATR * c["atr"], "result": None, "r": None, "exit": None, "t_out": None, "real": False,
           "rv": RBX_RULE_VER, "signal_ex": venue}
+    if RBX_LIM_ATR and venue=="binance" and not live_px:
+        tr.update(rt=True,autotrade={"status":"SKIPPED","detail":"Binance: нет цены сигнала; только виртуальный учёт"})
     if late:
         tr.update(rt=True,late=True,autotrade={"status":"SKIPPED","detail":"Запоздалый или повторный скан — только виртуальный учёт"})
         live_px=None
     with _rbx_lock:
         if any(t["id"] == tr["id"] for t in _RBX["trades"]):
-            return
+            return False
         _RBX["trades"].append(tr)
     if AUTOTRADE_ENABLED_RBX and live_px and not RBX_LIM_ATR:
         _rbx_execute(tr, live_px, "рыночный")
@@ -46094,6 +46139,7 @@ def rbx_open(c, chart, t_bar, live_px=None, venue=None,late=False):
                       (f" · {round(RBX_PART_F * 100)}% на {px + s * RBX_PART_R * risk:.6g}" if tr["part"] else "") + f"\n{exit_txt}\n"
                       f"{cfg['n']} свечей цена шла в коридоре {c['rg']} среднего хода · " + ("💰 сделка на бирже" if tr["real"] else "без сделки (только сигнал)"),
                       category="rbx")
+    return True
 
 
 def _rbx_execute(t, px, why):
@@ -55259,6 +55305,7 @@ async function _refreshRbs(_ctx) {   // v0.99.757 — 🚀 Пробой 4ч: the
       <span class="dim" style="white-space:nowrap;">${t.entry ? 'вход ' + fmtNum(t.entry) : 'вход — открытие свечи'} · до ${hm(t.until)}</span></div></div>`;
   h += card('📈 Сделки (виртуально)', `<div class="ztiles z3">${tile('открыто', op.length, '')}${tile('закрыто', d.n || 0, d.n ? `${sgR(d.avg)} · WR ${d.wr}%` : (d.per_week != null ? `~${d.per_week} в неделю` : ''))}${tile('итого', d.n ? sgR(d.sum) : '—', 'виртуально')}</div>
     ${op.length ? `<div style="margin-top:8px;">${op.slice(-30).reverse().map((t, i) => row(t, i)).join('')}</div>` : ''}
+    ${Number(d.closed_no_data)>0 ? `<div class="zsub">Закрыто без данных: ${Math.trunc(Number(d.closed_no_data))} · не входят в WR и итоговый R.</div>` : ''}
     ${liveCheckHtml(d.live_check)}
     ${(d.last || []).length ? `<details><summary>последние итоги (${d.last.length}${lastSplit(d.last)})</summary>${d.last.map((t, i) => btRowHtml(btFromRbs(t), `btLiveOpen('rbs', ${Math.min(30, op.length) + i})`)).join('')}</details>` : ''}`);
   window._btLive.rbs = op.slice(-30).reverse().map(btFromRbs).concat((d.last || []).map(btFromRbs));
@@ -55311,6 +55358,7 @@ async function _refreshCfl(_ctx) {   // v0.99.739 — 🔄 Классика на
       <span class="dim" style="white-space:nowrap;">${t.entry ? 'вход ' + fmtNum(t.entry) : 'вход — открытие часа'} · до ${hm(t.until)}</span></div></div>`;
   h += card(d.auto ? '📈 Сделки' : '📈 Сделки (виртуально)', `<div class="ztiles z3">${tile('открыто', op.length, '')}${tile('закрыто', d.n || 0, d.n ? `${sgR(d.avg)} · WR ${d.wr}%` : (d.per_week != null ? `~${d.per_week} в неделю` : ''))}${tile('итого', d.n ? sgR(d.sum) : '—', d.auto ? '' : 'виртуально')}</div>
     ${op.length ? `<div style="margin-top:8px;">${op.slice(-30).reverse().map((t, i) => row(t, i)).join('')}</div>` : ''}
+    ${Number(d.closed_no_data)>0 ? `<div class="zsub">Закрыто без данных: ${Math.trunc(Number(d.closed_no_data))} · не входят в WR и итоговый R.</div>` : ''}
     ${liveCheckHtml(d.live_check)}
     ${(d.last || []).length ? `<details><summary>последние итоги (${d.last.length}${lastSplit(d.last)})</summary>${d.last.map((t, i) => btRowHtml(btFromCfl(t), `btLiveOpen('cfl', ${Math.min(30, op.length) + i})`)).join('')}</details>` : ''}`);
   window._btLive.cfl = op.slice(-30).reverse().map(btFromCfl).concat((d.last || []).map(btFromCfl));

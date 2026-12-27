@@ -5,6 +5,7 @@ function cut(a,b){const i=full.indexOf(a),j=full.indexOf(b,i+1);assert(i>=0&&j>i
 const common=cut('// v0.99.804 — UI reads only.',"document.querySelectorAll('.tab').forEach(el => {");
 const ledger=cut('function btSection(mod, title)','function btListHtml(mod)') 
 const auto=cut('function refreshAutotrade(mode)','function refreshSimulator(mode)');
+const chartTheme=cut('const _vpChartRedraw =','window.addEventListener(\'vp-theme-change\'');
 const chart=cut("const vgiModal = document.getElementById('vgiModal');","async function openVgiChart(")+cut("async function btChart(o)","function btGateFillNote(");
 const badge=cut('function refreshAutotradeBanner(mode)','function refreshEmaBull(mode)');
 const boost=cut('async function loadBoost()', 'async function loadWd()');
@@ -29,7 +30,7 @@ const turn=()=>new Promise(r=>setImmediate(r));
    if(url.startsWith('/api/btchart/'))return new Promise(resolve=>waits.push(resolve));
    throw Error(url);
  }});
- vm.runInContext(common+ledger+auto+chart+badge+ss+boost,ctx);
+ vm.runInContext(common+ledger+auto+chartTheme+chart+badge+ss+boost,ctx);
  const run=s=>vm.runInContext(s,ctx);
  const tick=async delta=>{now+=delta;for(const [k,v] of [...timers])if(v.at<=now){timers.delete(k);v.f();}await turn();};
  await run("btLoad({open:true},'cas')");
