@@ -7,7 +7,7 @@ NAMES = set("""
 emx_settle smc_settle htf_settle cfl_settle emx_part_tick smc_be_tick _cs_walk _cfl_finish
 _level_bn_bars _level_bn_signal _level_bn_settle _level_bn_part_ready
 _bno_safe_part _bno_safe_close _bno_order_reply _strategy_entry_ready _strategy_close_confirmed _strategy_partial_ok
-_confirmed_model_exit _model_entry_facts _model_real_data_warning _bno_match_trade bno_trade_pending bno_has_trade
+_confirmed_model_exit _model_entry_facts _model_real_data_warning _journal_partial_failure _bno_match_trade bno_trade_pending bno_has_trade
 """.split())
 tree = ast.parse(SRC.read_text())
 nodes = [n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in NAMES]
@@ -40,7 +40,7 @@ class World:
             self.closes.append((a,kw));return {"ok":self.rc}
         def part(*a,**kw):
             self.parts.append((a,kw));return {"ok":self.rc}
-        self.g=g=dict(math=math,time=SimpleNamespace(time=lambda:self.now),
+        self.g=g=dict(math=math,time=SimpleNamespace(time=lambda:self.now,monotonic=lambda:self.now),_PARTIAL_JOURNAL_LOCK=threading.Lock(),_PARTIAL_JOURNAL_SEEN={},
                       _bno_lock=threading.RLock(),_BNO=dict(loaded=True,pos={self.sym:r}),bnf_order=lambda *a:None,
                       bnf_positions=lambda:self.rows,bn_map_any=lambda s:(self.bsym,self.scale),_bn_gate_sym=lambda s:(self.sym,self.scale),
                       close_position_for_mode=close, part_take_on_exchange=part,

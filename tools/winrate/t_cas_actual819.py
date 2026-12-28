@@ -5,7 +5,7 @@ p=Path(sys.argv.pop(1)) if len(sys.argv)>1 else Path(__file__).resolve().parents
 with warnings.catch_warnings():
     warnings.simplefilter("ignore",SyntaxWarning)
     tree=ast.parse(p.read_text())
-names={"_bno_match_trade","bno_trade_pending","_confirmed_model_exit","_model_entry_facts","_model_real_data_warning","_cas_close_confirmed","_cas_settle_binance","_strategy_entry_ready","cas_settle","cas_part_tick","notify_trade_result"}
+names={"_bno_match_trade","bno_trade_pending","_confirmed_model_exit","_model_entry_facts","_model_real_data_warning","_cas_close_confirmed","_cas_settle_binance","_strategy_entry_ready","cas_settle","cas_part_tick","notify_trade_result","_journal_partial_failure"}
 code=compile(ast.Module([n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names],[]),"<offline CAS>","exec")
 H=36000;STEP=3600
 def bar(t=H,o=100,h=106,l=94,c=100):return dict(time=t,open=o,high=h,low=l,close=c)
@@ -26,7 +26,7 @@ def fixture(side=1,**opts):
            part_take_on_exchange=lambda mode,trade,frac:part.append((mode,trade["id"],frac)) or {"ok":True},
            TELEGRAM_ALERTS_CAS=False,TELEGRAM_ALERTS_TRADE_RESULTS=True,TELEGRAM_TRADE_RESULTS_REAL_ONLY=False,TELEGRAM_ENABLED=True,
            _TRADE_MOD_NAMES={"cas":"Каскад"},tg_outbox_push=lambda msg,**kw:messages.append(msg),log_error=logs.append,
-           mod_live_prices=lambda mode:{"X_USDT":109})
+           _PARTIAL_JOURNAL_LOCK=threading.Lock(),_PARTIAL_JOURNAL_SEEN={},mod_live_prices=lambda mode:{"X_USDT":109})
     exec(code,g)
     return g,t,r,rows,close,part,logs,messages
 class TestCAS(unittest.TestCase):

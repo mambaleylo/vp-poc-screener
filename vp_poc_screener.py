@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.825"
+APP_VERSION = "0.99.826"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3896,8 +3896,104 @@ _ERR_MODE_LABELS = {"msnr": "MSNR", "lsw": "Sweep", "snr": "S/R Zones", "prv": "
                     "scalp": "Скальпинг", "ft5": "FT5", "mirror": "Зеркало", "bounce": "Bounce", "breakout": "Breakout"}
 
 
+def _journal_known_outcome(text):
+    """Exact, bounded message contracts from audited log sites. Never infer
+    success from a substring such as 'partial', 'ok' or 'close stop'.
+    Also used on pre-upgrade rows; no mutation of historical raw messages."""
+    t = str(text)
+    if len(t) > 550:
+        return None
+    coin = r"([^\s:]{1,40})"
+    num = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
+    # The helper returns these exact success notes only after the partial
+    # and updated stop have been checked. RBX logs just the note; others
+    # log the returned dict. A zero-quantity partial is a stop move only.
+    m = re.fullmatch(r"(cascade partial|ema partial|rbx partial|smc break-even) " + coin + r": (.+)", t)
+    if m:
+        mod, sym, body = m.groups()
+        if body.startswith("не подтверждено — "):
+            label = {"cascade partial":"Каскад", "ema partial":"EMA", "rbx partial":"Пробой", "smc break-even":"SMC"}[mod]
+            label += " · " + sym.replace("_USDT", "")
+            # These responses require further reconciliation, not a claim
+            # of a fill or broken protection. Unconfirmed stop changes and
+            # all unknown failures remain errors.
+            reason = body[len("не подтверждено — "):]
+            pending = ("no position", "Binance: частичный выход не подтверждён",
+                       "Binance: жду подтверждения остатка",
+                       "Binance: принадлежность частичного исполнения не подтверждена",
+                       "Binance: размер частичного исполнения не подтверждён",
+                       "Binance: остаток частичного выхода пока не подтверждён")
+            waiting = any(reason in (r, "{'ok': False, 'note': " + repr(r) + "}") for r in pending)
+            return ("warn" if waiting else "error"), label + ": частичный выход/перенос стопа не подтверждён; подробности ниже"
+        suffix = (r" \(\+" + num + r"R in the hour [0-9]+\)" if mod == "smc break-even"
+                  else r" \(at ~" + num + r"\)")
+        # Exact suffix and exact positive result contract (no unknown fields).
+        m2 = re.fullmatch(r"(.+)" + suffix, body)
+        if m2:
+            note = m2.group(1)
+            if mod != "rbx partial" and note.startswith("{'ok': True, 'note': '") and note.endswith("'}"):
+                note = note[len("{'ok': True, 'note': '"):-2]
+            elif note.startswith("{"):
+                return None
+            label = {"cascade partial":"Каскад", "ema partial":"EMA", "rbx partial":"Пробой", "smc break-even":"SMC"}[mod]
+            label += " · " + sym.replace("_USDT", "")
+            done = re.fullmatch(r"Binance: частичный выход (" + num + r"), стоп на входе", note)
+            if done:
+                qty = float(done.group(1))
+                if math.isfinite(qty) and qty >= 0:
+                    return ("info", label + (": частичный выход подтверждён, стоп перенесён на вход" if qty > 0
+                                              else ": стоп перенесён на вход; объём не сокращался"))
+            if note == "Binance: частичный выход уже подтверждён":
+                return "info", label + ": частичный выход/перенос стопа ранее подтверждён"
+            # Legacy Gate helper reports the requested quantity and stop.
+            # No claim about independently verified fills or protection.
+            gate = re.fullmatch(r"([0-9]+) of (" + num + r") off, the stop at the entry (" + num + r")", note)
+            if gate:
+                return "info", label + ": операция частичного выхода/переноса стопа выполнена по отчёту бота"
+    # The former broad 'time exit'/'close stop' rule hid failures.
+    m = re.fullmatch(r"([A-Za-z0-9_/]+) (close stop|time exit) " + coin + r": (.+)", t)
+    if not m:
+        m = re.fullmatch(r"(neuro) (early-exit) " + coin + r": real close attempt -> (.+)", t)
+    if m:
+        mod, action, sym, result = m.groups()
+        label = mod + " · " + sym.replace("_USDT", "")
+        if result in ("{'ok': True}", "{'ok': True, 'ex': 'binance'}", "{'ok': True, 'reason': 'Binance: позиция отсутствует'}"):
+            return "info", label + ": закрытие/отсутствие позиции подтверждено по ответу бота"
+        if result.startswith("{'ok': False,") or result == "{'ok': False}":
+            return "error", label + ": закрытие не подтверждено; проверь причину ниже"
+        # A legacy Gate order response may be an acknowledgement rather
+        # than proof of closure. Unknown/truncated failures stay errors.
+        if result.startswith("{'ok': True, 'result': ") and result.endswith("}"):
+            return "warn", label + ": биржа ответила на запрос закрытия; фактическое закрытие требует проверки"
+        return "error", label + ": результат закрытия не подтверждён"
+    # Other normal observations and explicitly successful maintenance.
+    specs = (
+        (r"reconcile_positions_and_orders: auto-healed missing SL for [1-9][0-9]* contract\(s\): \[[A-Za-z0-9_', .-]+\]", "Сверка Gate: восстановлен отсутствовавший стоп по отчёту бота"),
+        (r"reconcile_positions_and_orders: cancelled [1-9][0-9]* orphaned trigger order\(s\): \[[A-Za-z0-9_', .-]+\]", "Сверка Gate: сняты лишние защитные ордера по отчёту бота"),
+        (r"execute_autotrade " + coin + r": stacking (?:LONG|SHORT) onto existing (?:LONG|SHORT) position \(allow_stack=True, mode=[A-Za-z0-9_]+\)", "Автоторговля: разрешено увеличение существующей позиции; это не подтверждение исполнения"),
+        (r"binance: the account's leverage cap [1-9][0-9]*x \(a new futures account\) — the orders with it", "Binance: учтено ограничение плеча аккаунта"),
+        (r"⚡ binance limit touched but not filled " + coin + r": the price " + num + r"% past the level " + num, "⚡ Binance: лимитка не исполнилась несмотря на касание, записано для статистики"),
+        (r"zones: [1-9][0-9]* zones of old posts made live by the history recheck went back to the history", "Зоны: старые сигналы возвращены в историю"),
+        (r"hdg: включено: уже открытые позиции первого счёта \([0-9]+\) не зеркалю — только новые", "Хедж: включён для новых позиций"),
+        (r"hdg: " + coin + r": зеркало закрылось само \(стоп / тейк / вручную\), первый счёт ещё в позиции — заново не открываю", "Хедж: закрытие зеркала замечено, повторный вход не выполняется"),
+        (r"liquidity cut " + coin + r": no hourly turnover \(Binance\) — the position not cut", "Ликвидность Binance: данные часового оборота отсутствуют; ограничение позиции не рассчитано"),
+    )
+    for pattern, explanation in specs:
+        if re.fullmatch(pattern, t):
+            # Missing turnover is not a successful check. Leave it visible.
+            return ("warn" if t.startswith("liquidity cut ") else "info"), explanation
+    # A prior timeout followed by an observed Gate position is not proof
+    # that its stop was installed. Keep a warning, not a success.
+    if re.fullmatch(r"execute_autotrade " + coin + r": order placement timed out but position confirmed open on exchange — continuing", t):
+        return "warn", "Автоторговля: позиция найдена после таймаута; постановка защиты ещё проверяется отдельно"
+    return None
+
+
 def error_to_russian(text):
     t = str(text)
+    known = _journal_known_outcome(t)
+    if known:
+        return known[1]
     head = t.split(":", 1)[0].strip()
     head_l = head.lower()
     if head_l.startswith("system_health_watchdog"):
@@ -3934,6 +4030,10 @@ def _errors_with_ru(errs):
     (or restored from disk) get theirs on the way out."""
     out = []
     for e in errs:
+        known = _journal_known_outcome(e.get("msg", "")) if isinstance(e, dict) else None
+        if known:
+            # Refresh even rows with an existing v825 level/explanation.
+            e = {**e, "lvl": known[0], "ru": known[1]}
         if isinstance(e, dict) and not e.get("ru"):
             try:
                 e = {**e, "ru": error_to_russian(e.get("msg", ""))}
@@ -3959,7 +4059,7 @@ _BN_ERRORS = deque(maxlen=400)
 # logged line gets a level — "info" (a normal event the bot reports: a model taken, a close at the time / the close stop), "warn"
 # (a passing outage the bot retries by itself: the network, a timeout, a 5xx / 429, GitHub not answering, a slow coin skipped),
 # "error" (the rest: something to look at). The header's chip is red only for errors.
-_LVL_INFO = (re.compile(r"^model refresh: .*taken"), re.compile(r"^\w+ (close stop|time exit) \w+: "), re.compile(r"^liquidity cut \S+: no hourly turnover"))
+_LVL_INFO = (re.compile(r"^model refresh: [^\n]+ — the repo's model taken \(trained to [0-9]{4}-[0-9]{2}-[0-9]{2}\)$"),)
 _LVL_WARN = ("Read timed out", "ReadTimeout", "timed out", "Timeout", "ConnectionError", "Connection broken", "Connection aborted", "Connection reset",
              "Failed to establish a new connection", "Max retries", "NameResolution", "RemoteDisconnected", "network error", "нет связи",
              "500 Server Error", "502 ", "503 ", "504 ", "(502)", "(503)", "(504)", "Bad Gateway", "Service Unavailable", "Too Many Requests",
@@ -3970,6 +4070,9 @@ _LVL_WARN = ("Read timed out", "ReadTimeout", "timed out", "Timeout", "Connectio
 
 def log_level(text):
     t = str(text)
+    known = _journal_known_outcome(t)
+    if known:
+        return known[0]
     if any(rx.search(t) for rx in _LVL_INFO):
         return "info"
     if any(mk in t for mk in _LVL_WARN) and not any(mk in t for mk in ("SL placement ALSO failed", "breakeven SL failed", "missing SL, auto-heal retry failed", "UNPROTECTED", "genuinely unprotected")):
@@ -3983,12 +4086,41 @@ def log_error(msg):
         ru = error_to_russian(text)   # v0.99.350
     except Exception:
         ru = None
-    print("[ERR]", text)
+    lvl = log_level(text)
+    # Keep the established [ERR] prefix for warnings/errors (lab export
+    # reads that prefix); routine events still remain in the recent journal.
+    print("[INFO]" if lvl == "info" else "[ERR]", text)
     with state_lock:
-        STATE["errors"].append({"t": time.time(), "msg": text[:550], "ru": ru, "lvl": log_level(text)})
+        STATE["errors"].append({"t": time.time(), "msg": text[:550], "ru": ru, "lvl": lvl})
         if "binance" in text.lower():   # v0.99.726 — kept longer for the lab upload (the 30 above roll over in minutes)
             _BN_ERRORS.append({"t": int(time.time()), "msg": text[:400]})
     _network_note(text)
+
+
+# Diagnostics only; never write into a trading record or change retry timing.
+_PARTIAL_JOURNAL_LOCK = threading.Lock()
+_PARTIAL_JOURNAL_SEEN = {}
+
+
+def _journal_partial_failure(operation, trade, result):
+    """Same unresolved response at most every 5 minutes per trade/reason.
+    New/different failures appear immediately; success path is untouched."""
+    try:
+        raw = str(result)[:300]
+        key = (operation, str(trade.get("symbol")), str(trade.get("id") or trade.get("entry_order_id")), raw)
+        now = time.monotonic()
+        with _PARTIAL_JOURNAL_LOCK:
+            last = _PARTIAL_JOURNAL_SEEN.get(key)
+            if last is not None and now - last < 300:
+                return
+            _PARTIAL_JOURNAL_SEEN.pop(key, None)
+            _PARTIAL_JOURNAL_SEEN[key] = now
+            while len(_PARTIAL_JOURNAL_SEEN) > 256:
+                _PARTIAL_JOURNAL_SEEN.pop(next(iter(_PARTIAL_JOURNAL_SEEN)))
+        log_error(f"{operation} {trade.get('symbol')}: не подтверждено — {raw}")
+    except Exception:
+        # Logging failure must not interrupt safeguarding a position.
+        pass
 
 
 def _journal_network_recovered(prefix, started, kind):
@@ -34473,6 +34605,7 @@ def emx_part_tick():
         try:
             note = part_take_on_exchange("emw", t, float(t["part_f"]))
             if not _strategy_partial_ok(note):
+                _journal_partial_failure("ema partial", t, note)
                 continue
             with _emx_lock:
                 t["part_done"] = True
@@ -37938,7 +38071,7 @@ def cas_part_tick():
             ok = (note.get("ok") is True if isinstance(note, dict)
                   else bool(note) and note != "no position")
             if not ok:
-                log_error(f"cascade partial {t['symbol']}: не подтверждено — {note}")
+                _journal_partial_failure("cascade partial", t, note)
                 continue
             with _cas_lock:
                 t["part_done"] = True
@@ -38670,6 +38803,7 @@ def smc_be_tick():
                 continue
             note = part_take_on_exchange("smc", t, 0.0)
             if not _strategy_partial_ok(note):
+                _journal_partial_failure("smc break-even", t, note)
                 continue
             with _smc_lock:
                 t["be_done"] = True
@@ -47638,6 +47772,7 @@ def rbx_half_tick():
             else:
                 ok, note = bool(result and result != "no position"), str(result or "")
             if not ok:
+                _journal_partial_failure("rbx partial", t, result)
                 continue
             with _rbx_lock:
                 t["half_done" if half else "part_done"] = True

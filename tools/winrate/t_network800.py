@@ -1,5 +1,5 @@
 """Regression tests for network alert debounce; no exchange or Telegram calls."""
-import ast
+import ast, math
 from collections import deque
 from pathlib import Path
 import re
@@ -12,12 +12,12 @@ src = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().paren
 tree = ast.parse(src.read_text())
 names = {"_NETWORK_ERROR_MARKERS", "_network_error_lock", "_network_public", "_network_private",
          "_NETWORK_LABELS", "_network_service", "_network_note", "_network_probe",
-         "_network_check", "_network_signed_result", "_LVL_INFO", "_LVL_WARN", "log_level"}
+         "_network_check", "_network_signed_result", "_LVL_INFO", "_LVL_WARN", "_journal_known_outcome", "log_level"}
 nodes = [n for n in tree.body if
          (isinstance(n, ast.FunctionDef) and n.name in names) or
          (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in names for t in n.targets))]
 out = []
-ns = dict(deque=deque, threading=threading, time=time, re=re,
+ns = dict(deque=deque, threading=threading, time=time, re=re, math=math,
           TELEGRAM_ALERTS_NETWORK=True, NETWORK_ALERT_THRESHOLD=5, NETWORK_ALERT_WINDOW_SEC=600,
           NETWORK_ALERT_CONFIRM_SEC=120, BNF_BASE="https://fapi.binance.com", GATE_BASE="https://api.gateio.ws/api/v4",
           send_telegram=lambda msg, category: out.append((msg, category)))

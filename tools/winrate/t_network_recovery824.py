@@ -8,7 +8,7 @@ from types import SimpleNamespace
 src=Path(sys.argv.pop(1) if len(sys.argv)>1 else "vp_poc_screener.py").read_text()
 tree=ast.parse(src)
 names={"_NETWORK_ERROR_MARKERS","_ERR_MODULES","_ERR_PROCESS","_ERR_CAUSES","_ERR_MODE_LABELS",
-       "_LVL_INFO","_LVL_WARN","log_level","error_to_russian","_errors_with_ru","log_error",
+       "_LVL_INFO","_LVL_WARN","_journal_known_outcome","log_level","error_to_russian","_errors_with_ru","log_error",
        "_journal_network_recovered","_journal_positions_recovered","_journal_candles_recovered",
        "binance_recent","bnf_positions","dlm_bn_tick","api_errors"}
 nodes=[]
