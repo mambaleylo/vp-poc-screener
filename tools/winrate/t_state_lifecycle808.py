@@ -7,7 +7,7 @@ from unittest.mock import patch
 warnings.simplefilter("ignore",SyntaxWarning)
 ap=argparse.ArgumentParser();ap.add_argument("source",nargs="?",default=str(Path(__file__).resolve().parents[2]/"vp_poc_screener.py"));ap.add_argument("--baseline",action="store_true");a=ap.parse_args()
 tree=ast.parse(Path(a.source).read_text());base=a.baseline
-names={"boot_clear","_state_lock","state_saver","state_write","state_read","bno_load","bno_save","_bno_reserved","_zm_bn_reserved","zones_save","zones_load","zones_auto_on","_zones_outbox_save","zones_outbox_load","_outbox_note","_outbox_valid","save_everything_before_exit","exchange_op","exchange_guarded","exchange_quiesce","_exchange_resume","_boot_read","_boot_write","_file_version","boot_guard","self_update_download","self_restart","_autostart_handover","_zm_bn_serialized"}
+names={"boot_clear","_state_lock","state_saver","state_write","state_read","bno_load","bno_save","_bno_reserved","_zm_bn_reserved","zones_save","zones_load","zones_auto_on","_zones_outbox_save","zones_outbox_load","_outbox_note","_outbox_valid","save_everything_before_exit","exchange_op","exchange_guarded","exchange_quiesce","_exchange_resume","_boot_read","_boot_write","_file_version","boot_guard","self_update_download","self_restart","_instance_execv","_autostart_handover","_zm_bn_serialized"}
 assign={"EXCH_QUIET_SEC","_XOP","_SELF_RESTART_LOCK","_SELF_RESTART_SCHEDULE","_STATE_IO","_zones_ready","_zones_save_seq","_zones_save_lock","_zones_lock","_zones_outbox","_zones_outbox_lock","_zones_outbox_io","_zones_outbox_loaded","_zones_outbox_diag","ZONES","_UPDATE_INSTALL_LOCK","BOOT_OK_SEC","BOOT_FAILS","BOOT_UPD_SEC","BOOT_LOOP_SEC"}
 nodes=[]
 for n in tree.body:
@@ -22,7 +22,7 @@ def fixture(d):
   BNO_FILE=str(d/"bno.json"),ZONES_FILE=str(d/"zones.json"),ZONES_OUTBOX_FILE=str(d/"out.json"),BOOT_FILE=str(d/"bot.boot"),
   _BNO={"pos":{}},_bno_lock=threading.Lock(),_zm_bn_lock=threading.RLock(),_telegram_send_queue=queue.Queue(),
   APP_VERSION="0.99.807",SELF_UPDATE_RAW_AT="mock/{sha}",RESTART_NOTE_FILE=str(d/"restart.json"),AUTOTRADE_ENABLED_ZONES_ZM=True,
-  BINANCE_MIGRATED_LIVE=True,AUTOTRADE_DRY_RUN=False,AUTOTRADE_ENABLED_ZONES=True,AUTOTRADE_ENABLED_ZONES_OWN=True)
+  BINANCE_MIGRATED_LIVE=True,AUTOTRADE_DRY_RUN=False,AUTOTRADE_ENABLED_ZONES=True,AUTOTRADE_ENABLED_ZONES_OWN=True,_INSTANCE_FD=None,_INSTANCE_ENV="_INSTANCE_TEST")
  logs=[];notes=[];g.update(log_error=logs.append,_state_note=notes.append,tg_outbox_push=notes.append,notes=notes,logs=logs)
  exec(isolated,g)
  return g
@@ -103,14 +103,21 @@ try:
     ck("exchange admission precedes venue lock "+node.name,ast.unparse(node.decorator_list[0])=="exchange_guarded")
   # Handover cannot compete with exec, and releases on a successful spawn that never takes over.
   g3=fixture(testdir("handover"));seen=[];delays=[]
-  g3.update(time=NS(time=time.time,sleep=delays.append),subprocess=NS(DEVNULL=None,Popen=lambda *_a,**_kw:seen.append("spawn")))
+  clock=[0.]
+  def handover_sleep(n):delays.append(n);clock[0]+=n
+  def handover_spawn(*_a,**_kw):
+   seen.append("spawn")
+   return NS(pid=444,poll=lambda:None)
+  g3.update(time=NS(time=time.time,monotonic=lambda:clock[0],sleep=handover_sleep),
+            subprocess=NS(DEVNULL=None,Popen=handover_spawn),_instance_birth=lambda pid:"123",
+            _restart_json_read=lambda p:None)
   g3["exchange_quiesce"]=lambda sec,hold=False:seen.append(("drain",hold)) or True
   g3["save_everything_before_exit"]=lambda:seen.append("flush") or True
   g3["_exchange_resume"]=lambda:seen.append("resume")
   p3={"off":str(D/"not-off"),"keep":"fake.sh"}
   with g3["_SELF_RESTART_LOCK"]:
    ck("handover blocked while another restart executing",not g3["_autostart_handover"](p3) and not seen)
-  ck("replacement never arrived: old process resumed at bounded deadline",not g3["_autostart_handover"](p3) and seen==[("drain",True),"flush","spawn","resume"] and delays==[2,60] and not g3["_SELF_RESTART_LOCK"].locked())
+  ck("replacement never arrived: old process resumed at bounded deadline",not g3["_autostart_handover"](p3) and seen==[("drain",True),"flush","spawn","resume"] and delays[0]==2 and all(x==.2 for x in delays[1:]) and 15<=sum(delays[1:])<15.3 and not g3["_SELF_RESTART_LOCK"].locked())
   # An external stop racing the delayed resume owns the closed gate.
   g["_XOP"]["terminating"]=True;g["_XOP"]["stop"]=float("inf");g["_exchange_resume"]()
   ck("SIGTERM admission cannot be reopened by delayed handover",g["_XOP"]["stop"]==float("inf"))

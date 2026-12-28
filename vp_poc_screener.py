@@ -44,6 +44,104 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait, FIRST_COMPLETED, TimeoutError as FutureTimeoutError
 
 
+# One trading server per installation, locked before boot counters/state/threads.
+# No PID is killed merely because a second start was attempted.
+_INSTANCE_FD = None
+_INSTANCE_ENV = "_VP_INSTANCE_FD"
+_INSTANCE_BUSY_EXIT = 75
+
+
+def _instance_birth(pid):
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return rest[19] if rest[0] != "Z" else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _instance_other_servers(path):
+    """Migration guard for older, not yet lock-aware copies at this exact path."""
+    found = []
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return found
+    for pid in pids:
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = [x.decode("utf-8", "replace") for x in f.read().split(b"\0") if x]
+            if not args or "python" not in os.path.basename(args[0]) or "--calc-worker" in args:
+                continue
+            for arg in args[1:3]:
+                if os.path.basename(arg) != os.path.basename(path):
+                    continue
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+                if os.path.realpath(os.path.join(cwd, arg)) == path:
+                    found.append(int(pid))
+                    break
+        except OSError:
+            continue
+    return found
+
+
+def _instance_claim(path=None):
+    global _INSTANCE_FD
+    import fcntl
+    if _INSTANCE_FD is not None:
+        return True
+    path = os.path.realpath(path or __file__)
+    lock = path + ".instance.lock"
+    inherited = os.environ.pop(_INSTANCE_ENV, "")
+    if inherited.isdigit():
+        fd = int(inherited)
+        try:
+            a, b = os.fstat(fd), os.stat(lock)
+            if fd > 2 and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(fd, False)
+                _INSTANCE_FD = fd
+                return True
+        except OSError:
+            pass
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        # Simultaneous contenders exit quickly after failing flock. Wait
+        # briefly for those to disappear; never terminate an older live copy.
+        deadline = time.monotonic() + 2
+        while _instance_other_servers(path):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.1)
+        os.set_inheritable(fd, False)
+        _INSTANCE_FD = fd
+        return True
+    finally:
+        if _INSTANCE_FD != fd:
+            os.close(fd)
+
+
+def _instance_execv(executable, argv):
+    # Keep the same lock across the intentional os.execv; other FDs retain
+    # their existing close-on-exec behaviour. On exec failure restore CLOEXEC.
+    fd = _INSTANCE_FD
+    try:
+        if fd is not None:
+            os.set_inheritable(fd, True)
+            os.environ[_INSTANCE_ENV] = str(fd)
+        os.execv(executable, argv)
+    finally:
+        os.environ.pop(_INSTANCE_ENV, None)
+        if fd is not None:
+            os.set_inheritable(fd, False)
+
+
 # v0.99.791 — a new version that cannot start is rolled back (the user: "живучесть при перезапусках"). This block runs before
 # anything else of the bot. Each start is counted in <bot>.boot; a start that lives BOOT_OK_SEC, and every deliberate stop
 # (/update, /restart, pkill, another copy), clears the count. BOOT_FAILS starts in a row that died early, right after an update
@@ -106,7 +204,7 @@ def boot_guard(me=None, restart=None, now=None):
         os.replace(bak, me)
         _boot_write({"fails": 0, "bad": ver, "rolled": {"t": int(now), "from": ver, "to": old}})
         print(f"[ERR] boot guard: v{ver} died {d.get('fails')} times at the start — back to v{old}", flush=True)
-        (restart or (lambda: os.execv(sys.executable, [sys.executable] + sys.argv)))()
+        (restart or (lambda: _instance_execv(sys.executable, [sys.executable] + sys.argv)))()
         return True
     if now - float(d.get("t") or 0) > BOOT_LOOP_SEC:
         d["fails"] = 0   # the start before was long ago (Android stopped Termux, the phone restarted): not a crash loop
@@ -117,6 +215,13 @@ def boot_guard(me=None, restart=None, now=None):
 
 
 if __name__ == "__main__" and "--calc-worker" not in sys.argv:
+    try:
+        if not _instance_claim():
+            print("VP-POC: другая копия уже работает; повторный запуск отклонён.", flush=True)
+            sys.exit(_INSTANCE_BUSY_EXIT)
+    except Exception as _e:
+        print("[ERR] VP-POC: не удалось установить блокировку единственной копии:", _e, flush=True)
+        sys.exit(1)
     try:
         boot_guard()
     except Exception as _e:
@@ -144,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.824"
+APP_VERSION = "0.99.825"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -29570,6 +29675,81 @@ def _extra_marker(cmd):
     return d, os.path.basename((files or words or [cmd])[-1])
 
 
+_KEEPALIVE_CODE = r"""import fcntl, json, os, re, subprocess, sys, tempfile, time
+bot, keep, pidfile, off, log = sys.argv[1:6]
+ready = keep + ".ready"
+def atomic_text(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=".vp-keep-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        try: os.unlink(tmp)
+        except FileNotFoundError: pass
+def birth(pid):
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            rest = f.read().rsplit(")",1)[1].split()
+        return rest[19] if rest[0] != "Z" else None
+    except (OSError, ValueError, IndexError):
+        return None
+fd = os.open(os.path.realpath(bot) + ".keepalive.lock", os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+if os.path.exists(off):
+    sys.exit(0)
+atomic_text(pidfile, str(os.getpid()) + "\n")
+token = os.environ.pop("_VP_HANDOVER_TOKEN", "")
+oldpid = os.environ.pop("_VP_HANDOVER_PID", "")
+oldbirth = os.environ.pop("_VP_HANDOVER_BIRTH", "")
+if token:
+    if not re.fullmatch("[0-9a-f]{32}", token) or not oldpid.isdigit() or not oldbirth or birth(int(oldpid)) != oldbirth:
+        sys.exit(1)
+    atomic_text(ready, json.dumps({"pid":os.getpid(),"token":token}))
+    deadline = time.monotonic() + 70
+    while birth(int(oldpid)) == oldbirth:
+        if os.path.exists(off) or time.monotonic() >= deadline:
+            sys.exit(0)
+        time.sleep(.2)
+    # The predecessor has actually ended; the server's independent lock is
+    # still authoritative. This supervisor never sends a process signal.
+last = None
+while not os.path.exists(off):
+    try:
+        if os.path.getsize(log) > 5000000: os.replace(log, log + ".1")
+    except OSError: pass
+    env = os.environ.copy()
+    for k in ("_VP_KEEP_EXIT_CODE", "_VP_KEEP_EXIT_AT", "_VP_HANDOVER_NOTE_TOKEN", "_VP_INSTANCE_FD"):
+        env.pop(k, None)
+    if token:
+        env["_VP_HANDOVER_NOTE_TOKEN"] = token
+        token = ""
+    if last is not None:
+        env["_VP_KEEP_EXIT_CODE"], env["_VP_KEEP_EXIT_AT"] = str(last[0]), str(last[1])
+    with open(log, "a", buffering=1) as f:
+        print("=== start", time.strftime("%Y-%m-%d %H:%M:%S"), file=f)
+        try:
+            rc = subprocess.run([sys.executable,bot], cwd=os.path.dirname(bot), env=env,
+                                stdout=f, stderr=subprocess.STDOUT, check=False).returncode
+        except OSError as e:
+            print("=== launch failed:", type(e).__name__, file=f)
+            last = None
+        else:
+            last = (rc, time.time())
+            print("=== stopped", time.strftime("%Y-%m-%d %H:%M:%S"), "returncode=",rc, file=f)
+            if rc == 75:  # already running; don't create a competing restart loop
+                break
+    for _ in range(10):
+        if os.path.exists(off): break
+        time.sleep(1)
+"""
+
+
 def _autostart_scripts(p):
     sh = shutil.which("sh") or "/bin/sh"
     ex = ""
@@ -29587,17 +29767,9 @@ def _autostart_scripts(p):
     port = int(os.environ.get("VP_PORT", 8080)); py = sys.executable
     extras = ex
     keep = f"""#!{sh}
-# VP-POC: the bot again 10 s after it stops (written by the bot, v0.99.721 — the button «🔁 Автозапуск»)
+# VP-POC keepalive guard v0.99.825 — one supervisor, actual child exit status
 cd "{p['dir']}" || exit 1
-echo $$ > "{p['pid']}"
-while true; do
-  [ -f "{p['off']}" ] && exit 0
-  if [ -f "{p['log']}" ] && [ "$(wc -c < "{p['log']}")" -gt 5000000 ]; then mv -f "{p['log']}" "{p['log']}.1"; fi
-  echo "=== start $(date)" >> "{p['log']}"
-  "{py}" "{p['bot']}" >> "{p['log']}" 2>&1
-  echo "=== stopped $(date), again in 10 s" >> "{p['log']}"
-  sleep 10
-done
+exec {_sh_q(py)} -c {_sh_q(_KEEPALIVE_CODE)} {_sh_q(p['bot'])} {_sh_q(p['keep'])} {_sh_q(p['pid'])} {_sh_q(p['off'])} {_sh_q(p['log'])}
 """
     check = f"""#!{sh}
 # VP-POC: start the keepalive loop unless the bot answers (Termux:Boot after the phone starts, termux-job-scheduler every 15 min)
@@ -29605,7 +29777,7 @@ command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock
 cd "{p['dir']}" || exit 1
 [ -f "{p['off']}" ] && exit 0
 {extras}"{py}" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:{port}/api/health', timeout=8)" >/dev/null 2>&1 && exit 0
-if [ -f "{p['pid']}" ] && kill -0 "$(cat "{p['pid']}")" 2>/dev/null; then exit 0; fi
+# The supervisor's atomic lock, not a stale PID or racing probe, owns startup.
 nohup {sh} "{p['keep']}" >/dev/null 2>&1 &
 """
     boot = f"""#!{sh}
@@ -29736,15 +29908,32 @@ def _autostart_handover(p):
             return False
         if os.path.exists(p["off"]) or _XOP.get("terminating"):
             return False
-        subprocess.Popen([shutil.which("sh") or "/bin/sh", p["keep"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-        # Normally the replacement SIGTERMs this process before this delay ends.
-        # If it cannot, restore service instead of stranding the old process.
-        time.sleep(60)
-        if not _XOP.get("terminating"):
-            msg = "Автозапуск: новая копия не приняла управление за минуту; текущая копия продолжает работать."
-            log_error(msg)
-            tg_outbox_push("⚠️ " + msg)
+        token = os.urandom(16).hex()
+        birth = _instance_birth(os.getpid())
+        if not birth:
+            raise RuntimeError("не удалось подтвердить текущий процесс")
+        env = dict(os.environ, _VP_HANDOVER_TOKEN=token, _VP_HANDOVER_PID=str(os.getpid()), _VP_HANDOVER_BIRTH=birth)
+        replacement = subprocess.Popen([shutil.which("sh") or "/bin/sh", p["keep"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True, env=env)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and replacement.poll() is None:
+            if os.path.exists(p["off"]) or _XOP.get("terminating"):
+                return False
+            try:
+                ready = _restart_json_read(p["keep"] + ".ready")
+            except Exception:
+                ready = None
+            if isinstance(ready, dict) and ready.get("pid") == replacement.pid and ready.get("token") == token:
+                # Durable state already flushed; replacement holds its own
+                # supervisor lock and waits for this exact process to end.
+                _restart_write_note("handover", "autostart", token)
+                if replacement.poll() is None and not os.path.exists(p["off"]) and not _XOP.get("terminating"):
+                    os._exit(0)
+                return False
+            time.sleep(.2)
+        msg = "Автозапуск: новый сторож не подтвердил готовность; текущая копия продолжает работать."
+        log_error(msg)
+        tg_outbox_push("⚠️ " + msg)
         return False
     except Exception as e:
         log_error(f"autostart takeover: {e}")
@@ -29754,15 +29943,53 @@ def _autostart_handover(p):
         _SELF_RESTART_LOCK.release()
 
 
+def _autostart_script_write(path, text):
+    fd, tmp = tempfile.mkstemp(prefix=".vp-autostart-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _autostart_refresh_generated():
+    """Upgrade the generated files, not the running supervisor or settings."""
+    p = _autostart_paths()
+    if os.path.exists(p["off"]) or not os.path.isfile(p["keep"]) or not os.path.isfile(p["check"]):
+        return
+    try:
+        with open(p["keep"]) as f:
+            old_keep = f.read()
+        with open(p["check"]) as f:
+            old_check = f.read()
+        if not any(mark in old_keep for mark in ("# VP-POC: the bot again 10 s after it stops",
+                                              "# VP-POC keepalive guard v0.99.825")) or "# VP-POC: start the keepalive loop unless the bot answers" not in old_check:
+            return
+        if "# VP-POC keepalive guard v0.99.825" in old_keep and "# The supervisor's atomic lock" in old_check:
+            return
+        sc = _autostart_scripts(p)
+        # Old check is compatible with the guarded keeper; install the
+        # keeper first so a partial migration never launches unguarded loops.
+        _autostart_script_write(p["keep"], sc["keep"])
+        _autostart_script_write(p["check"], sc["check"])
+    except Exception as e:
+        log_error(f"autostart refresh: {e}")
+
+
 def autostart_set(on):
     """-> the status (+ "restart": the bot moves under the keepalive loop now)"""
     p = _autostart_paths()
     if on:
         sc = _autostart_scripts(p)
         for k in ("keep", "check"):
-            with open(p[k], "w") as f:
-                f.write(sc[k])
-            os.chmod(p[k], 0o755)
+            _autostart_script_write(p[k], sc[k])
         try:
             os.makedirs(os.path.dirname(p["boot"]), exist_ok=True)
             with open(p["boot"], "w") as f:
@@ -30198,6 +30425,9 @@ RESTART_HISTORY_FILE = os.environ.get("VP_RESTART_HISTORY_FILE", "vp_restart_his
 RESTART_HISTORY_LIMIT = 30
 _RESTART_EXEC_ENV = "_VP_RESTART_EXEC_TOKEN"
 _RESTART_EXEC_TOKEN = os.environ.pop(_RESTART_EXEC_ENV, "")
+_RESTART_KEEP_EXIT = os.environ.pop("_VP_KEEP_EXIT_CODE", "")
+_RESTART_KEEP_AT = os.environ.pop("_VP_KEEP_EXIT_AT", "")
+_RESTART_HANDOVER_TOKEN = os.environ.pop("_VP_HANDOVER_NOTE_TOKEN", "")
 _restart_history = []
 _restart_history_error = None
 _restart_history_recorded = False
@@ -30322,6 +30552,11 @@ def _restart_start_record():
                          detail=LOOP_LABELS.get(loop, loop) if loop else None)
         if entry["confirmed"]:
             entry.update(previous_version=_restart_good_version(note.get("old")), elapsed_sec=elapsed)
+    elif (keepalive and _RESTART_HANDOVER_TOKEN and note.get("why") == "handover"
+          and note.get("token") == _RESTART_HANDOVER_TOKEN and prev and note.get("start") == prev.get("t")
+          and elapsed is not None):
+        entry.update(reason="manual", label="Передача автозапуску", detail="Плановая передача после сохранения состояния",
+                     confirmed=True, elapsed_sec=elapsed)
     elif (note.get("why") == "signal" and prev and note.get("start") == prev.get("t")
           and elapsed is not None):
         # SIGTERM was actually received; the source of the signal is unknown.
@@ -30335,6 +30570,24 @@ def _restart_start_record():
         else:
             entry["detail"] = "Есть старый маркер запроса перезапуска, но причина не подтверждена"
 
+    if keepalive and happened_before and entry["reason"] == "unknown":
+        try:
+            rc, stopped = int(_RESTART_KEEP_EXIT), float(_RESTART_KEEP_AT)
+            if -128 <= rc <= 255 and math.isfinite(stopped) and 0 <= started - stopped <= 180:
+                if rc < 0:
+                    import signal
+                    try:
+                        name = signal.Signals(-rc).name
+                    except ValueError:
+                        name = str(-rc)
+                    entry.update(reason="signal", label=f"Остановка сигналом {name}",
+                                 detail="Сторож подтвердил сигнал завершения; инициатор неизвестен", elapsed_sec=int(started-stopped))
+                else:
+                    entry["detail"] = f"Автозапуск: предыдущий процесс завершился с кодом {rc}; причина неизвестна"
+                    entry["elapsed_sec"] = int(started-stopped)
+                entry["exit_code"] = rc
+        except (ValueError, TypeError, OverflowError):
+            pass
     _restart_history = ([entry] + previous)[:RESTART_HISTORY_LIMIT]
     if history_ok:
         try:
@@ -30664,7 +30917,7 @@ def self_restart(why, delay=1.5, detail=None):
             except Exception:
                 pass
             try:
-                os.execv(sys.executable, [sys.executable] + sys.argv)
+                _instance_execv(sys.executable, [sys.executable] + sys.argv)
             finally:
                 # Failed exec returns to this process; no subsequent startup may
                 # mistake its marker for a confirmed planned restart.
@@ -59714,59 +59967,17 @@ def app_sw():
 # ----------------------------------------------------------------------------
 # Entrypoint
 # ----------------------------------------------------------------------------
-def stop_previous_instances():
-    """v0.99.410 — per user ("у меня 404 версия и ругается на зависший msnr"):
-    a server started before an update kept running next to the new one and
-    kept sending alerts from code that no longer exists. On start, every
-    other running copy of this program (and its calc workers) is stopped
-    first, before the saved state is read, so the old copy can neither
-    alert nor overwrite the state any more."""
-    import signal
-    me = os.getpid()
-    others = []
-    try:
-        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
-    except Exception:
-        return
-    for pid in pids:
-        if pid == me:
-            continue
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                args = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
-        except Exception:
-            continue
-        if any(os.path.basename(a) == "vp_poc_screener.py" for a in args[1:3]) and "python" in os.path.basename(args[0] if args else ""):
-            others.append(pid)
-    if not others:
-        return
-    print(f"stopping a previous copy of the server: pid {others}")
-    for pid in others:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except Exception:
-            pass
-    deadline = time.time() + 25   # v0.99.791 — 10 -> 25 s: the old copy ends its exchange operation in flight and saves
-    while time.time() < deadline and any(os.path.exists(f"/proc/{pid}") for pid in others):
-        time.sleep(0.3)
-    for pid in others:
-        if os.path.exists(f"/proc/{pid}"):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
-
-
 if __name__ == "__main__":
     if "--calc-worker" in sys.argv:   # v0.99.370 — calculation worker process
         calc_worker_main()
         sys.exit(0)
-    stop_previous_instances()   # v0.99.410
+    # The lifetime lock was acquired before boot_guard, imports and state.
     zones_outbox_load()  # other store loads can report safely
     load_state()
     load_neuro_state()
     load_nq_state()
     load_settings()
+    _autostart_refresh_generated()
     load_credentials()
     load_module_credentials()   # v0.99.331
     load_binance_credentials()   # v0.99.684

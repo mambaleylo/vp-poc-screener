@@ -16,7 +16,7 @@ from pathlib import Path
 NAMES = {"_restart_start_record", "_restart_good_version", "_restart_number",
          "restart_history_status_text", "restart_note_on_start", "api_restarts",
          "_restart_write_note", "stall_restart_check", "self_restart", "_on_sigterm",
-         "bot_status_text"}
+         "bot_status_text", "_instance_execv"}
 
 def extract(src):
     tree = ast.parse(src)
@@ -49,6 +49,8 @@ class RestartTests(unittest.TestCase):
                       RESTART_HISTORY_FILE="history", RESTART_NOTE_FILE="note", RESTART_HISTORY_LIMIT=30,
                       _restart_history=[], _restart_history_error=None, _restart_history_recorded=False,
                       _RESTART_EXEC_TOKEN="", _RESTART_EXEC_ENV="_TOKEN",
+                      _RESTART_HANDOVER_TOKEN="", _RESTART_KEEP_EXIT="", _RESTART_KEEP_AT="",
+                      _INSTANCE_FD=None, _INSTANCE_ENV="_INSTANCE_TEST",
                       _restart_json_read=read, _restart_json_write=write,
                       _boot_read=lambda: copy.deepcopy(self.boot),
                       _boot_write=lambda x: self.boot.update(x),
@@ -83,6 +85,42 @@ class RestartTests(unittest.TestCase):
         self.assertTrue(row["keepalive"])
         self.assertFalse(row["confirmed"])
         self.assertIn("не подтверждена", row["detail"])
+    def test_supervisor_signal_code_no_initiator_claim(self):
+        self.start()
+        self.keepalive=True
+        self.g.update(_RESTART_KEEP_EXIT="-9",_RESTART_KEEP_AT=str(self.n+5))
+        row=self.start()
+        self.assertEqual((row["reason"],row["exit_code"]),("signal",-9))
+        self.assertIn("SIGKILL",row["label"])
+        self.assertIn("инициатор неизвестен",row["detail"])
+        self.assertFalse(row["confirmed"])
+    def test_supervisor_numeric_exit_and_stale_evidence(self):
+        self.start()
+        self.keepalive=True
+        self.g.update(_RESTART_KEEP_EXIT="42",_RESTART_KEEP_AT=str(self.n+5))
+        row=self.start()
+        self.assertEqual((row["reason"],row["exit_code"]),("unknown",42))
+        self.assertIn("кодом 42",row["detail"])
+        self.g["_RESTART_KEEP_AT"]="1"
+        row=self.start()
+        self.assertNotIn("exit_code",row)
+        self.assertEqual(row["reason"],"unknown")
+    def test_handover_marker_exact(self):
+        self.start()
+        self.keepalive=True
+        self.marker("handover",token="abc",pid=12)
+        self.g["_RESTART_HANDOVER_TOKEN"]="abc"
+        row=self.start()
+        self.assertTrue(row["confirmed"])
+        self.assertEqual(row["label"],"Передача автозапуску")
+    def test_planned_update_precedes_exit_evidence(self):
+        self.start()
+        self.keepalive=True
+        self.g.update(_RESTART_KEEP_EXIT="-9",_RESTART_KEEP_AT=str(self.n+5))
+        self.marker("update",detail="auto")
+        row=self.start("same")
+        self.assertEqual(row["reason"],"update")
+        self.assertNotIn("exit_code",row)
     def test_manual(self):
         self.start()
         self.marker("restart")
