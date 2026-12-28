@@ -144,7 +144,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.823"
+APP_VERSION = "0.99.824"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3718,6 +3718,8 @@ _ERROR_TRANSLATIONS = (
 # matched on the whole text) + WHAT TO DO when there's anything to do.
 # ============================================================================
 _ERR_MODULES = (   # first match on the leading function name wins
+    ("dlm binance positions", "Чтение позиций ⚡ на Binance"),
+    ("binance 1m", "Свечи Binance 1м"),
     ("dlm binance adopt", "Сверка ⚡ с Binance"),
     ("msnr", "MSNR"), ("lsw", "Sweep"), ("snr", "S/R Zones"), ("prv", "Peak Reversal"), ("emw", "EMA W/M"),
     ("neuro", "Neuro"), ("reconcile", "Сверка позиций на бирже"), ("execute_autotrade", "Автоторговля"),
@@ -3776,7 +3778,7 @@ _ERR_CAUSES = (   # (markers, explanation, advice) — first match wins
     (("GitHub не ответил",), "GitHub временно не ответил на проверку обновления — бот повторит сам через 10 мин", ""),   # v0.99.782 — was «необычная ошибка»
     (("500 Server Error", "502 ", "503 ", "504 ", "Bad Gateway", "Service Unavailable"), "сбой на стороне биржи — обычно временный", ""),
     (("Read timed out", "ReadTimeout", "timed out", "Timeout"), "биржа не ответила вовремя (таймаут)", "обычно временно; если часто — проверь интернет"),
-    (("ConnectionError", "Max retries", "NameResolution", "Connection reset", "Connection aborted", "RemoteDisconnected", "network error"), "нет связи с биржей или интернетом", "проверь интернет на телефоне"),
+    (("ConnectionError", "Max retries", "NameResolution", "Connection reset", "Connection aborted", "RemoteDisconnected", "network error"), "соединение с сервером прервалось или не установилось", "если повторяется — проверь связь"),
     (("JSONDecodeError", "Expecting value"), "биржа прислала непонятный ответ", "обычно временно"),
     (("No space left",), "на телефоне закончилось место", "освободи память"),
     (("Permission denied",), "нет прав на запись файла", ""),
@@ -3811,6 +3813,11 @@ def error_to_russian(text):
             cause, advice = expl, adv
             break
     where = " · ".join(x for x in (module, process) if x) or "Программа"
+    if head_l.startswith("binance 1m "):
+        # These messages use the Binance spelling, without an underscore.
+        m1 = re.fullmatch(r"binance 1m ([A-Z0-9]+)USDT", head)
+        if m1:
+            coin = m1.group(1)
     if coin:
         where += f" · {coin}"
     what = cause or "необычная ошибка (подробности ниже)"
@@ -3877,6 +3884,69 @@ def log_error(msg):
         if "binance" in text.lower():   # v0.99.726 — kept longer for the lab upload (the 30 above roll over in minutes)
             _BN_ERRORS.append({"t": int(time.time()), "msg": text[:400]})
     _network_note(text)
+
+
+def _journal_network_recovered(prefix, started, kind):
+    """Record a later successful *same read*, never an order outcome.
+    Keep the original warning and its level for diagnostics. A newer failure
+    (including one logged while this read was in flight) is not cleared.
+    The bounded journal is only a display aid: no HTTP, storage or Telegram
+    side effects; if the state lock is busy, leave the warning unresolved."""
+    if (kind == "positions" and prefix != "dlm binance positions: ") or (
+            kind == "candles" and not re.fullmatch(r"binance 1m [A-Z0-9]+USDT: ", prefix)) or kind not in ("positions", "candles"):
+        return
+    now = time.time()
+    if not math.isfinite(started) or not math.isfinite(now) or now < started:
+        return
+    if not state_lock.acquire(blocking=False):
+        return
+    try:
+        for e in STATE["errors"]:
+            if not isinstance(e, dict) or e.get("resolved_t") is not None:
+                continue
+            msg = e.get("msg")
+            t = e.get("t")
+            if (not isinstance(msg, str) or not msg.startswith(prefix) or
+                    not isinstance(t, (int, float)) or not math.isfinite(t) or t >= started or
+                    (e.get("lvl") or log_level(msg)) != "warn" or log_level(msg) != "warn" or
+                    not any(mark.lower() in msg.lower() for mark in _NETWORK_ERROR_MARKERS)):
+                continue
+            e.update(resolved_t=now, resolution=kind)
+    finally:
+        state_lock.release()
+
+
+def _journal_positions_recovered(pos, started):
+    # bnf_positions already validates the result. Do not mark malformed or
+    # unknown non-zero position snapshots as a recovered read. Empty dict is
+    # a successful explicit empty response, not a missing response.
+    if not isinstance(pos, dict):
+        return
+    for sym, rows in pos.items():
+        if not isinstance(sym, str) or not sym or not isinstance(rows, list) or not rows:
+            return
+        for r in rows:
+            if not isinstance(r, dict):
+                return
+            amt, entry = float(r.get("amt") or 0), float(r.get("entry") or 0)
+            if (not math.isfinite(amt) or not amt or not math.isfinite(entry) or entry <= 0 or
+                    r.get("pside") not in ("BOTH", "LONG" if amt > 0 else "SHORT")):
+                return
+    _journal_network_recovered("dlm binance positions: ", started, "positions")
+
+
+def _journal_candles_recovered(sym, rows, started):
+    # A cache hit, HTTP 200 with empty/malformed or stale data, or another
+    # symbol is not confirmation. A fresh later response does not prove
+    # the candles from the earlier gap were backfilled or a trade executed.
+    now = time.time()
+    if (not rows or any(not (math.isfinite(t) and math.isfinite(lo) and math.isfinite(hi)
+                            and 0 < lo <= hi) for t, lo, hi in rows)):
+        return
+    latest = max(x[0] for x in rows)
+    if latest <= now - 240 or latest > now + 60:
+        return
+    _journal_network_recovered(f"binance 1m {sym}: ", started, "candles")
 
 
 # ----------------------------------------------------------------------------
@@ -35946,6 +36016,7 @@ def binance_recent(symbol, since):
         unknown=True
         for sym, scl in ((base + "USDT", 1.0), ("1000" + base + "USDT", 1000.0)):
             try:
+                started = time.time()
                 r = requests.get("https://fapi.binance.com/fapi/v1/klines", params={"symbol": sym, "interval": "1m", "limit": 3}, timeout=6)
                 if r.status_code!=200:
                     try:
@@ -35957,6 +36028,10 @@ def binance_recent(symbol, since):
                     break
                 unknown=False
                 rows = [(int(k[0]) // 1000, float(k[3]) / scl, float(k[2]) / scl) for k in r.json()]
+                try:
+                    _journal_candles_recovered(sym, rows, started)
+                except Exception:
+                    pass  # journal display must never affect candle/entry decisions
                 break
             except Exception as e:
                 unknown=False
@@ -44135,6 +44210,10 @@ def dlm_bn_tick(orders, trades):
     except Exception as e:
         log_error(f"dlm binance positions: {e}")
         return False
+    try:
+        _journal_positions_recovered(pos, now)
+    except Exception:
+        pass  # never make a logging failure affect position management
     for o in orders:
         r = o["real"]
         try:
@@ -57375,7 +57454,10 @@ async function _refreshGlobalErrors(_ctx) {
     const data = await _uiGet(_ctx, '/api/errors');
     const errs = data.errors || [];
     // v0.99.782 — the chip by the worst level: red «Ошибки» only for real errors, amber «Предупреждения» for passing outages, grey «События»
-    const nE = errs.filter(e => (e.lvl || 'error') === 'error').length, nW = errs.filter(e => e.lvl === 'warn').length, nI = errs.filter(e => e.lvl === 'info').length;
+    const nE = errs.filter(e => (e.lvl || 'error') === 'error').length,
+          nW = errs.filter(e => e.lvl === 'warn' && !errRecovered(e)).length,
+          nI = errs.filter(e => e.lvl === 'info').length,
+          nR = errs.filter(errRecovered).length;
     const sum = document.getElementById('globalErrorsSum');
     if (sum) {
       sum.className = nE ? 'loss' : (nW ? 'warnTxt' : 'dim');
@@ -57383,7 +57465,9 @@ async function _refreshGlobalErrors(_ctx) {
                              + (nW ? `<span class="dim" style="font-size:var(--fs-xs);">· предупреждения ${nW}</span>` : '')
                              + (nI ? `<span class="dim" style="font-size:var(--fs-xs);">· события ${nI}</span>` : '')
                          : (nW ? `⚠ Предупреждения <span id="globalErrorsCount">${nW}</span>` + (nI ? ` <span class="dim" style="font-size:var(--fs-xs);">· ${nI} событ.</span>` : '')
-                               : `ℹ События <span id="globalErrorsCount">${nI}</span>`);
+                                : (nI ? `ℹ События <span id="globalErrorsCount">${nI}</span>`
+                                      : `✓ Восстановлено <span id="globalErrorsCount">${nR}</span>`));
+      if (nR && (nE || nW || nI)) sum.innerHTML += ` <span class="dim" style="font-size:var(--fs-xs);">· восстановлено ${nR}</span>`;
     }
     document.getElementById('globalErrorsBox').style.display = errs.length ? '' : 'none';   // v0.99.387 — chip only when there are errors
     document.getElementById('globalErrorsList').innerHTML = errs.length
@@ -58968,14 +59052,26 @@ function filterCoinLineHtml(nf, sym) {
   const d = Math.round((pc.wr_a - pc.wr_b) * 10) / 10;
   return `<div style="font-size:var(--fs-sm);" title="${String(f.label).replace(/"/g, '&quot;')}"><span class="dim">🏆 фильтр (тест): ${pc.wr_b}%→${pc.wr_a}% (n=${pc.n_b}→${pc.n_a})</span> <span class="${d > 0 ? 'win' : d < 0 ? 'loss' : 'dim'}">(${d > 0 ? '+' : ''}${d}%)</span></div>`;
 }
+// Only explicitly confirmed later reads can leave the warning counter.
+function errRecovered(e) {
+  return e && e.lvl === 'warn' && typeof e.msg === 'string' &&
+    ((e.resolution === 'positions' && e.msg.startsWith('dlm binance positions: ')) ||
+     (e.resolution === 'candles' && /^binance 1m [A-Z0-9]+USDT: /.test(e.msg))) &&
+    typeof e.t === 'number' && Number.isFinite(e.t) &&
+    typeof e.resolved_t === 'number' && Number.isFinite(e.resolved_t) && e.resolved_t > e.t;
+}
 // v0.99.350 — error row: plain-Russian line first, technical text small below
 function errRowHtml(e) {
   const esc = x => String(x || '').replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const urgent = /ВРУЧНУЮ|СРОЧНО|ПРОВЕРЬ СТОП/.test(e.ru || '');
-  const lv = e.lvl || 'error', tag = {error: '<span class="loss">● ошибка</span>', warn: '<span class="warnTxt">● предупреждение</span>', info: '<span class="dim">● событие</span>'}[lv] || '';   // v0.99.782
-  return `<div style="padding:4px 0;border-bottom:1px solid var(--line);${lv === 'info' ? 'opacity:.75;' : ''}">
-    <div${urgent ? ' class="loss"' : ''}>${tag} ${fmtTime(e.t)} — ${esc(e.ru || e.msg)}</div>
-    ${e.ru ? `<div class="dim" style="font-size:var(--fs-xs);word-break:break-word;">${esc(e.msg)}</div>` : ''}
+  const recovered = errRecovered(e), lv = e.lvl || 'error',
+    tag = recovered ? '<span class="dim">✓ восстановлено</span>' : ({error: '<span class="loss">● ошибка</span>', warn: '<span class="warnTxt">● предупреждение</span>', info: '<span class="dim">● событие</span>'}[lv] || '');
+  const explanation = recovered ? (e.resolution === 'positions'
+    ? 'Повторное чтение позиций прошло успешно; наличие защиты проверяется отдельно.'
+    : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
+  return `<div style="padding:4px 0;border-bottom:1px solid var(--line);${lv === 'info' || recovered ? 'opacity:.85;' : ''}">
+    <div${urgent && !recovered ? ' class="loss"' : ''}>${tag} ${fmtTime(e.t)} — ${recovered ? esc(explanation) + ' (' + fmtDateTime(e.resolved_t) + ')' : esc(e.ru || e.msg)}</div>
+    ${e.ru || recovered ? `<div class="dim" style="font-size:var(--fs-xs);word-break:break-word;">${esc(e.msg)}</div>` : ''}
   </div>`;
 }
 function fmtNum(n) {
