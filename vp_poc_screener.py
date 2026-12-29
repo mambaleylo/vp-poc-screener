@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.826"
+APP_VERSION = "0.99.827"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3950,6 +3950,32 @@ def _journal_known_outcome(text):
             gate = re.fullmatch(r"([0-9]+) of (" + num + r") off, the stop at the entry (" + num + r")", note)
             if gate:
                 return "info", label + ": операция частичного выхода/переноса стопа выполнена по отчёту бота"
+    # First absence / required second observation is part of the normal
+    # close protocol, not a failed close and not proof of a completed close.
+    # Match the exact result and exact producer, including historical rows.
+    m = re.fullmatch(r"(cascade|cas|emw|smc|htf|cfl|neuro|p/r) [A-Za-z0-9_ -]+ " + coin +
+                     r": (?:закрытие не подтверждено — |close not confirmed: )(.+)", t)
+    if m:
+        mod, sym, result = m.groups()
+    else:
+        m = re.fullmatch(r"(rbx) exit waits " + coin + r": (.+)", t)
+        if m:
+            mod, sym, result = m.groups()
+    if m:
+        pending = ("Binance: отсутствие позиции проверяется повторно", "Binance: жду второе подтверждение",
+                   "Binance: повторно проверяю отсутствие позиции", "Binance: жду вторую проверку")
+        label = {"cascade":"Каскад", "cas":"Каскад", "emw":"EMA", "smc":"SMC", "htf":"HTF",
+                 "cfl":"Классика", "neuro":"Neuro", "p/r":"P/R", "rbx":"Пробой"}[mod] + " · " + sym.replace("_USDT","")
+        if any(result == "{'ok': False, 'reason': " + repr(reason) + "}" for reason in pending):
+            return "info", label + ": штатная повторная сверка отсутствия позиции Binance; закрытие пока не подтверждено"
+        return "error", label + ": закрытие не подтверждено; подробности ниже"
+    m = re.fullmatch(r"Binance close verified (cas|emw|smc|htf|cfl|neuro|prv|rbx) " + coin +
+                     r": отсутствие позиции подтверждено", t)
+    if m:
+        mod, sym = m.groups()
+        label = {"cas":"Каскад","emw":"EMA","smc":"SMC","htf":"HTF","cfl":"Классика",
+                 "neuro":"Neuro","prv":"P/R","rbx":"Пробой"}[mod]
+        return "info", label + " · " + sym.replace("_USDT","") + ": повторная сверка Binance завершена; позиция отсутствует. PnL отдельно."
     # The former broad 'time exit'/'close stop' rule hid failures.
     m = re.fullmatch(r"([A-Za-z0-9_/]+) (close stop|time exit) " + coin + r": (.+)", t)
     if not m:
@@ -4095,6 +4121,16 @@ def log_error(msg):
         if "binance" in text.lower():   # v0.99.726 — kept longer for the lab upload (the 30 above roll over in minutes)
             _BN_ERRORS.append({"t": int(time.time()), "msg": text[:400]})
     _network_note(text)
+
+
+def _journal_confirmed_close(mode,t):
+    """Record only after an existing Binance close-confirmation path succeeds.
+    The event reports absence, not a fill price/PnL or protection of other positions."""
+    try:
+        if t.get("real") and t.get("status")=="CLOSED" and trade_exchange(mode,t)=="binance":
+            log_error(f"Binance close verified {mode} {t['symbol']}: отсутствие позиции подтверждено")
+    except Exception:
+        pass
 
 
 # Diagnostics only; never write into a trading record or change retry timing.
@@ -34397,6 +34433,10 @@ def _level_bn_settle(mode, t, now, hold, save, absence_only=False):
         t.update(result)
         for key in ("close_pending","entry_pending","level_exit_signal"):
             t.pop(key,None)
+        try:
+            _journal_confirmed_close(mode,t)
+        except Exception:
+            pass
         if t.get("sel",True):
             label = {"WIN":"Выход по уровню тейка","LOSS":"Выход по уровню стопа","HARD_STOP":"Выход по аварийному уровню",
                      "STOP_CLOSE":"Выход по закрытию свечи","BREAKEVEN":"Выход по уровню безубытка",
@@ -35457,6 +35497,10 @@ def _nx_finish(t, record):
             with _nx_lock:
                 t.clear();t.update(previous)
             return True
+        try:
+            _journal_confirmed_close("neuro",t)
+        except Exception:
+            pass
         try:
             _model_close_notice("neuro",t)
         except Exception as e:
@@ -37284,6 +37328,10 @@ def _prx_finish(t, record):
                 t.clear();t.update(previous)
             return True
         try:
+            _journal_confirmed_close("prv",t)
+        except Exception:
+            pass
+        try:
             _model_close_notice("prv",t)
         except Exception as e:
             log_error(f"prv close notice {t.get('symbol')}: {e}")
@@ -37932,6 +37980,10 @@ def _cas_settle_binance(t, now):
         with _cas_lock:
             t.update(result)
             t.pop("close_pending",None)
+        try:
+            _journal_confirmed_close("cas",t)
+        except Exception:
+            pass
         notify_trade_result("cas",t["symbol"],t["direction"],t.get("entry_real"),None,
                             {"LEVEL_EXIT":"Выход по уровню","EXCHANGE_EXIT":"Выход на бирже"}.get(t["result"],t["result"]),
                             None,real=True,note="Каскад 1ч · закрытие подтверждено; фактический PnL не проверен")
@@ -47581,6 +47633,10 @@ def _rbx_finish(t, outcome):
             t.clear()
             t.update(previous)  # next tick retries persistence, not the already confirmed exchange close
         return False
+    try:
+        _journal_confirmed_close("rbx",t)
+    except Exception:
+        pass
     kind, rr, ex = outcome["result"], outcome.get("r"), outcome.get("exit")
     if kind != "NO_FILL":
         notified_entry = t.get("entry_real") if outcome.get("r_basis") else t.get("entry")
@@ -49698,7 +49754,13 @@ def api_errors():
     depend on Volume Profile being active or even enabled."""
     with state_lock:
         errors = _errors_with_ru(list(STATE["errors"])[-100:])
-    return jsonify({"errors": errors})
+    try:
+        guard = trade_guard_status()
+        age = time.time()-float(guard.get("t") or 0)
+        guard = dict(guard, stale=not math.isfinite(age) or age < 0 or age > TRADE_GUARD_SEC*3)
+    except Exception:
+        guard = {"status":"unknown","stale":True}
+    return jsonify({"errors": errors, "execution_guard":guard})
 
 
 @app.route("/api/status")
@@ -51407,15 +51469,15 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
   #healthDetails { margin-top:6px; font-size:var(--fs-xs); color:var(--tx-2); background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
   header details > summary { list-style:none; }
   header details > summary::-webkit-details-marker { display:none; }
-  #globalErrorsBox, #riskAutotuneBox { margin-top:0 !important; }
-  #globalErrorsBox > summary, #riskAutotuneBox > summary { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:600; background:var(--ctl); border:1px solid var(--line-2); color:var(--tx-2); }
-  #globalErrorsBox > summary.loss { background:var(--neg-bg); color:var(--neg); border-color:var(--neg-line); }
-  #globalErrorsBox > summary.warnTxt { background:var(--warn-bg); color:var(--warn); border-color:var(--warn-line); }
-  #globalErrorsBox { max-width:100%; }
-  #globalErrorsBox > summary { height:auto; min-height:22px; flex-wrap:wrap; row-gap:2px; max-width:100%; }
-  #globalErrorsBox[open], #riskAutotuneBox[open] { flex-basis:100%; }
+  #globalErrorsBox, #riskAutotuneBox, #executionGuardBox { margin-top:0 !important; }
+  #globalErrorsBox > summary, #riskAutotuneBox > summary, #executionGuardBox > summary { display:inline-flex; align-items:center; gap:5px; height:22px; padding:0 8px; border-radius:999px; font-size:var(--fs-xs); font-weight:600; background:var(--ctl); border:1px solid var(--line-2); color:var(--tx-2); }
+  #globalErrorsBox > summary.loss, #executionGuardBox > summary.loss { background:var(--neg-bg); color:var(--neg); border-color:var(--neg-line); }
+  #globalErrorsBox > summary.warnTxt, #executionGuardBox > summary.warnTxt { background:var(--warn-bg); color:var(--warn); border-color:var(--warn-line); }
+  #globalErrorsBox, #executionGuardBox { max-width:100%; }
+  #globalErrorsBox > summary, #executionGuardBox > summary { height:auto; min-height:22px; flex-wrap:wrap; row-gap:2px; max-width:100%; }
+  #globalErrorsBox[open], #riskAutotuneBox[open], #executionGuardBox[open] { flex-basis:100%; }
   .warnTxt { color:var(--m-warn); }   /* v0.99.782 — a warning, not an error */
-  #globalErrorsList, #riskAutotuneLog { background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
+  #globalErrorsList, #riskAutotuneLog, #executionGuardDetails { background:var(--inset); border:1px solid var(--line); border-radius:var(--r-sm); padding:8px 10px; }
 
   /* ---------- tabs ---------- */
   .tabs { display:flex; gap:2px; padding:6px 8px; position:sticky; top:0; z-index:6; background:var(--bg); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); border-bottom:1px solid var(--line); overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch; }
@@ -51750,8 +51812,12 @@ try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', vpT
     <span id="autotradeBanner"></span>
     <span id="healthPill"></span>
     <span id="btPill"></span>
+    <details id="executionGuardBox">
+      <summary id="executionGuardSum" class="warnTxt">Стопы: нет актуальной проверки</summary>
+      <div id="executionGuardDetails" class="dim" style="margin-top:6px;font-size:var(--fs-sm);">Отдельная сверка стопов Binance по позициям бота, не журнал событий.</div>
+    </details>
     <details id="globalErrorsBox" style="display:none;">
-      <summary id="globalErrorsSum" class="loss">⚠ Ошибки <span id="globalErrorsCount">0</span></summary>
+      <summary id="globalErrorsSum" class="loss">Журнал · ⚠ Ошибки <span id="globalErrorsCount">0</span></summary>
       <div id="globalErrorsList" class="dim" style="margin-top:6px;font-size:var(--fs-sm);max-height:300px;overflow-y:auto;"></div>
     </details>
     <details id="riskAutotuneBox" style="display:none;">
@@ -57831,6 +57897,30 @@ async function _refreshSimulator(_ctx) {
 function refreshGlobalErrors(mode) {
   return _uiRunRefresh('GlobalErrors', null, _ctx => _refreshGlobalErrors(_ctx), mode === _uiPoll);
 }
+function renderExecutionGuard(g) {
+  const sum = document.getElementById('executionGuardSum'), detail = document.getElementById('executionGuardDetails');
+  if (!sum || !detail) return;
+  let level = 'warnTxt', label = 'Стопы: нет актуальной проверки', scope = 'Наличие защиты сейчас неизвестно.';
+  const count = k => Number.isSafeInteger(g?.[k]) && g[k] >= 0 ? g[k] : null;
+  if (g?.status === 'disabled') {
+    level = 'dim'; label = 'Сторож стопов: выкл'; scope = 'Проверка защит отключена.';
+  } else if (g && g.stale === false) {
+    const k=count('checked'), m=count('missing'), p=count('pending'), u=count('unknown'), x=count('untracked');
+    if ([k,m,p,u,x].every(n=>n!==null)) {
+      scope = `Сопоставлено и проверено: ${k}. Не проверено: ${u}. Вне учёта бота: ${x}. Это сверка полного стоп-маркета, не факт закрытия позиции.`;
+      if (g.status==='warning' && m>0) { level='loss'; label=`Стопы: нет полного SL ${m}`; }
+      else if (g.status==='checking' && p>0) { label=`Стопы: перепроверка ${p}`; }
+      else if (g.status==='ok' && m===0 && p===0 && u===0) {
+        level='dim'; label=k?`Стопы бота: проверено ${k}`:'Стопы: нет сопоставленных';
+        if (x>0) label += ` · вне учёта ${x}`;
+      } else { label='Стопы: проверка неполная'; }
+      if (Number.isFinite(g.t) && g.t>0) scope += ' Сверка: '+new Date(g.t*1000).toLocaleTimeString('ru-RU')+'.';
+    }
+  }
+  sum.className=level;
+  sum.textContent=label;
+  detail.textContent=scope;
+}
 async function _refreshGlobalErrors(_ctx) {
   // v0.99.256 — universal errors panel, per direct user report that the
   // old embedded-in-Volume-Profile-tab errors list disappears entirely
@@ -57840,6 +57930,7 @@ async function _refreshGlobalErrors(_ctx) {
   // active or which modules are enabled.
   try {
     const data = await _uiGet(_ctx, '/api/errors');
+    renderExecutionGuard(data.execution_guard);
     const errs = data.errors || [];
     // v0.99.782 — the chip by the worst level: red «Ошибки» only for real errors, amber «Предупреждения» for passing outages, grey «События»
     const nE = errs.filter(e => (e.lvl || 'error') === 'error').length,
@@ -57856,13 +57947,15 @@ async function _refreshGlobalErrors(_ctx) {
                                 : (nI ? `ℹ События <span id="globalErrorsCount">${nI}</span>`
                                       : `✓ Восстановлено <span id="globalErrorsCount">${nR}</span>`));
       if (nR && (nE || nW || nI)) sum.innerHTML += ` <span class="dim" style="font-size:var(--fs-xs);">· восстановлено ${nR}</span>`;
+      sum.innerHTML = 'Журнал · ' + sum.innerHTML;
     }
     document.getElementById('globalErrorsBox').style.display = errs.length ? '' : 'none';   // v0.99.387 — chip only when there are errors
     document.getElementById('globalErrorsList').innerHTML = errs.length
       ? errs.slice().reverse().map(errRowHtml).join('')
-      : 'Ошибок нет.';
+      : 'В журнале нет записей.';
   } catch (e) {
-    // best-effort — a failed poll of this panel shouldn't break the rest of the UI
+    // A genuine failed poll cannot leave the previous stop status looking current.
+    if (_uiRelevant(_ctx)) renderExecutionGuard(null);
   }
 }
 
