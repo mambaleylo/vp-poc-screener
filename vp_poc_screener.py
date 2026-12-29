@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.828"
+APP_VERSION = "0.99.829"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -4170,7 +4170,8 @@ def _journal_network_recovered(prefix, started, kind):
     side effects; if the state lock is busy, leave the warning unresolved."""
     if (kind == "positions" and prefix != "dlm binance positions: ") or (
             kind == "candles" and not re.fullmatch(r"binance 1m [A-Z0-9]+USDT: ", prefix)) or (
-            kind == "clock" and prefix != "binance time sync: ") or kind not in ("positions", "candles", "clock"):
+            kind == "clock" and prefix != "binance time sync: ") or (
+            kind == "zones" and prefix != "strong zones Binance snapshot: ") or kind not in ("positions", "candles", "clock", "zones"):
         return
     now = time.time()
     if not math.isfinite(started) or not math.isfinite(now) or now < started:
@@ -27912,23 +27913,38 @@ def _zm_bn_snapshot(symbols):
     if not (BINANCE_API_KEY and BINANCE_API_SECRET):
         out["_why"] = "Binance: нет ключей API — сделки не отправляются на Gate"
         return out
+    started = time.time()
     try:
         positions = bnf_positions()
-        orders = bnf_req("GET", "/fapi/v1/openOrders") or []
-        algos = bnf_req("GET", "/fapi/v1/openAlgoOrders") or []
-        if isinstance(algos, dict):
-            algos = algos.get("orders") or algos.get("rows") or []
-        out.update({"_open": {str(o["orderId"]): o for o in orders if o.get("orderId")},
-                    "_raw_pos": positions, "_algos": algos, "_orders": orders})
+        orders = _tg_order_list(bnf_req("GET", "/fapi/v1/openOrders"))
+        raw_algos = bnf_req("GET", "/fapi/v1/openAlgoOrders")
+        if isinstance(raw_algos, dict) and "orders" in raw_algos and "rows" in raw_algos and raw_algos["orders"] != raw_algos["rows"]:
+            raise ValueError("Binance: противоречивые списки защитных ордеров")
+        algos = _tg_order_list(raw_algos, wrapper=True)
+        if isinstance(raw_algos, dict) and raw_algos.get("total") is not None and int(raw_algos["total"]) != len(algos):
+            raise ValueError("Binance: неполный список защитных ордеров")
+        if any(not o.get("orderId") for o in orders) or any(not o.get("algoId") for o in algos):
+            raise ValueError("Binance: неполная запись ордера")
+        # Publish atomically; a partially read response is unknown, never
+        # an empty list of orders/protection or a recovered connection.
+        mapped = {}
         for sym in set(symbols):
             mp = bn_map_any(sym)
             if mp:
                 bsym, scl = mp
-                out[sym] = [{"size": p["amt"], "entry_price": p["entry"] / scl}
-                            for p in positions.get(bsym, ())]
+                mapped[sym] = [{"size": p["amt"], "entry_price": p["entry"] / scl}
+                               for p in positions.get(bsym, ())]
+        out.update(mapped)
+        out.update({"_open": {str(o["orderId"]): o for o in orders},
+                    "_raw_pos": positions, "_algos": algos, "_orders": orders})
     except Exception as e:
         out["_why"] = f"Binance: не удалось проверить позиции и ордера: {str(e)[:120]}"
         log_error(f"strong zones Binance snapshot: {e}")
+    else:
+        try:
+            _journal_network_recovered("strong zones Binance snapshot: ", started, "zones")
+        except Exception:
+            pass
     return out
 
 def _zm_bn_note(tr, status, detail, lev=None):
@@ -28245,17 +28261,29 @@ def _zm_bn_arm(tr, pos_map, now, want_real, px, nxt):
                     zones_save()
                     return True
         return False
+    # An old WAIT from a failed snapshot is a diagnostic, not an order.
+    # Clear only that exact note after a successful snapshot even if price is
+    # far away, the virtual entry already filled, or new entries are disabled.
+    note = tr.get("autotrade") or {}
+    was_snapshot = note.get("status") == "WAIT" and str(note.get("detail") or "").startswith(
+        "Binance: не удалось проверить позиции и ордера:")
+    recovered = was_snapshot and "_open" in pos_map and "_why" not in pos_map
+    if recovered:
+        tr["autotrade"] = None
     if not want_real:
-        return False
+        return recovered
     if "_open" not in pos_map:
-        return _zm_bn_note(tr, "WAIT", pos_map.get("_why") or "Binance: нет подтверждения позиций")
+        detail = pos_map.get("_why") or "Binance: нет подтверждения позиций"
+        _zm_bn_note(tr, "WAIT", detail)
+        tr["autotrade"]["checked_at"] = now
+        return note.get("status") != "WAIT" or note.get("detail") != detail[:200]
     if not px or not nxt:
-        return False
+        return recovered
     s = 1 if tr["direction"] == "LONG" else -1
     if s * (px - nxt) > 0 and s * (px-nxt)/px*100 <= zones_arm_dist(tr["symbol"], binance=True) and now >= tr.get("arm_skip_at", 0) + 600:
         tr["arm_skip_at"] = now
         return _zm_bn_place(tr, pos_map, now) or True
-    return False
+    return recovered
 
 
 def _zones_real_place(tr):
@@ -54353,7 +54381,13 @@ function zoneRowHtml(z) {
   // v0.99.537 — what the exchange has, in words (it was "биржа: SKIPPED 14x")
   const trL = tr || (z.lead && window._zTr ? window._zTr[z.lead] : null);   // a zone of a ladder: the trade sits on its lead zone
   const realFilled = trL && trL.real && trL.real.legs ? trL.real.legs.reduce((a, l) => a + (l.filled || 0), 0) : 0;
-  const exTxt = !tr || !tr.autotrade ? '' : (realFilled > 0 ? ` · 💰 на бирже: позиция, исполнено ${tr.real.legs.filter(l => (l.filled || 0) > 0).length} из ${tr.real.legs.length} выставленных лимиток, плечо ${tr.real.lev || tr.autotrade.leverage}x`
+  const snapWait = tr && tr.zm && !tr.real && tr.autotrade && tr.autotrade.status === 'WAIT' &&
+    String(tr.autotrade.detail || '').startsWith('Binance: не удалось проверить позиции и ордера:');
+  const safeDetail = v => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const snapTime = snapWait && Number.isFinite(tr.autotrade.checked_at) ? ' (' + zdate(tr.autotrade.checked_at) + ')' : ' (прошлая сверка)';
+  const snapCause = snapWait && /Read timed out|ReadTimeout|timed out/i.test(tr.autotrade.detail) ? 'таймаут сверки' : 'сверка не удалась';
+  const exTxt = snapWait ? ` · <span class="warnTxt" title="${safeDetail(tr.autotrade.detail)}">Binance: ${snapCause}${snapTime}; биржевой статус неизвестен</span>`
+    : !tr || !tr.autotrade ? '' : (realFilled > 0 ? ` · 💰 на бирже: позиция, исполнено ${tr.real.legs.filter(l => (l.filled || 0) > 0).length} из ${tr.real.legs.length} выставленных лимиток, плечо ${tr.real.lev || tr.autotrade.leverage}x`
     : tr.real && !tr.real.done ? ` · на бирже: лимитки стоят (${tr.real.legs.filter(l => !l.done).length} шт.)${tr.autotrade.leverage ? ', плечо ' + tr.autotrade.leverage + 'x' : ''}`
     : ({SKIPPED: ' · на бирже: не открыто', WAIT: ' · на бирже: ждёт', ERROR: ' · на бирже: ошибка', DRY_RUN: ' · бумажная сделка'}[tr.autotrade.status] || ' · на бирже: ' + tr.autotrade.status)
       + (tr.autotrade.detail && tr.autotrade.status !== 'LIMITS' ? ` — ${tr.autotrade.detail}` : ''));
@@ -54363,7 +54397,7 @@ function zoneRowHtml(z) {
   // v0.99.447 — "уже отработала" shows its outcome in R right in the status
   const stTxt = z.status === 'old'
     ? (z.result ? `📜 отработала: <b class="${z.result.r > 0 ? 'win' : 'loss'}">${z.result.r > 0 ? '+' : ''}${z.result.r}R${z.result.pct != null ? ` · ${z.result.pct > 0 ? '+' : ''}${z.result.pct}%` : ''}</b>${z.result.legs ? ` <span class="dim">· лесенка поста, налилось ${z.result.filled}/${z.result.legs}</span>` : ''}` : (z.rules === 'ladder' ? '📜 отработала: лимитки не налились' : z.rules === 'pending' ? '📜 отработала — результат появится после пересчёта истории' : z.rules === 'excl_scale' ? '⚠️ не в статистике: уровни не удалось сопоставить с ценой — скрин распознан неверно' : z.rules === 'excl_past_stop' ? '⚠️ не в статистике: в момент поста цена уже была за стопом зоны' : '📜 отработала: входа не было'))
-    : (z.status === 'in_trade' && trL && trL.legs ? (realFilled > 0 ? '💰 в сделке на бирже' : '📝 в сделке только у бота <span class="dim">(на бирже позиции нет)</span>')
+    : (z.status === 'in_trade' && trL && trL.legs ? (realFilled > 0 ? '💰 в сделке на бирже' : '📝 в сделке по учёту бота <span class="dim">(биржевой вход не подтверждён)</span>')
        : (ZONE_ST[z.status] || z.status)) + (z.status === 'skipped' ? ({dup: ' — тот же сетап уже в работе (пост из нескольких картинок)', scale: ' — уровни не совпадают с ценой', recheck: ' — при перепроверке это пост-отчёт автора, а не сетап'}[z.skip] || '') : '');
   const btn = 'background:var(--ctl);border:none;color:var(--tx);padding:3px 8px;border-radius:var(--r-xs);';
   // v0.99.540 — a zone of another coin than its post (a misread ticker), and closing a ladder by hand
@@ -59555,7 +59589,8 @@ function errRecovered(e) {
   return e && e.lvl === 'warn' && typeof e.msg === 'string' &&
     ((e.resolution === 'positions' && e.msg.startsWith('dlm binance positions: ')) ||
      (e.resolution === 'candles' && /^binance 1m [A-Z0-9]+USDT: /.test(e.msg)) ||
-     (e.resolution === 'clock' && e.msg.startsWith('binance time sync: '))) &&
+     (e.resolution === 'clock' && e.msg.startsWith('binance time sync: ')) ||
+     (e.resolution === 'zones' && e.msg.startsWith('strong zones Binance snapshot: '))) &&
     typeof e.t === 'number' && Number.isFinite(e.t) &&
     typeof e.resolved_t === 'number' && Number.isFinite(e.resolved_t) && e.resolved_t > e.t;
 }
@@ -59569,7 +59604,9 @@ function errRowHtml(e) {
     ? 'Повторное чтение позиций прошло успешно; наличие защиты проверяется отдельно.'
     : e.resolution === 'clock'
       ? 'Новое измерение времени Binance принято; успешное исполнение ордеров этим не подтверждено.'
-      : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
+      : e.resolution === 'zones'
+        ? 'Повторная сверка позиций и ордеров сильных зон прошла успешно; факт исполнения и защиту проверяем отдельно.'
+        : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
   return `<div style="padding:4px 0;border-bottom:1px solid var(--line);${lv === 'info' || recovered ? 'opacity:.85;' : ''}">
     <div${urgent && !recovered ? ' class="loss"' : ''}>${tag} ${fmtTime(e.t)} — ${recovered ? esc(explanation) + ' (' + fmtDateTime(e.resolved_t) + ')' : esc(e.ru || e.msg)}</div>
     ${e.ru || recovered ? `<div class="dim" style="font-size:var(--fs-xs);word-break:break-word;">${esc(e.msg)}</div>` : ''}
