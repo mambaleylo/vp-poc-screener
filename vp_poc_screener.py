@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.829"
+APP_VERSION = "0.99.830"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -31208,6 +31208,8 @@ def bot_status_text():
     elif state=="ok":lines.append(f"Защита Binance: проверено связанных позиций {g.get('checked',0)}; без связи с ботом {g.get('untracked',0)}.")
     elif state=="disabled":lines.append("Защита Binance: сторож выключен.")
     else:lines.append("Защита Binance: актуальное состояние неизвестно.")
+    if state in ("ok","warning","checking") and g.get("untracked_changed"):
+        lines.append(f"Вне проверки: изменились между чтениями {g['untracked_changed']} несопоставленных позиций.")
     lines.append("Фактические позиции и лимитки — /orders.")
     lines.append(restart_history_status_text())
     if queued:lines.append(f"в очереди на отправку: {queued}")
@@ -46098,13 +46100,28 @@ def _tg_stop_coverage(p, orders, algos):
     return "unknown" if ambiguous else "missing"
 
 
+def _tg_guard_algo_rows(raw):
+    """Guard-only completeness validation before unwrapping. Do not change
+    the shared parsers used by trading/position adoption."""
+    if isinstance(raw, dict):
+        if "orders" in raw and "rows" in raw and raw["orders"] != raw["rows"]:
+            raise ValueError("Binance: противоречивые списки защитных ордеров")
+        rows = _tg_order_rows(raw, algo=True)
+        if "total" in raw:
+            total = raw["total"]
+            if type(total) not in (int, str) or not re.fullmatch(r"[0-9]+", str(total)) or int(total) != len(rows):
+                raise ValueError("Binance: неполный список защитных ордеров")
+        return rows
+    return _tg_order_rows(raw, algo=True)
+
+
 def _tg_snapshot():
     """Two position reads around regular/algo orders. Only unchanged positions
     can be judged; incomplete network responses never create an absence alert."""
     first=_tg_positions_raw()
     if first:
         orders=_tg_order_rows(bnf_req("GET","/fapi/v1/openOrders",timeout=8))
-        algos=_tg_order_rows(bnf_req("GET","/fapi/v1/openAlgoOrders",timeout=8),algo=True)
+        algos=_tg_guard_algo_rows(bnf_req("GET","/fapi/v1/openAlgoOrders",timeout=8))
     else:
         orders,algos=[],[]
     second=_tg_positions_raw()
@@ -46114,6 +46131,7 @@ def _tg_snapshot():
     checked={}
     uncertain=set()
     untracked=0
+    untracked_changed=0
     for k,p in stable.items():
         if _tg_owned_match(p,known):
             checked[k]=_tg_stop_coverage(p,orders,algos)
@@ -46125,7 +46143,13 @@ def _tg_snapshot():
         p=second.get(k) or first[k]
         if (p["symbol"],p["side"]) in known:
             uncertain.add(k)
-    return {"positions":all_keys,"checked":checked,"uncertain":uncertain,"untracked":untracked}
+        else:
+            # Observed outside assessed coverage, not proof of an open
+            # position at the end or of missing protection.
+            untracked+=1
+            untracked_changed+=1
+    return {"positions":all_keys,"checked":checked,"uncertain":uncertain,
+            "untracked":untracked,"untracked_changed":untracked_changed}
 
 
 def _tg_evaluate(state, snapshot, now):
@@ -46136,7 +46160,7 @@ def _tg_evaluate(state, snapshot, now):
     notices=[]
     if snapshot is None:
         pending.clear()
-        return {"status":"unknown","checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0,"t":now},notices
+        return {"status":"unknown","checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0,"untracked_changed":0,"t":now},notices
     checked=snapshot["checked"]
     missing={k for k,v in checked.items() if v=="missing"}
     unknown={k for k,v in checked.items() if v=="unknown"}|set(snapshot["uncertain"])
@@ -46163,7 +46187,7 @@ def _tg_evaluate(state, snapshot, now):
     info={"status":"warning" if confirmed else ("checking" if missing else ("unknown" if unknown else "ok")),
           "checked":len(checked)-len({k for k,v in checked.items() if v=="unknown"}),
           "missing":len(confirmed),"pending":len(missing-confirmed),"unknown":len(unknown),
-          "untracked":snapshot["untracked"],"t":now}
+          "untracked":snapshot["untracked"],"untracked_changed":snapshot.get("untracked_changed",0),"t":now}
     return info,notices
 
 
@@ -46182,7 +46206,7 @@ def trade_guard_once():
     if not WATCH_ENABLED or not (BINANCE_API_KEY and BINANCE_API_SECRET):
         with _TRADE_GUARD_LOCK:
             _TRADE_GUARD["status"]={"status":"disabled" if not WATCH_ENABLED else "unknown","t":now,
-                                     "checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0}
+                                     "checked":0,"missing":0,"pending":0,"unknown":0,"untracked":0,"untracked_changed":0}
         return
     try:
         snapshot=_tg_snapshot()
@@ -57958,13 +57982,17 @@ function renderExecutionGuard(g) {
   } else if (g && g.stale === false) {
     const k=count('checked'), m=count('missing'), p=count('pending'), u=count('unknown'), x=count('untracked');
     if ([k,m,p,u,x].every(n=>n!==null)) {
-      scope = `Сопоставлено и проверено: ${k}. Не проверено: ${u}. Вне учёта бота: ${x}. Это сверка полного стоп-маркета, не факт закрытия позиции.`;
+      const changed=count('untracked_changed');
+      scope = `Сопоставлено и проверено: ${k}. Не проверено: ${u}. Вне учёта бота: ${x}.`;
+      if (changed>0 && changed<=x) scope += ` Из них появилось, исчезло или изменилось между чтениями: ${changed}; защита не оценивалась.`;
+      if (g.status==='unknown' && k===0 && m===0 && p===0 && u===0 && x===0) scope = 'Нет полной сверки Binance; количество и защита позиций неизвестны.';
+      scope += ' Это сверка полного стоп-маркета, не факт закрытия позиции.';
       if (g.status==='warning' && m>0) { level='loss'; label=`Стопы: нет полного SL ${m}`; }
       else if (g.status==='checking' && p>0) { label=`Стопы: перепроверка ${p}`; }
       else if (g.status==='ok' && m===0 && p===0 && u===0) {
         level='dim'; label=k?`Стопы бота: проверено ${k}`:'Стопы: нет сопоставленных';
-        if (x>0) label += ` · вне учёта ${x}`;
       } else { label='Стопы: проверка неполная'; }
+      if (x>0) label += ` · вне учёта ${x}`;
       if (Number.isFinite(g.t) && g.t>0) scope += ' Сверка: '+new Date(g.t*1000).toLocaleTimeString('ru-RU')+'.';
     }
   }
@@ -58689,7 +58717,7 @@ async function loadWatch() {   // v0.99.784 — the watchdog: every module's liv
       e.status === 'checking' ? `⏳ нужна повторная проверка: ${e.pending}` :
       e.status === 'ok' ? (e.checked ? `✅ стоп-маркет подтверждён у ${e.checked} отслеживаемых позиций` : 'нет сопоставленных открытых позиций бота') :
       e.status === 'disabled' ? 'выключено' : 'нет полной актуальной проверки';
-    const eLine = `<b>Защитные стопы Binance:</b> ${et}${e.unknown ? ' · не проверено '+e.unknown : ''}${e.untracked ? ' · не сопоставлено с ботом '+e.untracked : ''}${e.t ? ' · '+new Date(e.t*1000).toLocaleTimeString('ru-RU') : ''}<br><br>`;
+    const eLine = `<b>Защитные стопы Binance:</b> ${et}${e.unknown ? ' · не проверено '+e.unknown : ''}${e.untracked ? ' · не сопоставлено с ботом '+e.untracked : ''}${Number.isSafeInteger(e.untracked_changed) && e.untracked_changed>0 ? ' · из них изменились между чтениями '+e.untracked_changed : ''}${e.t ? ' · '+new Date(e.t*1000).toLocaleTimeString('ru-RU') : ''}<br><br>`;
     if (d.err) { el.innerHTML = eLine + `<span class="loss">ошибка статистики: ${d.err}</span>`; return; }
     const mods = Object.values(d.mods || {});
     if (!mods.length) { el.innerHTML = eLine + 'модули ещё загружаются'; return; }
