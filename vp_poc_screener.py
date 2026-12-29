@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.827"
+APP_VERSION = "0.99.828"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -3903,6 +3903,9 @@ def _journal_known_outcome(text):
     t = str(text)
     if len(t) > 550:
         return None
+    # A rejected public clock sample is not a rejected signed order.
+    if t == "binance time sync: неподтверждённое время сервера или ответ дольше 5 с":
+        return "warn", "Binance: измерение времени отклонено (ненадёжный ответ или задержка более 5 с); бот повторит сверку. Если не восстановится, проверьте связь"
     coin = r"([^\s:]{1,40})"
     num = r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?"
     # The helper returns these exact success notes only after the partial
@@ -4166,7 +4169,8 @@ def _journal_network_recovered(prefix, started, kind):
     The bounded journal is only a display aid: no HTTP, storage or Telegram
     side effects; if the state lock is busy, leave the warning unresolved."""
     if (kind == "positions" and prefix != "dlm binance positions: ") or (
-            kind == "candles" and not re.fullmatch(r"binance 1m [A-Z0-9]+USDT: ", prefix)) or kind not in ("positions", "candles"):
+            kind == "candles" and not re.fullmatch(r"binance 1m [A-Z0-9]+USDT: ", prefix)) or (
+            kind == "clock" and prefix != "binance time sync: ") or kind not in ("positions", "candles", "clock"):
         return
     now = time.time()
     if not math.isfinite(started) or not math.isfinite(now) or now < started:
@@ -4180,9 +4184,14 @@ def _journal_network_recovered(prefix, started, kind):
             msg = e.get("msg")
             t = e.get("t")
             if (not isinstance(msg, str) or not msg.startswith(prefix) or
-                    not isinstance(t, (int, float)) or not math.isfinite(t) or t >= started or
-                    (e.get("lvl") or log_level(msg)) != "warn" or log_level(msg) != "warn" or
-                    not any(mark.lower() in msg.lower() for mark in _NETWORK_ERROR_MARKERS)):
+                    not isinstance(t, (int, float)) or not math.isfinite(t) or t >= started):
+                continue
+            # The exact old clock warning could have been persisted as "error"
+            # before v828. Nothing else may override its recorded severity.
+            old_clock = kind == "clock" and msg == "binance time sync: неподтверждённое время сервера или ответ дольше 5 с"
+            if (log_level(msg) != "warn" or
+                    (not old_clock and ((e.get("lvl") or log_level(msg)) != "warn" or
+                     not any(mark.lower() in msg.lower() for mark in _NETWORK_ERROR_MARKERS)))):
                 continue
             e.update(resolved_t=now, resolution=kind)
     finally:
@@ -40701,6 +40710,8 @@ def bnf_time_sync(rejected=None):
             return sample
         if start < _BNF_CLOCK["retry_after"]:
             raise RuntimeError(_BNF_CLOCK["error"])
+        # For journal recovery only; never used to sign requests or measure RTT.
+        wall_started = time.time()
         try:
             r = requests.get(BNF_BASE + "/fapi/v1/time", timeout=5)
             r.raise_for_status()
@@ -40718,6 +40729,12 @@ def bnf_time_sync(rejected=None):
         _BNF_CLOCK.update(sample=sample, retry_after=0.0, error="")
         # For the clock-offset diagnostic only, never for signing or TTL.
         _BNF["offset"] = server_ms - time.time() * 1000
+        # Only an accepted fresh time sample can resolve its old probe warnings.
+        # Do not resolve signed request rejection (-1021), order or stop errors.
+        try:
+            _journal_network_recovered("binance time sync: ", wall_started, "clock")
+        except Exception:
+            pass
         return sample
 
 
@@ -59537,7 +59554,8 @@ function filterCoinLineHtml(nf, sym) {
 function errRecovered(e) {
   return e && e.lvl === 'warn' && typeof e.msg === 'string' &&
     ((e.resolution === 'positions' && e.msg.startsWith('dlm binance positions: ')) ||
-     (e.resolution === 'candles' && /^binance 1m [A-Z0-9]+USDT: /.test(e.msg))) &&
+     (e.resolution === 'candles' && /^binance 1m [A-Z0-9]+USDT: /.test(e.msg)) ||
+     (e.resolution === 'clock' && e.msg.startsWith('binance time sync: '))) &&
     typeof e.t === 'number' && Number.isFinite(e.t) &&
     typeof e.resolved_t === 'number' && Number.isFinite(e.resolved_t) && e.resolved_t > e.t;
 }
@@ -59549,7 +59567,9 @@ function errRowHtml(e) {
     tag = recovered ? '<span class="dim">✓ восстановлено</span>' : ({error: '<span class="loss">● ошибка</span>', warn: '<span class="warnTxt">● предупреждение</span>', info: '<span class="dim">● событие</span>'}[lv] || '');
   const explanation = recovered ? (e.resolution === 'positions'
     ? 'Повторное чтение позиций прошло успешно; наличие защиты проверяется отдельно.'
-    : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
+    : e.resolution === 'clock'
+      ? 'Новое измерение времени Binance принято; успешное исполнение ордеров этим не подтверждено.'
+      : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
   return `<div style="padding:4px 0;border-bottom:1px solid var(--line);${lv === 'info' || recovered ? 'opacity:.85;' : ''}">
     <div${urgent && !recovered ? ' class="loss"' : ''}>${tag} ${fmtTime(e.t)} — ${recovered ? esc(explanation) + ' (' + fmtDateTime(e.resolved_t) + ')' : esc(e.ru || e.msg)}</div>
     ${e.ru || recovered ? `<div class="dim" style="font-size:var(--fs-xs);word-break:break-word;">${esc(e.msg)}</div>` : ''}
