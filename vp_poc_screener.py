@@ -249,7 +249,7 @@ RETRYABLE_NETWORK_EXCEPTIONS = (requests.exceptions.ConnectionError, requests.ex
                                  requests.exceptions.ChunkedEncodingError)
 from flask import Flask, jsonify, request, Response
 
-APP_VERSION = "0.99.830"
+APP_VERSION = "0.99.831"
 
 # v0.99.791 — the bundle's state files (the user: "проверку на стабильность и сохранение данных, живучесть при перезапусках"; the
 # check — tools/winrate/t_state_safe.py — broke every one of them three ways): (1) the modules save from several threads (⚡: its
@@ -4171,7 +4171,10 @@ def _journal_network_recovered(prefix, started, kind):
     if (kind == "positions" and prefix != "dlm binance positions: ") or (
             kind == "candles" and not re.fullmatch(r"binance 1m [A-Z0-9]+USDT: ", prefix)) or (
             kind == "clock" and prefix != "binance time sync: ") or (
-            kind == "zones" and prefix != "strong zones Binance snapshot: ") or kind not in ("positions", "candles", "clock", "zones"):
+            kind == "zones" and prefix != "strong zones Binance snapshot: ") or (
+            kind == "range_candles" and not re.fullmatch(r"binance klines [A-Z0-9]+USDT [1-9][0-9]*[mhdwM]: ", prefix)) or (
+            kind == "range_legacy" and not re.fullmatch(r"binance klines [A-Z0-9]+USDT: ", prefix)) or kind not in (
+                "positions", "candles", "clock", "zones", "range_candles", "range_legacy"):
         return
     now = time.time()
     if not math.isfinite(started) or not math.isfinite(now) or now < started:
@@ -4216,6 +4219,27 @@ def _journal_positions_recovered(pos, started):
                     r.get("pside") not in ("BOTH", "LONG" if amt > 0 else "SHORT")):
                 return
     _journal_network_recovered("dlm binance positions: ", started, "positions")
+
+
+def _journal_range_recovered(sym, interval, start, end, rows, started):
+    """Fresh successful range request: transport only, not proof of a missed signal.
+    Even a historical time window can be a valid request; validate the returned
+    candle times against that window, prices and strictly increasing opens."""
+    if not rows or not re.fullmatch(r"[1-9][0-9]*[mhdwM]", interval):
+        return
+    prev = None
+    now = time.time()
+    for row in rows:
+        t, o, h, l, c = (row[k] for k in ("time", "open", "high", "low", "close"))
+        if (not all(math.isfinite(v) for v in (t, o, h, l, c)) or
+                not int(start) <= t <= min(int(end), now + 60) or
+                (prev is not None and t <= prev) or not 0 < l <= min(o, c) <= max(o, c) <= h):
+            return
+        prev = t
+    _journal_network_recovered(f"binance klines {sym} {interval}: ", started, "range_candles")
+    # Legacy warnings recorded no interval; the same symbol's range endpoint
+    # responded, but the old exact request cannot be identified.
+    _journal_network_recovered(f"binance klines {sym}: ", started, "range_legacy")
 
 
 def _journal_candles_recovered(sym, rows, started):
@@ -36450,6 +36474,7 @@ def binance_klines(symbol, interval, start, end):
     sec = {"1m": 60, "1h": 3600, "2h": 7200, "4h": 14400, "12h": 43200, "1d": 86400}.get(interval, 3600)
     for sym, scl in ((base + "USDT", 1.0), ("1000" + base + "USDT", 1000.0)):
         try:
+            started = time.time()
             r = requests.get("https://fapi.binance.com/fapi/v1/klines", params={"symbol": sym, "interval": interval, "startTime": int(start) * 1000,
                                                                                "endTime": int(end) * 1000, "limit": 1500}, timeout=15)
             if r.status_code != 200:
@@ -36458,10 +36483,15 @@ def binance_klines(symbol, interval, start, end):
             if not rows:
                 continue
             now = time.time()
-            return [{"time": int(k[0]) // 1000, "open": float(k[1]) / scl, "high": float(k[2]) / scl, "low": float(k[3]) / scl, "close": float(k[4]) / scl}
+            bars = [{"time": int(k[0]) // 1000, "open": float(k[1]) / scl, "high": float(k[2]) / scl, "low": float(k[3]) / scl, "close": float(k[4]) / scl}
                     | ({"forming": True} if int(k[0]) // 1000 + sec > now else {}) for k in rows]
+            try:
+                _journal_range_recovered(sym, interval, start, end, bars, started)
+            except Exception:
+                pass  # diagnostics must not affect existing candle consumers
+            return bars
         except Exception as e:
-            log_error(f"binance klines {sym}: {e}")
+            log_error(f"binance klines {sym} {interval}: {e}")
             return []
     return []
 
@@ -59618,7 +59648,9 @@ function errRecovered(e) {
     ((e.resolution === 'positions' && e.msg.startsWith('dlm binance positions: ')) ||
      (e.resolution === 'candles' && /^binance 1m [A-Z0-9]+USDT: /.test(e.msg)) ||
      (e.resolution === 'clock' && e.msg.startsWith('binance time sync: ')) ||
-     (e.resolution === 'zones' && e.msg.startsWith('strong zones Binance snapshot: '))) &&
+     (e.resolution === 'zones' && e.msg.startsWith('strong zones Binance snapshot: ')) ||
+     (e.resolution === 'range_candles' && /^binance klines [A-Z0-9]+USDT [1-9][0-9]*[mhdwM]: /.test(e.msg)) ||
+     (e.resolution === 'range_legacy' && /^binance klines [A-Z0-9]+USDT: /.test(e.msg))) &&
     typeof e.t === 'number' && Number.isFinite(e.t) &&
     typeof e.resolved_t === 'number' && Number.isFinite(e.resolved_t) && e.resolved_t > e.t;
 }
@@ -59634,7 +59666,11 @@ function errRowHtml(e) {
       ? 'Новое измерение времени Binance принято; успешное исполнение ордеров этим не подтверждено.'
       : e.resolution === 'zones'
         ? 'Повторная сверка позиций и ордеров сильных зон прошла успешно; факт исполнения и защиту проверяем отдельно.'
-        : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
+        : e.resolution === 'range_candles'
+          ? 'Новый запрос свечей той же монеты и таймфрейма прошёл успешно; пропущенный сигнал этим не подтверждён.'
+          : e.resolution === 'range_legacy'
+            ? 'Новый запрос свечей этой монеты прошёл успешно; прежний таймфрейм не записан, пропущенный сигнал не подтверждён.'
+            : 'Новый запрос минутных свечей прошёл успешно; пропущенный сигнал этим не подтверждён.') : '';
   return `<div style="padding:4px 0;border-bottom:1px solid var(--line);${lv === 'info' || recovered ? 'opacity:.85;' : ''}">
     <div${urgent && !recovered ? ' class="loss"' : ''}>${tag} ${fmtTime(e.t)} — ${recovered ? esc(explanation) + ' (' + fmtDateTime(e.resolved_t) + ')' : esc(e.ru || e.msg)}</div>
     ${e.ru || recovered ? `<div class="dim" style="font-size:var(--fs-xs);word-break:break-word;">${esc(e.msg)}</div>` : ''}
